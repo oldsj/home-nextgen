@@ -29,6 +29,8 @@ No real device, lock, radio, bridge, hub or pairing until the owner says yes to 
 
 Only the essentials, and fast: all of them in under a minute. Never drop or weaken a test that guards the lock, pairing, or who may do what. Test those properly. The rest gets one check that the service builds and starts. No tests of wording or simple code.
 
+After a change to `crates/homekit` or `crates/house/src/apple.rs`, also run `experiments/homekit/check-house.sh`, and on a Mac with Xcode the check in `experiments/homekit/apple`. They use controllers that aren't ours, which our own tests can't replace.
+
 ## Merging
 
 CI runs `make check` on the pull request, so don't run it all here too. The supervisor reads the diff and squash-merges when checks pass. Someone who didn't write it reviews changes to the lock, pairing and access.

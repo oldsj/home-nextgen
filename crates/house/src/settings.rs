@@ -4,6 +4,7 @@
 use std::collections::HashSet;
 use std::fmt;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -24,6 +25,19 @@ pub struct Settings {
     pub(crate) devices: Vec<DeviceSettings>,
     pub(crate) callers: Vec<Known>,
     pub(crate) fans: Option<MorningFans>,
+    /// Shows the house in Apple Home. See [`crate::apple`].
+    pub apple: Option<Apple>,
+}
+
+/// How to show the house in Apple Home.
+pub struct Apple {
+    pub(crate) caller: String,
+    pub(crate) name: String,
+    pub(crate) listen: SocketAddr,
+    pub(crate) state_file: PathBuf,
+    pub(crate) setup_code_file: PathBuf,
+    /// The devices with a `homekit_id`.
+    pub(crate) shown: Vec<(u64, Arc<str>, Kind)>,
 }
 
 pub(crate) struct DeviceSettings {
@@ -84,6 +98,7 @@ struct File {
     auto_lock: Vec<AutoLockEntry>,
     #[serde(default)]
     callers: Vec<CallerEntry>,
+    homekit: Option<HomekitEntry>,
 }
 
 #[derive(Deserialize)]
@@ -93,6 +108,7 @@ struct DeviceEntry {
     kind: KindEntry,
     door: Option<String>,
     silent_after_minutes: Option<u64>,
+    homekit_id: Option<u64>,
 }
 
 #[derive(Clone, Copy, Deserialize, PartialEq)]
@@ -103,6 +119,16 @@ enum KindEntry {
     Plug,
     Door,
     Lock,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HomekitEntry {
+    caller: String,
+    name: String,
+    listen: SocketAddr,
+    state_file: PathBuf,
+    setup_code_file: PathBuf,
 }
 
 #[derive(Deserialize)]
@@ -174,15 +200,18 @@ impl Settings {
         for rule in &file.auto_lock {
             file.find(&rule.lock, KindEntry::Lock, "auto_lock")?;
         }
+        let devices: Vec<DeviceSettings> = file
+            .devices
+            .iter()
+            .map(|device| file.device(device))
+            .collect::<Result<_, _>>()?;
+        let callers = callers(&file.callers)?;
         Ok(Self {
             listen: file.listen,
-            devices: file
-                .devices
-                .iter()
-                .map(|device| file.device(device))
-                .collect::<Result<_, _>>()?,
             fans: file.morning_fans()?,
-            callers: callers(&file.callers)?,
+            apple: file.apple(&devices, &callers)?,
+            devices,
+            callers,
         })
     }
 }
@@ -247,6 +276,56 @@ impl File {
             name: name.as_str().into(),
             role,
         })
+    }
+
+    fn apple(
+        &self,
+        devices: &[DeviceSettings],
+        callers: &[Known],
+    ) -> Result<Option<Apple>, BadSettings> {
+        let ids = self.devices.iter().zip(devices);
+        let shown: Vec<_> = ids
+            .filter_map(|(entry, device)| {
+                Some((entry.homekit_id?, device.name.clone(), device.role.kind()))
+            })
+            .collect();
+        let Some(entry) = &self.homekit else {
+            return if shown.is_empty() {
+                Ok(None)
+            } else {
+                bad("a device has a `homekit_id`, and there is no [homekit]")
+            };
+        };
+        if shown.is_empty() {
+            return bad("homekit: no device has a `homekit_id`");
+        }
+        if !entry.listen.ip().is_loopback() {
+            return bad("homekit: `listen` is only an address of this computer");
+        }
+        let caller = callers
+            .iter()
+            .find(|known| **known.caller.name() == *entry.caller);
+        let Some(caller) = caller else {
+            return bad(format!("homekit: there is no caller {}", entry.caller));
+        };
+        let mut seen = HashSet::new();
+        for (id, name, kind) in &shown {
+            // 1 is the bridge itself.
+            if *id < 2 || !seen.insert(id) {
+                return bad(format!("{name}: `homekit_id` is 2 or more, and used once"));
+            }
+            if !caller.caller.sees(*kind) {
+                return bad(format!("homekit: {} may not see {name}", entry.caller));
+            }
+        }
+        Ok(Some(Apple {
+            caller: entry.caller.clone(),
+            name: entry.name.clone(),
+            listen: entry.listen,
+            state_file: entry.state_file.clone(),
+            setup_code_file: entry.setup_code_file.clone(),
+            shown,
+        }))
     }
 
     fn morning_fans(&self) -> Result<Option<MorningFans>, BadSettings> {

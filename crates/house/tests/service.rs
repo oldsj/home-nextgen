@@ -210,6 +210,14 @@ fn refuses_settings_that_make_no_sense() {
         ("at = \"10:30\"", "at = \"25:30\""),
         ("name = \"mermaid-fan\"", "name = \"gull-fan\""),
         ("name = \"mermaid-fan\"", "name = \"Mermaid Fan\""),
+        ("127.0.0.1:7118", "0.0.0.0:7118"),
+        ("homekit_id = 3", "homekit_id = 2"),
+        ("homekit_id = 2", "homekit_id = 1"),
+        ("caller = \"homekit\"", "caller = \"nobody\""),
+        (
+            "may = [\"read\", \"control\", \"lock\"]",
+            "may = [\"read\", \"control\"]",
+        ),
         (
             "may = [\"read\", \"control\", \"lock\"]",
             "may = [\"read\", \"unlock\"]",

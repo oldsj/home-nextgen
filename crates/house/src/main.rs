@@ -1,10 +1,12 @@
-//! `house run SETTINGS` runs the service. `house new-key` makes a key for a caller.
+//! - `house run SETTINGS` runs the service.
+//! - `house new-key` makes a key for a caller.
+//! - `house new-bridge SETTINGS` makes the bridge for Apple Home and its setup code, once.
 
 use std::error::Error;
 use std::process::ExitCode;
 
 use house::keys::{KeyHash, new_key};
-use house::{Hub, Settings, http};
+use house::{Hub, Settings, apple, http};
 use tokio::net::TcpListener;
 
 fn main() -> ExitCode {
@@ -13,7 +15,8 @@ fn main() -> ExitCode {
     let result = match args.as_slice() {
         ["run", path] => run(path),
         ["new-key"] => print_new_key(),
-        _ => Err("usage: house run SETTINGS | house new-key".into()),
+        ["new-bridge", path] => new_bridge(path),
+        _ => Err("usage: house run SETTINGS | house new-key | house new-bridge SETTINGS".into()),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -31,12 +34,26 @@ fn print_new_key() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+fn read(path: &str) -> Result<Settings, Box<dyn Error>> {
+    let text = std::fs::read_to_string(path).map_err(|error| format!("{path}: {error}"))?;
+    Ok(Settings::parse(&text).map_err(|error| format!("{path}: {error}"))?)
+}
+
+fn new_bridge(path: &str) -> Result<(), Box<dyn Error>> {
+    let settings = read(path)?.apple.ok_or("there is no [homekit] in it")?;
+    println!("setup code: {}", apple::create(&settings)?);
+    println!("Keep a copy of the state file somewhere safe. Without it, the whole home has to be");
+    println!("set up again.");
+    Ok(())
+}
+
 /// Runs until something breaks. Then the service manager should start it again: a house without
 /// its rules is worse than one that restarts.
 #[tokio::main(flavor = "current_thread")]
 async fn run(path: &str) -> Result<(), Box<dyn Error>> {
-    let text = std::fs::read_to_string(path).map_err(|error| format!("{path}: {error}"))?;
-    let settings = Settings::parse(&text).map_err(|error| format!("{path}: {error}"))?;
+    let mut settings = read(path)?;
+    apple::log_too();
+    let apple = settings.apple.take();
     let listener = TcpListener::bind(settings.listen).await?;
     let hub = Hub::start(settings);
     eprintln!("house: listening on {}", listener.local_addr()?);
@@ -46,5 +63,11 @@ async fn run(path: &str) -> Result<(), Box<dyn Error>> {
     tokio::select! {
         result = http::serve(listener, hub.clone()) => Ok(result?),
         () = hub.run() => Err("the rules stopped".into()),
+        result = async {
+            match apple {
+                Some(apple) => apple::serve(apple, &hub).await,
+                None => std::future::pending().await,
+            }
+        } => result,
     }
 }

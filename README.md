@@ -9,7 +9,8 @@ A small home automation service in Rust: lights, fans, plugs and a door lock, th
 | `crates/rules` | What the house decides, in plain Rust: no clock, no network, no HomeKit |
 | `crates/homekit` | A small HomeKit accessory server |
 | `crates/house` | The service that puts them together |
-| `docs/` | [The design](docs/design.md) |
+| `docs/` | [The design](docs/design.md), and [how it talks to Apple Home](docs/homekit.md) |
+| `experiments/` | Checks and measurements that need more than Rust |
 
 ## Build
 
@@ -19,6 +20,15 @@ You need [rustup](https://rustup.rs), which fetches the right Rust by itself.
 make setup   # once per clone: the hook that keeps private things out
 make check
 ```
+
+To run the made-up house, on your own computer only:
+
+```sh
+cargo run -p house -- new-bridge examples/tide-cottage.toml   # once: makes a setup code
+cargo run -p house -- run examples/tide-cottage.toml
+```
+
+`experiments/homekit/check-house.sh` pairs with it and tries everything, in about ten seconds. It needs [uv](https://docs.astral.sh/uv/).
 
 ## Security
 
