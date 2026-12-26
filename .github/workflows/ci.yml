@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  rust:
+    runs-on: ubuntu-24.04-arm # the same kind of processor as a small home computer
+    timeout-minutes: 15
+    env:
+      CARGO_INCREMENTAL: 0 # it only makes the cache bigger
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: rust-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+      - run: make check
+
+  # GitHub doesn't have the private word list, so this checks everything but the words.
+  # The pre-push hook checks those, before anything leaves the owner's computer.
+  private:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      NO_WORDS: 1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+          # The branch itself, not GitHub's trial merge of it.
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - run: tools/private-check.sh commits HEAD

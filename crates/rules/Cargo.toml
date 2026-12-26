@@ -1,0 +1,10 @@
+[package]
+name = "rules"
+description = "What the house decides, with no idea of HomeKit, radios or the cloud"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

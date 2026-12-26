@@ -1,0 +1,26 @@
+[workspace]
+resolver = "3"
+members = ["crates/homekit", "crates/house", "crates/rules"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license-file = "LICENSE"
+publish = false
+
+# Small first: it is meant for a computer with 1 GB of memory.
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+# A panic could stop the lights. Tests may use these.
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "deny"
