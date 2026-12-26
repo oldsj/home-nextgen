@@ -3,6 +3,8 @@
 #   cargo run -p house -- new-bridge examples/tide-cottage.toml    once, for Apple Home
 #   cargo run -p house -- run examples/tide-cottage.toml
 #
+# Files named in here count from the folder of this one.
+#
 # Nobody has a key yet, so every request is refused. `cargo run -p house -- new-key` makes one:
 # give the key to the caller, and put its hash in a copy of this file (`*.local.toml` stays out
 # of Git).
@@ -82,9 +84,10 @@ silent_after_minutes = 5
 
 # --- Rules.
 
-# Turn off these fans at this local time, if they are on.
+# Turn off these fans at this time in this time zone, if they are on.
 [morning_fans]
 at = "10:30"
+time_zone = "Atlantic/Azores"
 fans = ["gull-fan", "porthole-fan"]
 
 # Lock when the door has been closed and the bolt unlocked for this long.

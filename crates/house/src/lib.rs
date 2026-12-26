@@ -14,21 +14,23 @@
 //! ```
 
 use std::fmt;
-use std::io::Write as _;
+use std::sync::LazyLock;
 
 pub mod apple;
 mod bond;
 pub mod http;
 mod hub;
 pub mod keys;
+mod lines;
 pub mod pretend;
 pub mod settings;
 
 pub use hub::{Changes, Device, Front, Hub, SendError};
 pub use settings::Settings;
 
-/// One line on standard error, where a service manager picks it up. Unlike `eprintln!` it
-/// doesn't panic when nobody reads it.
+/// One line for the log. Unlike `eprintln!` it doesn't panic or wait when nobody reads it, so it is
+/// fine to use while the house is locked.
 fn log(line: fmt::Arguments<'_>) {
-    let _ = writeln!(std::io::stderr(), "{line}");
+    static LINES: LazyLock<lines::Lines> = LazyLock::new(|| lines::Lines::start(std::io::stderr()));
+    LINES.say(line);
 }

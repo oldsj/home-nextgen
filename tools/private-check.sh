@@ -23,13 +23,15 @@ else
   exit 2
 fi
 
-# Addresses on a home network, hardware addresses, home folders, and HomeKit setup codes.
+# Addresses on a home network, hardware addresses, home folders, HomeKit setup codes, and keys from
+# `house new-key`.
 # The made-up ones: 192.0.2.x, 02:00:00:..., /Users/you, and the setup codes on the last line.
 shapes='(^|[^0-9.])(10\.[0-9]{1,3}|192\.168|172\.(1[6-9]|2[0-9]|3[01]))\.[0-9]{1,3}\.[0-9]{1,3}'
 shapes+='|(^|[^0-9A-Fa-f:])([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}([^0-9A-Fa-f:]|$)'
 shapes+='|/(Users|home)/[a-z]'
 shapes+='|(^|[^0-9-])[0-9]{3}-[0-9]{2}-[0-9]{3}([^0-9-]|$)'
 shapes+='|X-HM:[/]/'
+shapes+='|house_[0-9a-f]{64}'
 made_up='02:00:00(:[0-9A-Fa-f]{2}){3}|/(Users|home)/(you|runner)|(101-48-005|031-45-154|123-45-678|111-22-333)'
 
 bad=0
@@ -37,7 +39,7 @@ bad=0
 scan() {
   local where=$1 file=$2 hits
   hits=$({ sed -E "s#$made_up#made-up#g" "$file" | grep -nE "$shapes" || true; } | cut -d: -f1 | tr '\n' ' ')
-  if [ -n "$hits" ]; then echo "  $where: an address, folder or setup code (line $hits)" >&2; bad=1; fi
+  if [ -n "$hits" ]; then echo "  $where: an address, folder, setup code or key (line $hits)" >&2; bad=1; fi
   if [ -s "$tmp/words" ]; then
     # `-` and `_` count as spaces, so a name is found in an ID or a file name too.
     hits=$({ tr '_-' '  ' <"$file" | grep -niwFf "$tmp/words" || true; } | cut -d: -f1 | tr '\n' ' ')

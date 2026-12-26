@@ -3,11 +3,13 @@
 
 use std::collections::HashSet;
 use std::fmt;
+use std::fs;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use jiff::tz::TimeZone;
 use rules::fans::MorningFans;
 use rules::lock::Limits;
 use rules::{Caller, Kind, Permission};
@@ -25,7 +27,8 @@ pub struct Settings {
     pub(crate) devices: Vec<DeviceSettings>,
     pub(crate) bonds: Vec<Bond>,
     pub(crate) callers: Vec<Known>,
-    pub(crate) fans: Option<MorningFans>,
+    /// The rule, and the time zone it means.
+    pub(crate) fans: Option<(MorningFans, TimeZone)>,
     /// Shows the house in Apple Home. See [`crate::apple`].
     pub apple: Option<Apple>,
 }
@@ -219,6 +222,7 @@ impl HomekitEntry {
 #[serde(deny_unknown_fields)]
 struct MorningFansEntry {
     at: String,
+    time_zone: String,
     fans: Vec<String>,
 }
 
@@ -261,7 +265,25 @@ impl From<PermissionEntry> for Permission {
 }
 
 impl Settings {
-    /// Reads and checks a settings file.
+    /// Reads and checks a settings file. The other files it names count from its own folder, not from
+    /// wherever the service was started: elsewhere, a second bridge could come up unnoticed.
+    ///
+    /// # Errors
+    /// When it can't be read, and for the same reasons as [`Self::parse`].
+    pub fn read(path: &Path) -> Result<Self, BadSettings> {
+        let text = fs::read_to_string(path).map_err(|error| BadSettings(error.to_string()))?;
+        let mut settings = Self::parse(&text)?;
+        let folder = path.parent().unwrap_or(Path::new(""));
+        let tokens = settings.bonds.iter_mut().map(|bond| &mut bond.token_file);
+        let apple = settings.apple.iter_mut();
+        let apple = apple.flat_map(|apple| [&mut apple.state_file, &mut apple.setup_code_file]);
+        for file in tokens.chain(apple) {
+            *file = folder.join(&*file);
+        }
+        Ok(settings)
+    }
+
+    /// Checks the text of a settings file.
     ///
     /// # Errors
     /// For anything that is unknown, missing, double or makes no sense.
@@ -481,12 +503,16 @@ impl File {
         }))
     }
 
-    fn morning_fans(&self) -> Result<Option<MorningFans>, BadSettings> {
+    fn morning_fans(&self) -> Result<Option<(MorningFans, TimeZone)>, BadSettings> {
         let Some(rule) = &self.morning_fans else {
             return Ok(None);
         };
         let Some(at) = second_of_day(&rule.at) else {
             return bad("morning_fans: `at` is a time such as \"10:30\"");
+        };
+        // Said here, not taken from the computer: one that was never told would quietly use UTC.
+        let Ok(zone) = TimeZone::get(&rule.time_zone) else {
+            return bad("morning_fans: `time_zone` is a name such as \"Atlantic/Azores\"");
         };
         if rule.fans.is_empty() {
             return bad("morning_fans: no fans");
@@ -496,7 +522,7 @@ impl File {
             self.find(fan, KindEntry::Fan, "morning_fans")?;
         }
         let fans = rule.fans.iter().map(|fan| Arc::from(fan.as_str()));
-        Ok(Some(MorningFans::new(at, fans)))
+        Ok(Some((MorningFans::new(at, fans), zone)))
     }
 }
 
