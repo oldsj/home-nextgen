@@ -164,6 +164,24 @@ async fn a_late_or_repeated_request_doesnt_open_the_lock() {
     );
 }
 
+/// A controller that was told "no answer" doesn't know the state any more, so it hears it again.
+#[tokio::test]
+async fn a_device_that_answers_again_is_heard_even_if_nothing_changed() {
+    let rig = Rig::new().await;
+    let owner = rig.let_in("owner", true);
+    let mut line = rig.session(&owner).await;
+    let follow = json!({ "characteristics": [{ "aid": LOCK, "iid": 61, "ev": true }] });
+    line.json("PUT", "/characteristics", &follow).await;
+    assert_eq!(line.get("/characteristics?id=5.61").await.0, 200);
+    for mood in [Mood::Refuses(Refusal::Unreachable), Mood::Panics] {
+        rig.toys.moods.lock().unwrap().insert(LOCK, mood);
+        assert_eq!(line.get("/characteristics?id=5.61").await.0, 207);
+        let locked = State::Lock(LockState::Locked);
+        rig.bridge.changed(LOCK, locked).unwrap();
+        assert_eq!(line.event().await["characteristics"][0]["value"], 1);
+    }
+}
+
 /// Writes to one device wait for each other. Those that waited too long, or whose sender was removed, aren't
 /// begun.
 #[tokio::test]

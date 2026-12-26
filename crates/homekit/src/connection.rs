@@ -423,6 +423,11 @@ async fn read_all<D: Devices>(
                 Source::Identify => Err(WRITE_ONLY),
                 Source::Fixed(value) => Ok(value.clone()),
                 Source::Live(property) => {
+                    // Unless it answers, the controller shows an error from here on, not what it was told
+                    // before. So it must hear the next change, even back to the same value.
+                    if let Some(followed) = session.following.get_mut(&place) {
+                        followed.told = None;
+                    }
                     let (shared, property) = (Arc::clone(shared), *property);
                     reads.spawn(async move {
                         let read = shared.devices.read(place.0, property);

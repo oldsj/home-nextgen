@@ -263,7 +263,8 @@ impl<D: Devices> Bridge<D> {
         })
     }
 
-    /// Tells every controller that follows it. Call it for every change, also those that a write made.
+    /// Tells every controller that follows it. Call it for every change, also those that a write made, and when
+    /// a device answers again, even if nothing changed: until then controllers may show an error.
     pub fn changed(&self, accessory: u64, state: State) -> Result<(), Error> {
         let place = self.shared.database.place(accessory, state.property());
         let place = place.ok_or(Error::Accessory(accessory, "it doesn't have that"))?;
