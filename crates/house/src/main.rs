@@ -2,13 +2,14 @@
 //! - `house new-key` makes a key for a caller.
 //! - `house new-bridge SETTINGS` makes the bridge for Apple Home and its setup code, once.
 //! - `house forget-controllers SETTINGS` unpairs everyone, while the service is stopped.
+//! - `house test-warnings SETTINGS` sends one text to the phone, and tells the watcher once.
 
 use std::error::Error;
 use std::path::Path;
 use std::process::ExitCode;
 
 use house::keys::{KeyHash, new_key};
-use house::{Hub, Settings, apple, http};
+use house::{Hub, Settings, apple, http, warnings};
 use tokio::net::TcpListener;
 
 fn main() -> ExitCode {
@@ -19,9 +20,10 @@ fn main() -> ExitCode {
         ["new-key"] => print_new_key(),
         ["new-bridge", path] => new_bridge(path),
         ["forget-controllers", path] => forget_controllers(path),
+        ["test-warnings", path] => test_warnings(path),
         _ => Err(
             "usage: house run SETTINGS | house new-key | house new-bridge SETTINGS | \
-                  house forget-controllers SETTINGS"
+                  house forget-controllers SETTINGS | house test-warnings SETTINGS"
                 .into(),
         ),
     };
@@ -62,6 +64,18 @@ fn forget_controllers(path: &str) -> Result<(), Box<dyn Error>> {
     );
     println!("If somebody has it who shouldn't, delete {code_file} first, and make a new one with");
     println!("`house new-bridge`.");
+    Ok(())
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn test_warnings(path: &str) -> Result<(), Box<dyn Error>> {
+    let settings = read(path)?.warnings.ok_or("there is no [warnings] in it")?;
+    warnings::Phone::open(&settings)?.test().await?;
+    println!(
+        "Both were taken. Now look whether they arrived: \"This is only a test.\" on the phone,"
+    );
+    println!("and a visit just now on the watcher's own page. A watcher may say yes to an address");
+    println!("that it doesn't know, and then it never warns.");
     Ok(())
 }
 

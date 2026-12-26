@@ -7,6 +7,8 @@ pub enum Kind {
     Plug,
     /// A sensor that says whether a door is open. It can't be controlled.
     Door,
+    /// A sensor that says whether there is water where it shouldn't be.
+    Leak,
     Lock,
 }
 
@@ -60,6 +62,14 @@ pub enum Bolt {
     Unknown,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Leak {
+    Wet,
+    Dry,
+    #[default]
+    Unknown,
+}
+
 /// What is known about a device. `None` is unknown.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State {
@@ -67,6 +77,7 @@ pub enum State {
     Light(Option<Light>),
     Plug(Option<bool>),
     Door(Door),
+    Leak(Leak),
     Lock(Bolt),
 }
 
@@ -78,6 +89,7 @@ impl State {
             Kind::Light => Self::Light(None),
             Kind::Plug => Self::Plug(None),
             Kind::Door => Self::Door(Door::Unknown),
+            Kind::Leak => Self::Leak(Leak::Unknown),
             Kind::Lock => Self::Lock(Bolt::Unknown),
         }
     }
@@ -89,6 +101,7 @@ impl State {
             Self::Light(_) => Kind::Light,
             Self::Plug(_) => Kind::Plug,
             Self::Door(_) => Kind::Door,
+            Self::Leak(_) => Kind::Leak,
             Self::Lock(_) => Kind::Lock,
         }
     }

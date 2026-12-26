@@ -3,10 +3,7 @@
 //! No redirect is followed, and little is read. The token leaves this file only in a request.
 
 use std::fmt;
-use std::fs;
-use std::io::Read as _;
 use std::net::SocketAddrV4;
-use std::os::unix::fs::PermissionsExt as _;
 use std::time::Duration;
 
 use http_body_util::{BodyExt as _, Full, Limited};
@@ -20,12 +17,12 @@ use tokio::net::TcpStream;
 use tokio::time::{Instant, timeout_at};
 
 use crate::hub::Times;
+use crate::secrets;
 use crate::settings::{BadSettings, Bond};
 
 const CONNECT_WITHIN: Duration = Duration::from_secs(2);
 const MAX_HEAD: usize = 16 * 1024;
 const MAX_BODY: usize = 16 * 1024;
-const MAX_TOKEN: u64 = 128;
 
 /// What opens the Bond. It can't be printed: the header's `Debug` leaves out a sensitive value.
 pub(crate) struct Token(HeaderValue);
@@ -39,18 +36,8 @@ pub(crate) fn read_token(bond: &Bond) -> Result<Token, BadSettings> {
         let file = bond.token_file.display();
         BadSettings(format!("{}: {file}: {why}", bond.name))
     };
-    let file = fs::File::open(&bond.token_file).map_err(|error| bad(&error.to_string()))?;
-    let about = file.metadata().map_err(|error| bad(&error.to_string()))?;
-    if about.permissions().mode() & 0o077 != 0 {
-        return Err(bad("other users may read it: chmod 600"));
-    }
-    let mut text = String::new();
-    let read = file.take(MAX_TOKEN).read_to_string(&mut text);
-    let token = text.trim();
-    if read.is_err() || token.is_empty() || !token.bytes().all(|byte| byte.is_ascii_graphic()) {
-        return Err(bad("it should hold the Bond's token and nothing else"));
-    }
-    let mut token = HeaderValue::from_str(token).map_err(|_| bad("this can't be a token"))?;
+    let token = secrets::read(&bond.token_file).map_err(|why| bad(&why))?;
+    let mut token = HeaderValue::from_str(&token).map_err(|_| bad("this can't be a token"))?;
     token.set_sensitive(true);
     Ok(Token(token))
 }

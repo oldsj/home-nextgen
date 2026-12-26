@@ -13,7 +13,7 @@ use jiff::tz::TimeZone;
 use jiff::{Timestamp, ZonedDateTime};
 use rules::fans::{LocalTime, MorningFans};
 use rules::lock::{Act, Alert, Event, Keeper, Latest, Outcome, Report};
-use rules::{Allowed, BoltOrder, Caller, Command, Denied, Door, Kind, Permission};
+use rules::{Allowed, BoltOrder, Caller, Command, Denied, Door, Kind, Leak, Permission};
 use rules::{Setting, State, Turn};
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::time::{Instant, MissedTickBehavior, interval, timeout};
@@ -23,9 +23,12 @@ use crate::keys::KeyHash;
 use crate::log;
 use crate::pretend::{self, Pretend};
 use crate::settings::{BadSettings, Known, Role, Settings};
+use crate::warnings::{self, News, Phone, What as Warning};
 
 /// How often time is looked at.
 const TICK: Duration = Duration::from_secs(1);
+/// Without a tick for this long, the rules stand still.
+const STANDS_STILL: Duration = Duration::from_secs(10);
 /// When the wall clock and the steady clock are this far apart, the computer probably slept.
 const SLEPT: Duration = Duration::from_secs(2);
 /// An ordinary device that doesn't answer in this time has failed.
@@ -231,6 +234,23 @@ struct Core {
     last: (Instant, SystemTime),
     /// How often the computer slept, or its clock jumped.
     sleeps: u64,
+    /// When the rules ran last.
+    ticked: Option<Instant>,
+    warnings: Warnings,
+}
+
+/// The way to the phone, for whoever set one up. Never waits.
+#[derive(Default)]
+struct Warnings(Option<mpsc::Sender<News>>);
+
+impl Warnings {
+    fn tell(&self, what: Warning, device: &Arc<str>, over: bool) {
+        let Some(to) = &self.0 else { return };
+        let device = Arc::clone(device);
+        if to.try_send(News { what, device, over }).is_err() {
+            log(format_args!("warnings: one was lost"));
+        }
+    }
 }
 
 struct Slot {
@@ -242,11 +262,23 @@ struct Slot {
     dimmable: bool,
     /// What the front ends were told last.
     told: Device,
+    /// Only for a leak sensor.
+    listening: Option<Listening>,
+}
+
+/// A leak sensor with an empty battery looks the same as a dry floor, unless somebody notices that it
+/// says nothing any more.
+struct Listening {
+    max_age: Duration,
+    /// When it last said something, or when we began to listen.
+    heard: Duration,
+    /// It was too long ago, and that was said.
+    told: bool,
 }
 
 /// What is known about one device.
 enum What {
-    /// A fan, a light or a plug.
+    /// A fan, a light, a plug or a leak sensor.
     Ordinary(Latest<Option<State>>),
     Door(Latest<Door>),
     Lock(Box<Lock>),
@@ -271,7 +303,8 @@ impl Hub {
     /// runtime, and then keep [`Hub::run`] going.
     ///
     /// # Errors
-    /// When the file with a Bond's token is missing or wrong. Then nothing has started.
+    /// When a file with a Bond's token, or one for the warnings, is missing or wrong. Then nothing
+    /// has started.
     pub fn start(settings: Settings) -> Result<Self, BadSettings> {
         Self::start_at(settings, bond::PACE)
     }
@@ -281,7 +314,13 @@ impl Hub {
             .into_iter()
             .map(|bond| Ok((bond::read_token(&bond)?, bond)))
             .collect::<Result<_, _>>()?;
+        let phone = settings.warnings.take();
+        let phone = phone.map(|it| Phone::open(&it)).transpose()?;
         let (hub, mut drivers) = Self::new(settings);
+        if let Some(phone) = phone {
+            let news = hub.warn();
+            tokio::spawn(warnings::run(phone, news, hub.clone(), warnings::PACE));
+        }
         for (token, bond) in bonds {
             let mut take = |name: &Option<Arc<str>>| {
                 let name = name.as_deref()?;
@@ -297,6 +336,19 @@ impl Hub {
             tokio::spawn(pretend::run(driver));
         }
         Ok(hub)
+    }
+
+    /// From now on, everything that somebody should be warned about comes out here.
+    pub(crate) fn warn(&self) -> mpsc::Receiver<News> {
+        let (to, news) = mpsc::channel(warnings::WAITING);
+        self.core().warnings = Warnings(Some(to));
+        news
+    }
+
+    /// Whether the rules still run.
+    pub(crate) fn is_ticking(&self) -> bool {
+        let ticked = self.core().ticked;
+        ticked.is_some_and(|at| at.elapsed() < STANDS_STILL)
     }
 
     /// The house, and the drivers' ends of its devices.
@@ -324,6 +376,17 @@ impl Hub {
                 jobs,
                 world,
                 dimmable: device.dimmable,
+                listening: match device.role {
+                    Role::Ordinary {
+                        kind: Kind::Leak,
+                        max_age,
+                    } => Some(Listening {
+                        max_age,
+                        heard: Duration::ZERO,
+                        told: false,
+                    }),
+                    _ => None,
+                },
                 known: match device.role {
                     Role::Ordinary { max_age, .. } => {
                         What::Ordinary(Latest::new(max_age, Duration::ZERO))
@@ -351,6 +414,8 @@ impl Hub {
                     fans,
                     last: (start, wall_clock(start)),
                     sleeps: 0,
+                    ticked: None,
+                    warnings: Warnings::default(),
                 }),
             }),
         };
@@ -424,8 +489,16 @@ impl Hub {
 
     pub(crate) fn tick(&self, local: LocalTime) {
         self.with(|core, now| {
+            core.ticked = Some(Instant::now());
             for slot in &mut core.devices {
                 slot.lock_event(now, Event::Tick, None);
+                if slot.went_quiet(now) {
+                    log(format_args!(
+                        "ALERT {}: it says nothing any more",
+                        slot.name
+                    ));
+                    core.warnings.tell(Warning::QuietSensor, &slot.name, false);
+                }
             }
             core.morning_fans(now, local);
         });
@@ -483,6 +556,19 @@ impl Hub {
                             },
                         );
                     }
+                    let name = Arc::clone(&slot.name);
+                    // Whatever its time says: a sensor that was cut off can pass it on late, and it
+                    // was wet.
+                    let water = State::Leak(Leak::Wet);
+                    let is_new = state == water && slot.told.state != water;
+                    let is_back = !state.is_unknown() && slot.is_heard(at);
+                    if is_new {
+                        log(format_args!("ALERT {name}: there is water"));
+                        core.warnings.tell(Warning::Water, &name, false);
+                    }
+                    if is_back {
+                        core.warnings.tell(Warning::QuietSensor, &name, true);
+                    }
                 }
             }
         });
@@ -503,10 +589,14 @@ impl Hub {
         // that asks whether its order still counts.
         core.forget_after_sleep(self.inner.start, now);
         let result = change(&mut core, now);
-        for slot in &mut core.devices {
+        let Core {
+            devices, warnings, ..
+        } = &mut *core;
+        for slot in devices {
             let device = slot.device(now);
             if device != slot.told {
                 slot.log_change(&device);
+                slot.warn(&device, warnings);
                 // An error only means that nobody listens.
                 let _ = self.inner.changes.send(device.clone());
                 if device.kind() != Kind::Lock {
@@ -539,6 +629,9 @@ impl Core {
             "the clock jumped: forgetting how everything was"
         ));
         for slot in &mut self.devices {
+            if let Some(listening) = &mut slot.listening {
+                listening.heard = now;
+            }
             match &mut slot.known {
                 What::Ordinary(latest) => latest.forget(now),
                 What::Door(latest) => latest.forget(now),
@@ -568,6 +661,7 @@ impl Core {
             log(format_args!(
                 "morning-fans: gave up on {name} for today: it wasn't seen to turn off"
             ));
+            self.warnings.tell(Warning::Fan, &name, false);
         }
         for name in morning.off {
             log(format_args!(
@@ -607,6 +701,32 @@ impl Slot {
             name: Arc::clone(&self.name),
             state,
             alert,
+        }
+    }
+
+    /// Something was heard from it. `true`: after it had been quiet for too long.
+    fn is_heard(&mut self, at: Duration) -> bool {
+        self.listening.as_mut().is_some_and(|listening| {
+            listening.heard = listening.heard.max(at);
+            std::mem::take(&mut listening.told)
+        })
+    }
+
+    /// `true` once, when a leak sensor has said nothing for too long. After a start or a sleep it
+    /// gets the whole time again.
+    fn went_quiet(&mut self, now: Duration) -> bool {
+        self.listening.as_mut().is_some_and(|listening| {
+            let quiet = now.saturating_sub(listening.heard) > listening.max_age;
+            quiet && !std::mem::replace(&mut listening.told, true)
+        })
+    }
+
+    /// Never about a door, or about where the bolt is: that would tell who is home.
+    fn warn(&self, new: &Device, warnings: &Warnings) {
+        match (self.told.alert, new.alert) {
+            (None, Some(_)) => warnings.tell(Warning::Lock, &self.name, false),
+            (Some(_), None) => warnings.tell(Warning::Lock, &self.name, true),
+            _ => {}
         }
     }
 

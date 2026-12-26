@@ -16,6 +16,7 @@ use rules::{Caller, Kind, Permission};
 use serde::Deserialize;
 
 use crate::keys::KeyHash;
+use crate::outside::Address;
 
 /// An order that the lock doesn't confirm in this time is over.
 const CONFIRM_WITHIN: Duration = Duration::from_secs(20);
@@ -34,6 +35,17 @@ pub struct Settings {
     pub(crate) fans: Option<(MorningFans, TimeZone)>,
     /// Shows the house in Apple Home. See [`crate::apple`].
     pub apple: Option<Apple>,
+    /// Without this, warnings only reach the log.
+    pub warnings: Option<Warnings>,
+}
+
+/// Where warnings go. See [`crate::warnings`].
+pub struct Warnings {
+    /// A message service that passes texts on to a phone.
+    pub(crate) send_to: Address,
+    pub(crate) key_file: PathBuf,
+    /// Holds the address that wants to hear regularly that the house still runs.
+    pub(crate) still_here_file: PathBuf,
 }
 
 /// How to show the house in Apple Home.
@@ -87,7 +99,7 @@ pub(crate) struct DeviceSettings {
 }
 
 pub(crate) enum Role {
-    /// A fan, a light or a plug.
+    /// A fan, a light, a plug or a leak sensor.
     Ordinary {
         kind: Kind,
         max_age: Duration,
@@ -145,6 +157,15 @@ struct File {
     #[serde(default)]
     callers: Vec<CallerEntry>,
     homekit: Option<HomekitEntry>,
+    warnings: Option<WarningsEntry>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WarningsEntry {
+    send_to: String,
+    key_file: PathBuf,
+    still_here_file: PathBuf,
 }
 
 #[derive(Deserialize)]
@@ -176,6 +197,7 @@ enum KindEntry {
     Light,
     Plug,
     Door,
+    Leak,
     Lock,
 }
 
@@ -283,7 +305,9 @@ impl Settings {
         let tokens = settings.bonds.iter_mut().map(|bond| &mut bond.token_file);
         let apple = settings.apple.iter_mut();
         let apple = apple.flat_map(|apple| [&mut apple.state_file, &mut apple.setup_code_file]);
-        for file in tokens.chain(apple) {
+        let warnings = settings.warnings.iter_mut();
+        let warnings = warnings.flat_map(|it| [&mut it.key_file, &mut it.still_here_file]);
+        for file in tokens.chain(apple).chain(warnings) {
             *file = folder.join(&*file);
         }
         Ok(settings)
@@ -324,6 +348,7 @@ impl Settings {
             bonds: file.bonds()?,
             fans: file.morning_fans()?,
             apple: file.apple(&devices, &callers)?,
+            warnings: file.warnings()?,
             devices,
             callers,
         })
@@ -351,6 +376,8 @@ impl File {
             (KindEntry::Light, None, max_age) => ordinary(Kind::Light, max_age),
             (KindEntry::Plug, None, max_age) => ordinary(Kind::Plug, max_age),
             (KindEntry::Door, None, Some(max_age)) => Role::Door { max_age },
+            // No usual value: some speak every few minutes and some once a day.
+            (KindEntry::Leak, None, max_age @ Some(_)) => ordinary(Kind::Leak, max_age),
             (KindEntry::Lock, Some(door), Some(max_age)) => {
                 let sensor = self.find(door, KindEntry::Door, name)?;
                 let door_max_age = sensor.silent_after_minutes.map_or(Duration::ZERO, minutes);
@@ -378,6 +405,11 @@ impl File {
             (KindEntry::Door, ..) => {
                 return bad(format!(
                     "{name}: a door needs `silent_after_minutes` and no `door`"
+                ));
+            }
+            (KindEntry::Leak, None, None) => {
+                return bad(format!(
+                    "{name}: a leak sensor needs `silent_after_minutes`"
                 ));
             }
             _ => {
@@ -476,7 +508,7 @@ impl File {
         // docs/homekit.md says what the others still need.
         let ready = |kind| match kind {
             Kind::Fan | Kind::Light | Kind::Plug => true,
-            Kind::Door | Kind::Lock => false,
+            Kind::Door | Kind::Leak | Kind::Lock => false,
         };
         let not_ready = shown.iter().find(|shown| !ready(shown.kind));
         entry.check_reach(not_ready.map(|shown| &*shown.name))?;
@@ -492,6 +524,9 @@ impl File {
             if *id < 2 || !seen.insert(id) {
                 return bad(format!("{name}: `homekit_id` is 2 or more, and used once"));
             }
+            if *kind == Kind::Leak {
+                return bad(format!("{name}: Apple Home doesn't show leak sensors yet"));
+            }
             if !caller.caller.sees(*kind) {
                 return bad(format!("homekit: {} may not see {name}", entry.caller));
             }
@@ -504,6 +539,23 @@ impl File {
             state_file: entry.state_file.clone(),
             setup_code_file: entry.setup_code_file.clone(),
             shown,
+        }))
+    }
+
+    fn warnings(&self) -> Result<Option<Warnings>, BadSettings> {
+        let Some(entry) = &self.warnings else {
+            return Ok(None);
+        };
+        let Some(send_to) = Address::parse(&entry.send_to) else {
+            return bad(
+                "warnings: `send_to` is an address such as \"https://phone.example/tide-cottage\". \
+                 Only on this computer may it start with http://",
+            );
+        };
+        Ok(Some(Warnings {
+            send_to,
+            key_file: entry.key_file.clone(),
+            still_here_file: entry.still_here_file.clone(),
         }))
     }
 

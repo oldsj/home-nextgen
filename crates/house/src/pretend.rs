@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use rules::{Bolt, Door, Fan, Kind, Level, Light, Setting, State, Turn};
+use rules::{Bolt, Door, Fan, Kind, Leak, Level, Light, Setting, State, Turn};
 use serde::Deserialize;
 use tokio::time::{MissedTickBehavior, interval, sleep};
 
@@ -30,6 +30,8 @@ pub enum Pretend {
     Door(DoorMove),
     /// Somebody turns the bolt by hand.
     Bolt(BoltMove),
+    /// Water comes, or goes.
+    Leak(LeakMove),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -46,13 +48,23 @@ pub enum BoltMove {
     Unlocked,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LeakMove {
+    Wet,
+    Dry,
+}
+
 impl Pretend {
     pub(crate) fn fits(self, kind: Kind) -> bool {
         match self {
             Self::Connected(_) | Self::Silent(_) => true,
-            Self::FailsPercent(percent) => percent <= 100 && kind != Kind::Door,
+            Self::FailsPercent(percent) => {
+                percent <= 100 && !matches!(kind, Kind::Door | Kind::Leak)
+            }
             Self::Jams(_) | Self::Bolt(_) => kind == Kind::Lock,
             Self::Door(_) => kind == Kind::Door,
+            Self::Leak(_) => kind == Kind::Leak,
         }
     }
 }
@@ -111,6 +123,7 @@ impl Thing {
                 })),
                 Kind::Plug => State::Plug(Some(false)),
                 Kind::Door => State::Door(Door::Closed),
+                Kind::Leak => State::Leak(Leak::Dry),
                 Kind::Lock => State::Lock(Bolt::Locked),
             },
             connected: true,
@@ -151,6 +164,8 @@ impl Thing {
             Pretend::Jams(jams) => self.jams = jams,
             Pretend::Door(DoorMove::Open) => self.state = State::Door(Door::Open),
             Pretend::Door(DoorMove::Closed) => self.state = State::Door(Door::Closed),
+            Pretend::Leak(LeakMove::Wet) => self.state = State::Leak(Leak::Wet),
+            Pretend::Leak(LeakMove::Dry) => self.state = State::Leak(Leak::Dry),
             Pretend::Bolt(BoltMove::Locked) => self.state = State::Lock(Bolt::Locked),
             Pretend::Bolt(BoltMove::Unlocked) => self.state = State::Lock(Bolt::Unlocked),
         }

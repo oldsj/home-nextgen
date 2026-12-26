@@ -219,6 +219,16 @@ fn refuses_settings_that_make_no_sense() {
         ("homekit_id = 3", "homekit_id = 2"),
         ("homekit_id = 2", "homekit_id = 1"),
         ("caller = \"homekit\"", "caller = \"nobody\""),
+        ("silent_after_minutes = 60", ""),
+        (
+            "silent_after_minutes = 60",
+            "silent_after_minutes = 60\nhomekit_id = 10",
+        ),
+        // A key never crosses a network in the clear.
+        (
+            "# [warnings]\n# send_to = \"http://127.0.0.1:7140/tide-cottage\"\n# key_file = \"data/warnings-key\"\n# still_here_file",
+            "[warnings]\nsend_to = \"http://192.0.2.7/tide-cottage\"\nkey_file = \"data/warnings-key\"\nstill_here_file",
+        ),
         (
             "may = [\"read\", \"control\", \"lock\"]",
             "may = [\"read\", \"control\"]",

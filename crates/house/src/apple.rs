@@ -153,10 +153,12 @@ async fn show(apple: &Apple, hub: &Hub) -> Result<Infallible, Error> {
     let accessories: Vec<Accessory> = apple
         .shown
         .iter()
-        .map(|shown| Accessory {
-            id: shown.id,
-            info: info(title(&shown.name), shown.id, shown.model),
-            kind: accessory(shown.kind, shown.dimmable),
+        .filter_map(|shown| {
+            Some(Accessory {
+                id: shown.id,
+                info: info(title(&shown.name), shown.id, shown.model),
+                kind: accessory(shown.kind, shown.dimmable)?,
+            })
         })
         .collect();
 
@@ -188,7 +190,7 @@ fn info(name: String, id: u64, model: &str) -> Info {
 }
 
 /// `gull-fan` is "Gull fan". People can rename it in Apple Home.
-fn title(name: &str) -> String {
+pub(crate) fn title(name: &str) -> String {
     let mut title = name.replace('-', " ");
     if let Some(first) = title.get_mut(..1) {
         first.make_ascii_uppercase();
@@ -196,15 +198,17 @@ fn title(name: &str) -> String {
     title
 }
 
-const fn accessory(kind: Kind, dimmable: bool) -> homekit::Kind {
-    match kind {
+/// `None`: Apple Home doesn't show these yet, and the settings refuse a `homekit_id` for them.
+const fn accessory(kind: Kind, dimmable: bool) -> Option<homekit::Kind> {
+    Some(match kind {
         Kind::Fan => homekit::Kind::Fan,
         Kind::Light => homekit::Kind::Light { dimmable },
         Kind::Plug => homekit::Kind::Outlet,
         Kind::Door => homekit::Kind::ContactSensor,
         // An order that got stuck on its way must not open the door later.
         Kind::Lock => homekit::Kind::Lock { timed: true },
-    }
+        Kind::Leak => return None,
+    })
 }
 
 /// What Apple Home is told about a device. Nothing when the state isn't known: there is no way to
@@ -236,9 +240,11 @@ fn states(state: State) -> Vec<Shown> {
             Shown::LockTarget(LockTarget::Unlocked),
         ],
         State::Lock(Bolt::Unknown) => vec![Shown::Lock(LockState::Unknown)],
-        State::Fan(None) | State::Light(None) | State::Plug(None) | State::Door(Door::Unknown) => {
-            Vec::new()
-        }
+        State::Fan(None)
+        | State::Light(None)
+        | State::Plug(None)
+        | State::Door(Door::Unknown)
+        | State::Leak(_) => Vec::new(),
     }
 }
 
@@ -270,7 +276,7 @@ fn command(kind: Kind, states: &[Shown]) -> Option<Command> {
             brightness: level,
         },
         Kind::Plug => Setting::Plug { on: on? },
-        Kind::Door | Kind::Lock => return None,
+        Kind::Door | Kind::Leak | Kind::Lock => return None,
     }))
 }
 
@@ -586,7 +592,7 @@ mod tests {
     #[test]
     fn a_lock_only_takes_an_order_in_time() {
         // Without this, an order that got stuck on its way could open the door later.
-        let lock = accessory(Kind::Lock, false);
+        let lock = accessory(Kind::Lock, false).unwrap();
         assert_eq!(lock, homekit::Kind::Lock { timed: true });
     }
 
