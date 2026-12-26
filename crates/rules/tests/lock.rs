@@ -19,6 +19,13 @@ const BOLT_MAX_AGE: u64 = 3;
 const CONFIRM: u64 = 2;
 const TRIES: u8 = 2;
 
+const fn wanted(turn: Turn) -> Bolt {
+    match turn {
+        Turn::Lock => Bolt::Locked,
+        Turn::Unlock => Bolt::Unlocked,
+    }
+}
+
 fn seconds(n: u64) -> Duration {
     Duration::from_secs(n)
 }
@@ -124,6 +131,11 @@ impl<T: Copy + PartialEq> Diary<T> {
         self.known(self.heard.len(), now)
     }
 
+    /// Did it say anything that was true after this moment?
+    fn news_since(&self, moment: u64) -> bool {
+        self.heard.iter().any(|heard| heard.at > moment)
+    }
+
     /// Was this known in every moment from `from` to `now`, with no report against it?
     fn all_the_time(&self, wanted: T, from: u64, now: u64) -> bool {
         if from < self.since {
@@ -152,6 +164,13 @@ impl<T: Copy + PartialEq> Diary<T> {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Order {
+    turn: Turn,
+    by_rule: bool,
+    given: u64,
+}
+
 #[derive(Clone)]
 struct Witness {
     now: u64,
@@ -159,8 +178,8 @@ struct Witness {
     told: u64,
     door: Diary<Door>,
     bolt: Diary<Bolt>,
-    /// The order that may still move the bolt, and whether a rule gave it.
-    on_its_way: Option<(Turn, bool)>,
+    /// The order that may still move the bolt.
+    on_its_way: Option<Order>,
     rule_orders: u8,
     jammed: bool,
     touched: u64,
@@ -271,7 +290,11 @@ impl Witness {
                     }
                     // The answer to a person comes first, so a second order would be a rule's.
                     let by_rule = asked.take().is_none_or(|turn| turn != order.turn());
-                    self.on_its_way = Some((order.turn(), by_rule));
+                    self.on_its_way = Some(Order {
+                        turn: order.turn(),
+                        by_rule,
+                        given: self.now,
+                    });
                     if by_rule {
                         seen.rule_orders += 1;
                         self.rule_orders += 1;
@@ -281,9 +304,10 @@ impl Witness {
                     }
                 }
                 Act::End(outcome) => {
-                    if self.on_its_way.take().is_none() {
+                    let Some(order) = self.on_its_way.take() else {
                         return Err("ended an order that wasn't there".into());
-                    }
+                    };
+                    self.check_end(order, *outcome, step)?;
                     seen.ended_by_door += u64::from(*outcome == Outcome::DoorNotClosed);
                     seen.not_confirmed += u64::from(*outcome == Outcome::NotConfirmed);
                 }
@@ -299,25 +323,62 @@ impl Witness {
             return Err("a person got no answer".into());
         }
         // An order that can still move the bolt must be safe now, not only when it was given.
-        match self.on_its_way {
-            Some((Turn::Lock, true)) if door != Door::Closed => {
+        if let Some(order) = self.on_its_way {
+            let answer = self.answer(order);
+            // Even a late report that the door wasn't closed: the order should never have been
+            // given.
+            let against = matches!(step, Step::Door(Door::Open | Door::Unknown, _));
+            if order.by_rule && (door != Door::Closed || against) {
                 return Err("auto-lock's order lives on, but the door isn't closed".into());
             }
-            Some((Turn::Lock, false)) if door == Door::Open => {
+            if order.turn == Turn::Lock && door == Door::Open {
                 return Err("a person's order lives on, but the door is open".into());
             }
-            _ => {}
-        }
-        // Even a late report that the door wasn't closed: the order should never have been given.
-        let against = matches!(step, Step::Door(Door::Open | Door::Unknown, _));
-        if against && matches!(self.on_its_way, Some((_, true))) {
-            return Err("auto-lock's order outlived a report against it".into());
+            if answer == Bolt::Jammed || answer == wanted(order.turn) {
+                return Err("the lock answered, and the order lives on".into());
+            }
+            if self.now - order.given >= CONFIRM {
+                return Err("an order without an answer lives on".into());
+            }
         }
         if self.jammed && keeper.alert() != Some(Alert::Jammed) {
             return Err("a jam without an alert".into());
         }
         seen.gave_up += u64::from(keeper.alert() == Some(Alert::NotLocking));
         Ok(())
+    }
+
+    /// What the lock says about this order. What it said before a person's order is no answer.
+    fn answer(&self, order: Order) -> Bolt {
+        if order.by_rule || self.bolt.news_since(order.given) {
+            self.bolt.now(self.now).unwrap_or_default()
+        } else {
+            Bolt::Unknown
+        }
+    }
+
+    /// Whoever waits for the order must be told what really happened.
+    fn check_end(&self, order: Order, outcome: Outcome, step: Step) -> Result<(), String> {
+        let door = self.door.now(self.now).unwrap_or_default();
+        let against = matches!(step, Step::Door(Door::Open | Door::Unknown, _));
+        let true_enough = match outcome {
+            Outcome::Done => self.answer(order) == wanted(order.turn),
+            Outcome::Jammed => self.answer(order) == Bolt::Jammed,
+            Outcome::DoorNotClosed => {
+                order.turn == Turn::Lock
+                    && (door == Door::Open || order.by_rule && (door != Door::Closed || against))
+            }
+            Outcome::NotConfirmed => self.now - order.given >= CONFIRM,
+            Outcome::Replaced => matches!(step, Step::Person(_)),
+            Outcome::Forgotten => matches!(step, Step::Forget | Step::ClockBack(_)),
+        };
+        if true_enough {
+            Ok(())
+        } else {
+            Err(format!(
+                "the order ended with {outcome:?}, which isn't true"
+            ))
+        }
     }
 
     /// The promises about a rule's order.
