@@ -2,14 +2,16 @@
 
 use std::sync::atomic::Ordering::Relaxed;
 
-use serde_json::json;
+use ed25519_dalek::Signer;
+use serde_json::{Value, json};
+use x25519_dalek::{PublicKey, StaticSecret};
 
 use super::{
-    CODE, Folder, LIGHT, LOCK, Rig, controller::Person, controller::request, create_state,
+    CODE, Folder, LIGHT, LOCK, Mood, Rig, controller::Person, controller::request, create_state,
 };
 use crate::{
-    SetupCode, State,
-    crypto::Refused,
+    Property, Refusal, SetupCode, State,
+    crypto::{Refused, derive_key, seal},
     frames::Direction,
     http::take_request,
     pairing::{Access, Setup, Verify, manage},
@@ -184,6 +186,134 @@ fn damaged_pairing_messages_let_nobody_in() {
             .pairing("owner")
             .is_some_and(|known| *known == owner)
     );
+}
+
+/// Anyone can encrypt the last message of pair-verify right. Only what is in it lets someone in.
+#[test]
+fn damage_inside_the_encryption_lets_nobody_in() {
+    let random = Random::new(5);
+    let folder = Folder::new();
+    create_state(&folder.state_file()).unwrap();
+    let access = Access::new(
+        Store::open(&folder.state_file()).unwrap(),
+        SetupCode::new(CODE).unwrap(),
+    );
+    let owner = Person::new("owner");
+    let pairing = Pairing {
+        id: owner.id.clone(),
+        key: owner.public(),
+        admin: true,
+    };
+    access.store().add(pairing).unwrap();
+    let mut verify = Verify::default();
+    let mut good = 0;
+    for round in 0..1500 {
+        let secret = StaticSecret::from([7; 32]);
+        let ours = PublicKey::from(&secret).to_bytes();
+        let m1 = encode(&[(tlv::STATE, &[1]), (tlv::PUBLIC_KEY, &ours)]);
+        let m2 = Tlv::parse(&verify.handle(&access, &m1).unwrap().0.tlv).unwrap();
+        let theirs: [u8; 32] = m2.get(tlv::PUBLIC_KEY).unwrap().try_into().unwrap();
+        let shared = secret.diffie_hellman(&PublicKey::from(theirs));
+        let (salt, info) = ("Pair-Verify-Encrypt-Salt", "Pair-Verify-Encrypt-Info");
+        let key = derive_key(shared.as_bytes(), salt, info).unwrap();
+        let signature = owner
+            .key
+            .sign(&[&ours, b"owner".as_slice(), &theirs].concat());
+        let inside = encode(&[
+            (tlv::IDENTIFIER, b"owner"),
+            (tlv::SIGNATURE, &signature.to_bytes()),
+        ]);
+        let sent = if round % 100 == 0 {
+            inside.clone()
+        } else {
+            random.damage(&inside)
+        };
+        let sealed = seal(&key, *b"PV-Msg03", b"", &sent).unwrap();
+        let m3 = encode(&[(tlv::STATE, &[3]), (tlv::ENCRYPTED, &sealed)]);
+        let (_, verified) = verify.handle(&access, &m3).unwrap();
+        good += u32::from(sent == inside);
+        // Something unknown at the end is fine. The name and the signature must be whole.
+        let whole = Tlv::parse(&sent).is_some_and(|items| {
+            items.get(tlv::IDENTIFIER) == Some(b"owner")
+                && items.get(tlv::SIGNATURE) == Some(&signature.to_bytes())
+        });
+        assert_eq!(verified.is_some(), whole, "{sent:?}");
+    }
+    assert!(good >= 15);
+}
+
+/// However it all falls together, what a controller was last told is so, or it was told an error.
+#[tokio::test]
+async fn a_controller_always_ends_up_with_the_truth() {
+    let rig = Rig::new().await;
+    let random = Random::new(6);
+    let owner = rig.let_in("owner", true);
+    let mut line = rig.session(&owner).await;
+    let value = |json: &Value| json["characteristics"][0]["value"].as_bool();
+    // What it believes, and what it follows.
+    let (mut told, mut follows): (Option<bool>, bool) = (None, false);
+    let mut heard = 0;
+    for step in 0..1500 {
+        let now = {
+            let states = rig.toys.states.lock().unwrap();
+            states[&(LIGHT, Property::On)] == State::On(true)
+        };
+        match random.below(6) {
+            0 | 1 => {
+                // Someone else, or the switch on the wall. Sometimes it goes back at once.
+                let mut on = now;
+                for _ in 0..=random.below(2) {
+                    on = !on;
+                    let state = State::On(on);
+                    let place = (LIGHT, Property::On);
+                    rig.toys.states.lock().unwrap().insert(place, state);
+                    rig.bridge.changed(LIGHT, state).unwrap();
+                }
+            }
+            2 => {
+                let (_, answer) = line.get("/characteristics?id=2.11").await;
+                heard += line.events.len(); // they came before the answer
+                line.events.clear();
+                told = value(&answer);
+            }
+            3 => {
+                let on = random.below(2) == 1;
+                let works = line.write((LIGHT, 11), json!(on)).await == 0;
+                told = if works { Some(on) } else { None };
+                if works {
+                    rig.bridge.changed(LIGHT, State::On(on)).unwrap();
+                }
+            }
+            4 => {
+                follows = random.below(4) > 0;
+                let body =
+                    json!({ "characteristics": [{ "aid": LIGHT, "iid": 11, "ev": follows }] });
+                line.json("PUT", "/characteristics", &body).await;
+            }
+            _ => {
+                // It drops out, or it is back. Whoever runs the devices says so.
+                let mut moods = rig.toys.moods.lock().unwrap();
+                if moods.remove(&LIGHT).is_none() {
+                    moods.insert(LIGHT, Mood::Refuses(Refusal::Unreachable));
+                } else {
+                    rig.bridge.changed(LIGHT, State::On(now)).unwrap();
+                }
+            }
+        }
+        // Another answer shows that everything before it has arrived.
+        line.get("/characteristics?id=3.21").await;
+        line.get("/characteristics?id=3.21").await;
+        while let Some(event) = line.events.pop_front() {
+            heard += 1;
+            told = value(&event);
+        }
+        let states = rig.toys.states.lock().unwrap();
+        let truth = states[&(LIGHT, Property::On)] == State::On(true);
+        if let (true, Some(told)) = (follows, told) {
+            assert_eq!(told, truth, "after step {step}");
+        }
+    }
+    assert!(heard > 50, "{heard}");
 }
 
 #[tokio::test]
