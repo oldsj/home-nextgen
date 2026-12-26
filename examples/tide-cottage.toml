@@ -130,8 +130,8 @@ caller = "homekit"
 name = "Tide Cottage"
 listen = "127.0.0.1:7118"
 # For an iPhone on the same network, `listen` is this computer's own fixed address there, and this
-# names the network. Everyone on it can then see the bridge. It is refused while a lock or a door
-# sensor has a `homekit_id`. Only with the owner's yes.
+# names the network. Everyone on it can then see the bridge. It is refused while anything but
+# a light or a fan has a `homekit_id`. Only with the owner's yes.
 #   announce_on = "eth0"
 state_file = "data/bridge.json"
 setup_code_file = "data/setup-code"

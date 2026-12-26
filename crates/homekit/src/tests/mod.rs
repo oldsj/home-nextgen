@@ -254,11 +254,7 @@ impl Rig {
     /// Makes someone a controller without the setup code, to save time.
     fn let_in(&self, name: &str, admin: bool) -> Person {
         let person = Person::new(name);
-        let pairing = Pairing {
-            id: person.id.clone(),
-            key: person.public(),
-            admin,
-        };
+        let pairing = Pairing::new(person.id.clone(), person.public(), admin);
         self.bridge.shared.access.store().add(pairing).unwrap();
         person
     }

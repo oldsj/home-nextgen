@@ -270,16 +270,17 @@ fn others_reach_the_bridge_only_on_purpose_and_never_a_lock() {
         assert_ne!(settings, EXAMPLE);
         Settings::parse(&settings).is_ok()
     };
-    let (door, lock) = ("homekit_id = 8\n", "homekit_id = 9\n");
-    assert!(reach("192.0.2.7:7118", &[door, lock]));
-    assert!(!reach("192.0.2.7:7118", &[door]));
-    assert!(!reach("192.0.2.7:7118", &[lock]));
+    let [plug, door, lock] = ["homekit_id = 7\n", "homekit_id = 8\n", "homekit_id = 9\n"];
+    assert!(reach("192.0.2.7:7118", &[plug, door, lock]));
+    assert!(!reach("192.0.2.7:7118", &[plug, door]));
+    assert!(!reach("192.0.2.7:7118", &[plug, lock]));
+    assert!(!reach("192.0.2.7:7118", &[door, lock]));
     for listen in [
         "0.0.0.0:7118",
         "127.0.0.1:7118",
         "9.9.9.9:7118",
         "[::]:7118",
     ] {
-        assert!(!reach(listen, &[door, lock]), "{listen}");
+        assert!(!reach(listen, &[plug, door, lock]), "{listen}");
     }
 }

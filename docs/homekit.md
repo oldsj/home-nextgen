@@ -1,8 +1,10 @@
 # How it talks to Apple Home
 
-**We use our own small HomeKit server in Rust (`crates/homekit`), for pretend devices now, and later for lights and fans.** A real lock has to wait for more proof: see the end.
+**We use our own small HomeKit server in Rust (`crates/homekit`), for lights and fans.** So far they are pretend ones.
 
-Decided on December 26, 2026, by the agent that looks after this project. The owner can turn it around.
+Decided by the owner on December 26, 2026, who normally wants no sign-in code of our own. This is an exception, for lights and fans only. **A real door or lock is a decision of its own,** and has to wait for more proof: see the end.
+
+Only we would notice a mistake in it, so two controllers that aren't ours stay part of the tests: `check.py`, and Apple's own protocol code (`apple/`).
 
 Apple lets anyone build a HomeKit accessory for their own use, but offers no server for one. We compared three ways, all with pretend devices on one computer.
 
@@ -19,7 +21,7 @@ Memory is resident memory on 64-bit ARM Linux in a container (`experiments/homek
 
 **The old library is out.** Nobody maintains it, so reviving it would make it ours to look after anyway.
 
-**The Node helper is the way back.** It has years of real use, which ours doesn't. But it needs about 30 times the memory and a second process to supervise. When told to use one network address, it still listens on all of them, on purpose, and we would have to keep others out ourselves. Changing over later is real work: our front end is one file (`crates/house/src/apple.rs`), but the service can't talk to a helper yet, and everyone would have to pair again.
+**The Node helper isn't built, but it is the way back.** It has years of real use, which ours doesn't. But it needs about 30 times the memory and a second process to supervise. When told to use one network address, it still listens on all of them, on purpose, and we would have to keep others out ourselves. Changing over later is real work: our front end is one file (`crates/house/src/apple.rs`), but the service can't talk to a helper yet, and everyone would have to pair again.
 
 ## What ours does and doesn't do
 
@@ -27,19 +29,19 @@ Memory is resident memory on 64-bit ARM Linux in a container (`experiments/homek
 - The cryptography comes from maintained crates (RustCrypto and dalek). The one part that is ours is SRP, the exchange that proves someone knows the setup code: about 100 lines on top of a big-number crate.
 - A lock takes only timed orders, so one that got stuck on its way can't open the door later.
 - What isn't known is an error for whoever asks, and Apple Home then says that the device doesn't respond.
-- Only its own computer can use it, unless the settings name a network (`announce_on`). Then it listens at the computer's address on that network, and announces itself there and nowhere else. The settings are refused when Apple Home would see a lock or a door sensor there. The computer needs a fixed address: after a change the service has to be started again. The made-up house doesn't use this.
+- Only its own computer can use it, unless the settings name a network (`announce_on`). Then it listens at the computer's address on that network, and announces itself there and nowhere else. The settings are refused when Apple Home would see anything but lights and fans there. The computer needs a fixed address: after a change the service has to be started again. The made-up house doesn't use this.
 
 Limits we know of:
 
 - **Apple Home isn't told when a device goes silent, a door sensor included.** It shows the last state, such as "closed", until it asks again. The rules aren't fooled: for them the door is unknown.
 - **Before the first pairing**, someone on the same network can keep the owner waiting, or use up the 100 tries at the setup code. Then nobody can pair until the owner resets it at the computer (`house forget-controllers`, as the user that the service runs as). They can't get in that way.
-- A flood of connections from one computer can't keep a paired owner out. It costs some processor time and slows down connecting. All strangers together get at most 100 answers a second, which is what the 10 ms are for.
-- When the disk is full, removing a controller fails, with an error, and that controller keeps its access.
+- A flood of connections can't end the session of a controller that is paired. It costs some processor time and slows down connecting. From one computer it can't keep anybody from connecting either. All strangers together get at most 100 answers a second, which is what the 10 ms are for.
+- When the disk is full, removing a controller fails, with an error, and that controller keeps its access. When only the very last step of saving fails, there is an error too, but the controller is out. A power cut could then bring it back.
 - Restoring an old copy of the state file brings removed controllers back, and nothing lists them yet.
 
 ## What is proven, and what isn't
 
-Checked: a review by a second AI model instance that didn't write it, which found and fixed faults; our own tests, many of which try to break in; `check.py`, with a controller written by others; `apple/`, which runs the protocol code from Apple's own system; and both of them against the whole service with the made-up house.
+Checked: reviews of the pairing by two different AI models that didn't write it; our own tests, many of which try to break in; `check.py`, with a controller written by others; `apple/`, which runs the protocol code from Apple's own system; and both of them against the whole service with the made-up house.
 
 **Not checked by anyone yet:** a real iPhone and the Home app, a home hub, the announcement on a real network, the small computer itself, and weeks of running.
 

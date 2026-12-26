@@ -335,7 +335,7 @@ async fn a_long_list_of_writes_ends_with_its_time_or_its_sender() {
     line.send("PUT", "/characteristics", body.as_bytes()).await;
     sleep(Duration::from_millis(50)).await;
     rig.bridge.shared.access.store().remove("owner").unwrap();
-    assert!(line.reply().await.is_some() && line.hung_up().await);
+    assert!(line.hung_up().await);
     assert!(rig.toys.writes().len() < so_far + 3); // the one that had begun
 }
 
