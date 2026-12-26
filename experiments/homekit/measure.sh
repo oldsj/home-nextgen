@@ -119,4 +119,4 @@ await held
 sleep 2
 sample "$controllers controllers"
 in_server sh -c 'echo "threads: $(ls /proc/$(cat /tmp/pid)/task | wc -l)"'
-mark done
+mark "done"

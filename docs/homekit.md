@@ -1,0 +1,47 @@
+# How it talks to Apple Home
+
+**We use our own small HomeKit server in Rust (`crates/homekit`), for pretend devices now, and later for lights and fans.** A real lock has to wait for more proof: see the end.
+
+Apple lets anyone build a HomeKit accessory for their own use, but offers no server for one. We compared three ways, all with pretend devices on one computer.
+
+| | Our own, in Rust | HAP-NodeJS in a helper process | Reviving an old Rust library |
+|---|---|---|---|
+| Memory with 8 controllers | **3.2 MB, whole service** | 96 MB, plus the service | 5 MB, plus the service |
+| Start to first answer | 4 ms | 146 ms | 4 ms |
+| An independent controller's 12 steps | All | All | Not usable as it is |
+| Apple's own protocol code | Passes | Passes | Not tried |
+| Who keeps it safe | We do | Two active maintainers, 20 packages, Node's security releases | Nobody |
+| Processes to look after | 1 | 2 | 1 |
+
+Memory is resident memory on 64-bit ARM Linux in a container (`experiments/homekit/measure.sh`), not on the small computer it is meant for.
+
+**The old library is out.** It is unmaintained, and our review found problems serious enough not to use it.
+
+**The Node helper is the way back.** It has years of real use, which ours doesn't. But it needs about 30 times the memory and a second process to supervise. When told to use one network address, it still listens on all of them, on purpose, and we would have to keep others out ourselves. The front end is one file (`crates/house/src/apple.rs`), so changing over later stays cheap. Everyone would have to pair again.
+
+## What ours does and doesn't do
+
+- Pairing, encrypted sessions, reads, writes, timed writes, events, and adding or removing controllers. No cameras, no Thread, no Bluetooth.
+- The cryptography comes from maintained crates (RustCrypto and dalek). The one part that is ours is SRP, the exchange that proves someone knows the setup code: about 100 lines on top of a big-number crate.
+- A lock takes only timed orders, so one that got stuck on its way can't open the door later.
+- What isn't known is an error, and Apple Home then says that the device doesn't respond. It never shows a guess.
+- The announcement on the network is off. In the made-up house nothing turns it on.
+
+Limits we know of:
+
+- Someone on the same network can use up the 100 tries at the setup code before the first pairing. Then nobody can pair until the owner resets it. They can't get in that way.
+- Strangers can keep the processor busy with setup attempts, within a limit.
+- Apple Home isn't told when a device stops responding. It notices at its next look.
+- Restoring an old backup of the state file brings removed controllers back.
+
+## What is proven, and what isn't
+
+Checked: our own tests, most of which try to break in; `check.py`, with a controller written by others; `apple/`, which runs the protocol code from Apple's own system; and both of them against the whole service with the made-up house.
+
+**Not checked by anyone yet:** a real iPhone and the Home app, a home hub, the announcement on a real network, the small computer itself, and weeks of running.
+
+Before a real lock, all of these:
+
+1. An independent review of the pairing code by a person or tool that had no part in writing it.
+2. A test pairing with a real iPhone, with pretend devices only.
+3. A few weeks of lights or fans without surprises.
