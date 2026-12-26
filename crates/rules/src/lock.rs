@@ -83,6 +83,9 @@ pub enum Event {
     Bolt(Report<Bolt>),
     /// Somebody who may do so asks for the bolt to move.
     Person(BoltOrder),
+    /// The driver took the order on its way: from now on the bolt may move, and what the lock
+    /// says after this is about this order.
+    Taken,
     /// Nothing known so far can be trusted, such as after the computer slept.
     Forget,
 }
@@ -127,6 +130,7 @@ struct Sent {
     turn: Turn,
     by_rule: bool,
     at: Duration,
+    taken: Option<Duration>,
 }
 
 /// Looks after one bolt and its door.
@@ -148,6 +152,8 @@ pub struct Keeper {
     /// Orders by auto-lock since the bolt was last locked or the door last open.
     tries: u8,
     alert: Option<Alert>,
+    /// When the bolt was last known locked or the door known open. A jam before that is over.
+    good_at: Duration,
 }
 
 impl Keeper {
@@ -163,6 +169,7 @@ impl Keeper {
             sent: None,
             tries: 0,
             alert: None,
+            good_at: now,
         }
     }
 
@@ -218,8 +225,17 @@ impl Keeper {
                     self.waiting_since = None;
                 }
                 self.bolt.take(now, report);
+                // Even a late one: something pushed against the bolt.
+                if report.value == Bolt::Jammed && report.at >= self.good_at {
+                    self.jammed();
+                }
             }
             Event::Person(order) => self.person(order, &mut acts),
+            Event::Taken => {
+                if let Some(sent) = &mut self.sent {
+                    sent.taken.get_or_insert(now);
+                }
+            }
             Event::Forget => self.forget(now, &mut acts),
         }
 
@@ -247,6 +263,7 @@ impl Keeper {
             turn: order.turn(),
             by_rule: false,
             at: self.now,
+            taken: None,
         });
         acts.push(Act::Move(order));
     }
@@ -255,6 +272,7 @@ impl Keeper {
         self.end(Outcome::Forgotten, acts);
         self.door.forget(now);
         self.bolt.forget(now);
+        self.good_at = self.good_at.min(now);
     }
 
     fn end(&mut self, outcome: Outcome, acts: &mut Vec<Act>) {
@@ -274,9 +292,11 @@ impl Keeper {
     /// Is the order on its way over?
     fn check_sent(&mut self, acts: &mut Vec<Act>) {
         let Some(sent) = self.sent else { return };
-        // What the lock said before a person's order is no answer to it. Auto-lock only sends one
-        // while the bolt is known to be unlocked, so for that any other state is news.
-        let answer = if sent.by_rule || self.bolt.report.at > sent.at {
+        // What the lock said before its driver took a person's order is no answer to it: it can
+        // still be about the order before. Auto-lock only sends one while the bolt is known to be
+        // unlocked, so for that any other state is news.
+        let about_it = sent.taken.is_some_and(|taken| self.bolt.report.at > taken);
+        let answer = if sent.by_rule || about_it {
             self.bolt()
         } else {
             Bolt::Unknown
@@ -297,14 +317,25 @@ impl Keeper {
     /// Only a locked bolt or an open door gives auto-lock new tries. A connection that comes
     /// and goes doesn't, and a jam uses them all up.
     fn check_tries(&mut self) {
-        if self.bolt() == Bolt::Locked || self.door() == Door::Open {
+        let locked = (self.bolt() == Bolt::Locked).then_some(self.bolt.report.at);
+        let open = (self.door() == Door::Open).then_some(self.door.report.at);
+        if let Some(at) = locked.max(open) {
             self.tries = 0;
             self.alert = None;
+            self.good_at = self.good_at.max(at);
         }
         if self.bolt() == Bolt::Jammed {
-            self.tries = self.limits.tries;
-            self.alert = Some(Alert::Jammed);
+            self.jammed();
         }
+        // Whatever is known by now: the last try is over, and nobody saw the bolt lock.
+        if self.sent.is_none() && self.tries >= self.limits.tries {
+            self.alert.get_or_insert(Alert::NotLocking);
+        }
+    }
+
+    fn jammed(&mut self) {
+        self.tries = self.limits.tries;
+        self.alert = Some(Alert::Jammed);
     }
 
     /// The only place a rule moves the bolt.
@@ -316,7 +347,6 @@ impl Keeper {
             return;
         }
         if self.tries >= self.limits.tries {
-            self.alert.get_or_insert(Alert::NotLocking);
             return;
         }
         self.tries += 1;
@@ -324,6 +354,7 @@ impl Keeper {
             turn: Turn::Lock,
             by_rule: true,
             at: self.now,
+            taken: None,
         });
         acts.push(Act::Move(BoltOrder::lock()));
     }

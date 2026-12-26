@@ -17,7 +17,7 @@ use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio::time::{Instant, sleep, sleep_until};
 
-use crate::hub::{Driver, Job, Link, SendError};
+use crate::hub::{Driver, Job, Link, Order, SendError};
 use crate::log;
 use crate::settings;
 pub(crate) use client::read_token;
@@ -321,11 +321,15 @@ impl Bond {
     }
 
     async fn work(&mut self, job: Job) {
-        let Job::Set {
+        let link = self.fan.as_ref().or(self.light.as_ref());
+        let (Job::Set(job), Some(link)) = (job, link) else {
+            return;
+        };
+        let Some(Order {
             setting,
             until,
             answer,
-        } = job
+        }) = job.take(link)
         else {
             return;
         };
