@@ -163,3 +163,51 @@ fn trimmed(number: &[u8]) -> &[u8] {
     let zeros = number.iter().take_while(|byte| **byte == 0).count();
     number.get(zeros..).unwrap_or_default()
 }
+
+/// The controller's side, for the tests.
+#[cfg(test)]
+pub(crate) mod client {
+    use super::{Element, G, Hash, LENGTH, N, USER, bytes, hash, multiplier, trimmed};
+    use crypto_bigint::{U256, U512, U3072};
+
+    pub(crate) fn modulus() -> [u8; LENGTH] {
+        *bytes(N)
+    }
+
+    /// Its public key A, its proof, and K. `trim` leaves out leading zeros, as Apple's HomeKitADK does.
+    pub(crate) fn prove(
+        code: &str,
+        salt: &[u8],
+        server: &[u8],
+        secret: U256,
+        trim: bool,
+    ) -> ([u8; LENGTH], Hash, Hash) {
+        let a = *bytes(&Element::new(&G).pow(&secret).retrieve());
+        let x = hash(&[salt, hash(&[USER, b":", code.as_bytes()]).as_ref()]);
+        let x = U512::from_be_slice(x.as_ref());
+        let u = U512::from_be_slice(hash(&[&a, server]).as_ref());
+        // S = (B - k * g^x) ^ (a + u * x)
+        let base =
+            Element::new(&U3072::from_be_slice(server)) - multiplier() * Element::new(&G).pow(&x);
+        let shared = bytes(&(base.pow(&secret) * base.pow(&u).pow(&x)).retrieve());
+        let (key, proof) = prove_with(salt, &a, server, shared.as_ref(), trim);
+        (a, proof, key)
+    }
+
+    /// K and the proof for a shared secret, however it was come by.
+    pub(crate) fn prove_with(
+        salt: &[u8],
+        a: &[u8],
+        server: &[u8],
+        shared: &[u8],
+        trim: bool,
+    ) -> (Hash, Hash) {
+        let form = |number| if trim { trimmed(number) } else { number };
+        let key = hash(&[form(shared)]);
+        let pairs = hash(&[bytes(N).as_ref()]).into_iter().zip(*hash(&[&[5]]));
+        let group: Vec<u8> = pairs.map(|(n, g)| n ^ g).collect();
+        let user = hash(&[USER]);
+        let proof = hash(&[&group, user.as_ref(), salt, form(a), server, key.as_ref()]);
+        (key, proof)
+    }
+}

@@ -47,6 +47,8 @@ mod pairing;
 mod server;
 mod srp;
 mod store;
+#[cfg(test)]
+mod tests;
 mod tlv;
 
 use std::{

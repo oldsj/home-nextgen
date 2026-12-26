@@ -1,0 +1,133 @@
+//! What must stay the same between two runs.
+
+use std::{fs, os::unix::fs::PermissionsExt};
+
+use super::{Folder, Rig, accessories, controller::Person, create_state, info};
+use crate::{Error, accessory::Database, store::Store};
+
+#[test]
+fn a_state_file_that_isnt_right_is_refused_and_left_alone() {
+    let folder = Folder::new();
+    let path = folder.state_file();
+    assert!(Store::open(&path).is_err()); // no file: no silent new identity
+    create_state(&path).unwrap();
+    assert!(create_state(&path).is_err());
+    let good = fs::read(&path).unwrap();
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert!(Store::open(&path).is_ok());
+
+    let mut damaged: Vec<Vec<u8>> = (0..good.len() - 1)
+        .step_by(7)
+        .map(|size| good[..size].to_vec())
+        .collect();
+    for at in 0..good.len() - 1 {
+        let mut bytes = good.clone();
+        bytes[at] ^= 1;
+        damaged.push(bytes);
+    }
+    for bytes in damaged {
+        fs::write(&path, &bytes).unwrap();
+        assert!(matches!(Store::open(&path), Err(Error::State(_))));
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+    }
+
+    fs::write(&path, &good).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+    assert!(matches!(Store::open(&path), Err(Error::State(_))));
+}
+
+#[tokio::test]
+async fn what_cant_be_saved_doesnt_happen() {
+    let rig = Rig::new().await;
+    rig.let_in("owner", true);
+    let folder =
+        |mode| fs::set_permissions(&rig.folder.0, fs::Permissions::from_mode(mode)).unwrap();
+    let guest = Person::new("guest");
+    let pairing = crate::store::Pairing {
+        id: guest.id.clone(),
+        key: guest.public(),
+        admin: false,
+    };
+    folder(0o500);
+    {
+        let mut store = rig.bridge.shared.access.store();
+        assert!(
+            store.add(pairing).is_err()
+                && store.remove("owner").is_err()
+                && store.count_setup().is_err()
+        );
+    }
+    folder(0o700);
+    assert_eq!(rig.ids(), ["owner"]);
+    assert_eq!(rig.restart().await.ids(), ["owner"]);
+}
+
+/// Apple Home hangs rooms and scenes on these. A number may be added, but never changed.
+#[test]
+fn ids_never_change() {
+    let mut all = accessories();
+    all.push(crate::Accessory {
+        id: 6,
+        info: info("Outlet"),
+        kind: crate::Kind::Outlet,
+    });
+    all.push(crate::Accessory {
+        id: 7,
+        info: info("Switch"),
+        kind: crate::Kind::Switch,
+    });
+    let list = Database::new(&info("Bridge"), &all)
+        .unwrap()
+        .to_json(|_| serde_json::Value::Null);
+    let mut ids = String::new();
+    for accessory in list["accessories"].as_array().unwrap() {
+        ids += &format!("{}:", accessory["aid"]);
+        for service in accessory["services"].as_array().unwrap() {
+            ids += &format!(" {}={}", service["iid"], service["type"].as_str().unwrap());
+            for it in service["characteristics"].as_array().unwrap() {
+                ids += &format!(" {}={}", it["iid"], it["type"].as_str().unwrap());
+            }
+        }
+        ids += "\n";
+    }
+    let same = "1=3E 2=14 3=20 4=21 5=23 6=30 7=52";
+    let wanted = format!(
+        "1: {same} 8=A2 9=37\n\
+         2: {same} 10=43 11=25 12=8\n\
+         3: {same} 20=B7 21=B0 22=29\n\
+         4: {same} 50=80 51=6A\n\
+         5: {same} 60=45 61=1D 62=1E\n\
+         6: {same} 30=47 31=25 32=26\n\
+         7: {same} 40=49 41=25\n"
+    );
+    assert_eq!(ids, wanted);
+}
+
+#[test]
+fn the_config_number_changes_only_with_the_accessories() {
+    let folder = Folder::new();
+    create_state(&folder.state_file()).unwrap();
+    let number = |accessories: &[crate::Accessory]| {
+        let layout = Database::new(&info("Bridge"), accessories)
+            .unwrap()
+            .layout();
+        Store::open(&folder.state_file())
+            .unwrap()
+            .config_number(layout)
+            .unwrap()
+    };
+    let mut all = accessories();
+    let first = number(&all);
+    assert_eq!(number(&all), first);
+    let last = all.pop().unwrap();
+    assert_eq!(number(&all), first + 1);
+    all.push(last);
+    assert_eq!(number(&all), first + 2);
+
+    let duplicate = all[0].clone();
+    all.push(duplicate);
+    assert!(Database::new(&info("Bridge"), &all).is_err());
+}
