@@ -18,6 +18,9 @@ listen = "127.0.0.1:7117"
 # device later, because it hangs rooms and scenes on it.
 #
 # A light can dim, unless it has `dimmable = false`. Then Apple Home shows no brightness.
+#
+# A device that says nothing for `silent_after_minutes` is unknown. A door and a lock have to say how
+# long that is. For the others it is 5.
 
 [[devices]]
 name = "gull-fan"

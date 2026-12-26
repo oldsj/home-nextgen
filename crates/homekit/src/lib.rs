@@ -92,6 +92,21 @@ pub trait Devices: Send + Sync + 'static {
         state: State,
     ) -> impl Future<Output = Result<(), Refusal>> + Send;
 
+    /// The same for several properties of one accessory that came in one request, such as "off" and "speed 0".
+    /// They get one answer. By default they are written one after the other.
+    fn write_together(
+        &self,
+        accessory: u64,
+        states: &[State],
+    ) -> impl Future<Output = Result<(), Refusal>> + Send {
+        async move {
+            for state in states {
+                self.write(accessory, *state).await?;
+            }
+            Ok(())
+        }
+    }
+
     /// Someone wants to see which one it is. 1 is the bridge itself.
     fn identify(&self, _accessory: u64) {}
 }
@@ -112,6 +127,14 @@ impl<D: Devices> Devices for Arc<D> {
         state: State,
     ) -> impl Future<Output = Result<(), Refusal>> + Send {
         D::write(self, accessory, state)
+    }
+
+    fn write_together(
+        &self,
+        accessory: u64,
+        states: &[State],
+    ) -> impl Future<Output = Result<(), Refusal>> + Send {
+        D::write_together(self, accessory, states)
     }
 
     fn identify(&self, accessory: u64) {

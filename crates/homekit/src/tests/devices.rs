@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use tokio::time::{sleep, timeout};
 
 use super::{CODE, DOOR, FAN, LIGHT, LOCK, Mood, Rig, controller::Person};
-use crate::{Contact, LockState, LockTarget, Property, Refusal, State};
+use crate::{Contact, LockState, LockTarget, Property, Refusal, State, server::Limits};
 
 const LIGHT_ON: (u64, u64) = (LIGHT, 11);
 const LOCK_TARGET: (u64, u64) = (LOCK, 62);
@@ -79,6 +79,13 @@ async fn from_setup_to_control() {
         writes.iter().map(|(_, state)| *state).collect::<Vec<_>>(),
         wanted
     );
+    // Each accessory gets its own at once: "off" and "speed 0" are one order, not two.
+    let mut together = rig.toys.together.lock().unwrap().clone();
+    together.sort_by_key(|(id, _)| *id);
+    assert_eq!(
+        together,
+        [(LIGHT, wanted[..2].to_vec()), (FAN, wanted[2..].to_vec())]
+    );
     assert_eq!(*rig.toys.identified.lock().unwrap(), [FAN]);
     let (status, body) = line.get("/characteristics?id=2.11,3.22,4.51").await;
     let wanted = json!({ "characteristics": [
@@ -86,6 +93,23 @@ async fn from_setup_to_control() {
         { "aid": 4, "iid": 51, "value": 0 },
     ] });
     assert_eq!((status, body), (200, wanted));
+}
+
+#[tokio::test]
+async fn the_same_property_twice_is_two_writes() {
+    let rig = Rig::new().await;
+    let owner = rig.let_in("owner", true);
+    let mut line = rig.session(&owner).await;
+    let body = json!({ "characteristics": [
+        { "aid": FAN, "iid": 21, "value": true }, { "aid": FAN, "iid": 22, "value": 40 },
+        { "aid": FAN, "iid": 21, "value": false },
+    ] });
+    assert_eq!(line.json("PUT", "/characteristics", &body).await.0, 204);
+    let on = vec![State::Active(true), State::Speed(40)];
+    assert_eq!(
+        *rig.toys.together.lock().unwrap(),
+        [(FAN, on), (FAN, vec![State::Active(false)])]
+    );
 }
 
 #[tokio::test]
@@ -162,6 +186,27 @@ async fn a_late_or_repeated_request_doesnt_open_the_lock() {
         rig.toys.writes(),
         [(LOCK, State::LockTarget(LockTarget::Unlocked))]
     );
+}
+
+#[tokio::test]
+async fn nobody_can_prepare_to_open_the_lock_much_later() {
+    let rig = Rig::with(Limits {
+        timed_write: Duration::from_millis(20),
+        ..super::limits()
+    })
+    .await;
+    let owner = rig.let_in("owner", true);
+    let mut line = rig.session(&owner).await;
+    for ttl in [5000, u64::MAX] {
+        let prepared = line
+            .json("PUT", "/prepare", &json!({ "ttl": ttl, "pid": 1 }))
+            .await;
+        assert_eq!(prepared.0, 200);
+        sleep(Duration::from_millis(40)).await;
+        let open = json!({ "characteristics": [{ "aid": LOCK, "iid": 62, "value": 0 }], "pid": 1 });
+        assert_eq!(line.json("PUT", "/characteristics", &open).await.0, 207);
+    }
+    assert!(rig.toys.writes().is_empty());
 }
 
 /// The one that matters most: a lock nobody knows about must never look locked.

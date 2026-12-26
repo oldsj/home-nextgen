@@ -254,10 +254,43 @@ async fn an_order_that_may_have_arrived_is_not_sent_again() {
     house.bond.mood(Mood::HangsUp);
     let sent = house.fan(Some(true), None).await;
     assert_eq!(sent, Err(SendError::NotConfirmed));
+    // Whoever asked and everybody else know at once that nothing is certain now.
+    assert!(house.state("sea-fan").is_unknown());
     house.bond.mood(Mood::Fine);
     // It did arrive, and that comes out.
     house.fan_is(Some((true, 50))).await;
     assert_eq!(house.bond.orders(), ["TurnOn"]);
+}
+
+#[tokio::test]
+async fn a_refused_level_is_forgotten() {
+    let house = House::ready(NO_PUSH_NEEDED).await;
+    house.bond.mood(Mood::Refuses);
+    for sent in [
+        house.fan(Some(true), Some(100)).await,
+        house.light(Some(true), Some(10)).await,
+    ] {
+        assert_eq!(sent, Err(SendError::Failed));
+    }
+    house.bond.mood(Mood::Fine);
+    house.fan_is(Some((false, 50))).await;
+    assert_eq!(house.fan(Some(true), None).await, Ok(()));
+    assert_eq!(house.light(Some(true), None).await, Ok(()));
+    assert_eq!(house.bond.orders(), ["TurnOn", "TurnLightOn"]);
+}
+
+#[tokio::test]
+async fn something_that_is_no_fan_gets_no_order() {
+    let house = House::ready(NO_PUSH_NEEDED).await;
+    // The next time it is there, it is something else.
+    house.bond.mood(Mood::Gone);
+    house.fan_is(None).await;
+    house.bond.mood(Mood::NoFan);
+    until(|| !house.state("sea-lamp").is_unknown()).await;
+    for (on, speed) in [(true, None), (true, Some(50)), (false, None)] {
+        assert_eq!(house.fan(Some(on), speed).await, Err(SendError::Failed));
+    }
+    assert!(house.bond.orders().is_empty());
 }
 
 #[tokio::test]

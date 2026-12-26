@@ -243,22 +243,25 @@ fn states(state: State) -> Vec<Shown> {
 }
 
 /// What a write in Apple Home asks for. `None`: nothing that a device can do.
-fn command(kind: Kind, state: Shown) -> Option<Command> {
-    let (on, level) = match state {
-        Shown::On(on) | Shown::Active(on) => (Some(on), None),
-        // Zero is off.
-        Shown::Brightness(percent) | Shown::Speed(percent) => match Level::new(percent) {
-            Some(level) => (None, Some(level)),
-            None => (Some(false), None),
-        },
-        Shown::LockTarget(target) => {
-            return Some(Command::Turn(match target {
-                LockTarget::Locked => Turn::Lock,
-                LockTarget::Unlocked => Turn::Unlock,
-            }));
+fn command(kind: Kind, states: &[Shown]) -> Option<Command> {
+    let (mut on, mut level) = (None, None);
+    for state in states {
+        match *state {
+            Shown::On(wanted) | Shown::Active(wanted) => on = Some(wanted && on != Some(false)),
+            // Zero is off, whatever else it says.
+            Shown::Brightness(percent) | Shown::Speed(percent) => match Level::new(percent) {
+                Some(wanted) => level = Some(wanted),
+                None => on = Some(false),
+            },
+            Shown::LockTarget(target) => {
+                return Some(Command::Turn(match target {
+                    LockTarget::Locked => Turn::Lock,
+                    LockTarget::Unlocked => Turn::Unlock,
+                }));
+            }
+            Shown::Contact(_) | Shown::Lock(_) => return None,
         }
-        Shown::Contact(_) | Shown::Lock(_) => return None,
-    };
+    }
     Some(Command::Set(match kind {
         Kind::Fan => Setting::Fan { on, speed: level },
         Kind::Light => Setting::Light {
@@ -395,18 +398,20 @@ impl Devices for House {
     }
 
     async fn write(&self, id: u64, state: Shown) -> Result<(), Refusal> {
+        self.write_together(id, &[state]).await
+    }
+
+    async fn write_together(&self, id: u64, states: &[Shown]) -> Result<(), Refusal> {
         let name = self.names.get(&id).ok_or(Refusal::Unreachable)?;
         let kind = self.front.kind(name).ok_or(Refusal::Unreachable)?;
-        let command = command(kind, state).ok_or(Refusal::NotNow)?;
+        let command = command(kind, states).ok_or(Refusal::NotNow)?;
         let (front, name, tell) = (self.front.clone(), name.clone(), self.tell.clone());
-        let Shown::LockTarget(target) = state else {
+        let &[Shown::LockTarget(target)] = states else {
             // In a task of its own, because Apple Home may stop waiting.
             let sent = tokio::spawn(async move {
                 let result = front.send(&name, command).await;
-                if result.is_err() {
-                    // It may show what somebody asked for.
-                    let _ = tell.send(id);
-                }
+                // It may show what somebody asked for, or an error because it stopped waiting.
+                let _ = tell.send(id);
                 result
             });
             return sent
@@ -683,6 +688,24 @@ mod tests {
             let bolt = read_bolt(&house).await;
             assert_eq!(bolt, [Shown::Lock(LockState::Unlocked), UNLOCKED]);
             assert_eq!(listener.hear(&house).await, bolt);
+        }
+    }
+
+    #[test]
+    fn what_comes_together_is_one_order_and_off_wins() {
+        let fan = |states: &[Shown]| match command(Kind::Fan, states) {
+            Some(Command::Set(Setting::Fan { on, speed })) => (on, speed.map(Level::percent)),
+            _ => unreachable!(),
+        };
+        let (on, off) = (Shown::Active(true), Shown::Active(false));
+        for (states, wanted) in [
+            (vec![off, Shown::Speed(0)], (Some(false), None)),
+            (vec![Shown::Speed(0), on], (Some(false), None)),
+            (vec![on, Shown::Speed(30)], (Some(true), Some(30))),
+            (vec![Shown::Speed(30), off], (Some(false), Some(30))),
+            (vec![Shown::Speed(30)], (None, Some(30))),
+        ] {
+            assert_eq!(fan(&states), wanted, "{states:?}");
         }
     }
 

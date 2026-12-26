@@ -89,6 +89,17 @@ async fn what_cant_be_saved_doesnt_happen() {
     assert_eq!(rig.restart().await.ids(), ["owner"]);
 }
 
+/// The power went off just before the new file took the place of the old one.
+#[tokio::test]
+async fn a_save_that_was_cut_short_doesnt_stop_the_next() {
+    let rig = Rig::new().await;
+    rig.let_in("owner", true);
+    rig.let_in("guest", false);
+    fs::write(rig.folder.0.join("homekit.json.new"), "half of i").unwrap();
+    rig.bridge.shared.access.store().remove("guest").unwrap();
+    assert_eq!(rig.restart().await.ids(), ["owner"]);
+}
+
 /// Otherwise the one that saves last brings back whom the other one removed.
 #[tokio::test]
 async fn a_state_file_belongs_to_one_program_at_a_time() {

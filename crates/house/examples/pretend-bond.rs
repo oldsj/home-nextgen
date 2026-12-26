@@ -6,7 +6,7 @@
 //! ```
 //!
 //! Then type `power 1`, `speed 3`, `light 0` or `brightness 60` to play somebody with the fan's own
-//! remote, or a mood: `fine`, `refuses`, `stuck`, `hangs-up`, `nonsense`, `gone`.
+//! remote, or a mood: `fine`, `refuses`, `stuck`, `hangs-up`, `nonsense`, `no-fan`, `gone`.
 
 #![allow(
     clippy::expect_used,
@@ -41,6 +41,8 @@ pub enum Mood {
     HangsUp,
     /// Says things about its state that can't be.
     Nonsense,
+    /// The device is a fireplace: it can be turned on, and it has no speeds.
+    NoFan,
     /// Nobody is there.
     Gone,
 }
@@ -230,6 +232,7 @@ impl PretendBond {
                 let actions: Vec<_> = actions.split(' ').collect();
                 (StatusCode::OK, json!({ "type": "CF", "actions": actions }))
             }
+            (&Method::GET, "/properties") if mood == Mood::NoFan => (StatusCode::OK, json!({})),
             (&Method::GET, "/properties") => (
                 StatusCode::OK,
                 json!({ "max_speed": 6, "trust_state": false }),
@@ -317,6 +320,7 @@ async fn main() -> Result<(), Infallible> {
                     "stuck" => typed.mood(Mood::Stuck),
                     "hangs-up" => typed.mood(Mood::HangsUp),
                     "nonsense" => typed.mood(Mood::Nonsense),
+                    "no-fan" => typed.mood(Mood::NoFan),
                     "gone" => typed.mood(Mood::Gone),
                     _ => eprintln!("pretend-bond: no such mood"),
                 },

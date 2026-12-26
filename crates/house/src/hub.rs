@@ -30,6 +30,9 @@ const TICK: Duration = Duration::from_secs(1);
 const SLEPT: Duration = Duration::from_secs(2);
 /// An ordinary device that doesn't answer in this time has failed.
 const ANSWER_WITHIN: Duration = Duration::from_secs(10);
+/// An order that is still waiting after this time doesn't go out any more. Apple Home hears after 5
+/// seconds that it failed.
+const LEAVE_WITHIN: Duration = Duration::from_secs(4);
 /// Orders waiting for one device. More are refused.
 const WAITING_ORDERS: usize = 8;
 /// Changes kept for a front end that is slow to read them.
@@ -100,6 +103,7 @@ pub(crate) enum Job {
 /// An order for an ordinary device. It is only worth something for as long as somebody waits.
 pub(crate) struct SetJob {
     order: Order,
+    leave_by: Instant,
     /// How often the computer had slept when it was given.
     sleeps: u64,
 }
@@ -114,21 +118,30 @@ pub(crate) struct Order {
 
 impl SetJob {
     fn new(setting: Setting, sleeps: u64, answer: Answer) -> Self {
-        let until = Instant::now() + ANSWER_WITHIN;
+        let now = Instant::now();
         let order = Order {
             setting,
-            until,
+            until: now + ANSWER_WITHIN,
             answer,
         };
-        Self { order, sleeps }
+        Self {
+            order,
+            leave_by: now + LEAVE_WITHIN,
+            sleeps,
+        }
     }
 
-    /// What to do, or `None` when it is too late. Call it last, right before the device acts.
+    /// What to do, or `None` when it is too late, and then whoever asked hears that nothing was
+    /// sent. Call it right before the device acts. The Bond driver still asks the Bond something
+    /// after this, and doesn't notice a sleep in between: that is good enough for a fan or a light.
     pub fn take(self, link: &Link) -> Option<Order> {
-        // Through the hub, which notices that the computer slept: the time in `until` stood still.
+        // Through the hub, which notices that the computer slept: the steady clock stood still.
         let sleeps = link.hub.with(|core, _| core.sleeps);
-        let in_time = sleeps == self.sleeps && Instant::now() < self.order.until;
-        in_time.then_some(self.order)
+        if sleeps == self.sleeps && Instant::now() < self.leave_by {
+            return Some(self.order);
+        }
+        let _ = self.order.answer.send(Err(SendError::Offline));
+        None
     }
 }
 
@@ -228,7 +241,8 @@ struct Slot {
 
 /// What is known about one device.
 enum What {
-    Ordinary(State),
+    /// A fan, a light or a plug.
+    Ordinary(Latest<Option<State>>),
     Door(Latest<Door>),
     Lock(Box<Lock>),
 }
@@ -306,7 +320,9 @@ impl Hub {
                 world,
                 dimmable: device.dimmable,
                 known: match device.role {
-                    Role::Ordinary(kind) => What::Ordinary(State::unknown(kind)),
+                    Role::Ordinary { max_age, .. } => {
+                        What::Ordinary(Latest::new(max_age, Duration::ZERO))
+                    }
                     Role::Door { max_age } => What::Door(Latest::new(max_age, Duration::ZERO)),
                     Role::Lock { door, limits } => What::Lock(Box::new(Lock {
                         keeper: Keeper::new(limits, Duration::ZERO),
@@ -406,7 +422,7 @@ impl Hub {
             for slot in &mut core.devices {
                 slot.lock_event(now, Event::Tick, None);
             }
-            core.morning_fans(local);
+            core.morning_fans(now, local);
         });
     }
 
@@ -452,7 +468,17 @@ impl Hub {
                     }
                 }
                 State::Lock(value) => slot.lock_event(now, Event::Bolt(Report { value, at }), None),
-                _ => slot.known = What::Ordinary(state),
+                _ => {
+                    if let What::Ordinary(latest) = &mut slot.known {
+                        latest.take(
+                            now,
+                            Report {
+                                value: Some(state),
+                                at,
+                            },
+                        );
+                    }
+                }
             }
         });
     }
@@ -504,12 +530,15 @@ impl Core {
             return;
         }
         self.sleeps += 1;
-        log(format_args!("the clock jumped: forgetting doors and locks"));
+        log(format_args!(
+            "the clock jumped: forgetting how everything was"
+        ));
         for slot in &mut self.devices {
-            if let What::Door(latest) = &mut slot.known {
-                latest.forget(now);
+            match &mut slot.known {
+                What::Ordinary(latest) => latest.forget(now),
+                What::Door(latest) => latest.forget(now),
+                What::Lock(_) => slot.lock_event(now, Event::Forget, None),
             }
-            slot.lock_event(now, Event::Forget, None);
         }
     }
 
@@ -517,17 +546,25 @@ impl Core {
         self.devices.iter_mut().find(|slot| *slot.name == *name)
     }
 
-    fn morning_fans(&mut self, local: LocalTime) {
+    fn morning_fans(&mut self, now: Duration, local: LocalTime) {
         let sleeps = self.sleeps;
         let Some(rule) = &mut self.fans else { return };
-        let off = rule.tick(local, |name| {
+        let morning = rule.tick(local, |name| {
             let slot = self.devices.iter().find(|slot| *slot.name == *name)?;
-            match slot.known {
-                What::Ordinary(State::Fan(fan)) => fan.map(|fan| fan.on),
+            match &slot.known {
+                What::Ordinary(latest) => match latest.get(now)? {
+                    State::Fan(fan) => fan.map(|fan| fan.on),
+                    _ => None,
+                },
                 _ => None,
             }
         });
-        for name in off {
+        for name in morning.missed {
+            log(format_args!(
+                "morning-fans: gave up on {name} for today: it wasn't seen to turn off"
+            ));
+        }
+        for name in morning.off {
             log(format_args!(
                 "morning-fans: turning off {name}: it is on, and it is time"
             ));
@@ -554,7 +591,10 @@ impl Core {
 impl Slot {
     fn device(&self, now: Duration) -> Device {
         let (state, alert) = match &self.known {
-            What::Ordinary(state) => (*state, None),
+            What::Ordinary(latest) => {
+                let known = latest.get(now);
+                (known.unwrap_or(State::unknown(self.told.kind())), None)
+            }
             What::Door(latest) => (State::Door(latest.get(now)), None),
             What::Lock(lock) => (State::Lock(lock.keeper.bolt()), lock.keeper.alert()),
         };
@@ -1206,12 +1246,12 @@ mod tests {
             devices = [{ name = "sea-plug", kind = "plug" }]
             callers = [{ name = "captain", may = ["read", "control"] }]
         "#;
-        for (waits, sleeps, counts) in [(9, 0, true), (11, 0, false), (1, 3600, false)] {
+        for (waits, sleeps, counts) in [(3, 0, true), (5, 0, false), (1, 3600, false)] {
             let (hub, drivers) = Hub::new(Settings::parse(PLUG).unwrap());
             let mut plug = drivers.into_iter().next().unwrap();
             let front = hub.front("captain").unwrap();
             let on = Command::Set(Setting::Plug { on: true });
-            let _waiting = tokio::spawn(async move { front.send("sea-plug", on).await });
+            let waiting = tokio::spawn(async move { front.send("sea-plug", on).await });
             tokio::task::yield_now().await;
             advance(Duration::from_secs(waits)).await;
             hub.core().last.1 -= Duration::from_secs(sleeps);
@@ -1219,7 +1259,40 @@ mod tests {
                 panic!("no order")
             };
             assert_eq!(job.take(&plug.link).is_some(), counts, "{waits} {sleeps}");
+            if !counts {
+                assert_eq!(waiting.await.unwrap(), Err(SendError::Offline));
+            }
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_ordinary_device_is_known_only_by_its_newest_word_and_not_for_ever() {
+        const PLUG: &str = r#"
+            listen = "127.0.0.1:0"
+            devices = [{ name = "sea-plug", kind = "plug", silent_after_minutes = 2 }]
+            callers = [{ name = "captain", may = ["read"] }]
+        "#;
+        let (hub, drivers) = Hub::new(Settings::parse(PLUG).unwrap());
+        let plug = drivers.into_iter().next().unwrap().link;
+        let front = hub.front("captain").unwrap();
+        let is = |on| front.device("sea-plug").unwrap().state == State::Plug(on);
+        let earlier = Instant::now();
+        advance(TICK).await;
+        plug.report(State::Plug(Some(false)));
+        plug.report_at(State::Plug(Some(true)), Some(earlier));
+        assert!(is(Some(false)), "an older one came late");
+
+        advance(Duration::from_secs(120)).await;
+        hub.tick(NOON);
+        assert!(is(Some(false)));
+        advance(TICK).await;
+        hub.tick(NOON);
+        assert!(is(None), "it said nothing for too long");
+
+        plug.report(State::Plug(Some(true)));
+        hub.core().last.1 -= Duration::from_secs(3600);
+        hub.tick(NOON);
+        assert!(is(None), "the computer slept");
     }
 
     #[tokio::test(start_paused = true)]

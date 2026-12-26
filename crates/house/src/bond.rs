@@ -141,8 +141,11 @@ impl Asked {
     }
 
     /// The device has got it.
-    fn done(&mut self) {
-        self.waits = false;
+    fn done(&mut self, level: Level) {
+        *self = Self {
+            level: Some(level),
+            waits: false,
+        };
     }
 
     fn waiting(&self) -> Option<Level> {
@@ -367,26 +370,28 @@ impl Bond {
             }
             (None, None) => return Ok(()),
         };
-        self.speed.wait(speed);
+        if !self.described {
+            self.describe(until).await.map_err(nothing_sent)?;
+        }
+        // Only a fan has speeds. A wrong ID in the settings could be a fireplace.
+        let max_speed = self.max_speed.ok_or(SendError::Failed)?;
         if !on {
             self.act("TurnOff", None, until).await?;
+            self.speed.wait(speed);
             return self
                 .confirm(until, |state| switch(state, "power") == Some(false))
                 .await;
         }
-        let Some(level) = self.speed.waiting() else {
+        let Some(level) = speed.or(self.speed.waiting()) else {
             self.act("TurnOn", None, until).await?;
             return self
                 .confirm(until, |state| switch(state, "power") == Some(true))
                 .await;
         };
-        if !self.described {
-            self.describe(until).await.map_err(nothing_sent)?;
-        }
-        let speed = to_speed(level, self.max_speed.ok_or(SendError::Failed)?);
+        let speed = to_speed(level, max_speed);
         // This turns the fan on, too.
         self.act("SetSpeed", Some(speed), until).await?;
-        self.speed.done();
+        self.speed.done(level);
         self.confirm(until, |state| {
             switch(state, "power") == Some(true) && number(state, "speed") == Some(speed)
         })
@@ -413,18 +418,18 @@ impl Bond {
             }
             (None, None) => return Ok(()),
         };
-        self.brightness.wait(brightness);
         if !on {
             self.act("TurnLightOff", None, until).await?;
+            self.brightness.wait(brightness);
             return self
                 .confirm(until, |state| switch(state, "light") == Some(false))
                 .await;
         }
         let mut lit = false;
-        if let Some(level) = self.brightness.waiting() {
+        if let Some(level) = brightness.or(self.brightness.waiting()) {
             self.act("SetBrightness", Some(level.percent()), until)
                 .await?;
-            self.brightness.done();
+            self.brightness.done(level);
             // The docs don't say whether this turns the light on. Turning it on twice isn't safe:
             // for some lights that is the same button as off.
             let state = self.state(until).await;
@@ -434,6 +439,7 @@ impl Bond {
         if !lit {
             self.act("TurnLightOn", None, until).await?;
         }
+        // Not the brightness: a Bond may round it, and what it says is shown anyway.
         self.confirm(until, |state| switch(state, "light") == Some(true))
             .await
     }
@@ -452,6 +458,12 @@ impl Bond {
         let sent = self.client.act(action, argument, until).await;
         sent.map_err(|problem| {
             log(format_args!("{}: {action}: {problem}", self.name));
+            if matches!(
+                problem,
+                Problem::NoConnection | Problem::NoAnswer | Problem::Token
+            ) {
+                self.lost(problem);
+            }
             match problem {
                 Problem::NoConnection => SendError::Offline,
                 Problem::NoAnswer | Problem::Odd => SendError::NotConfirmed,
@@ -468,7 +480,8 @@ impl Bond {
         done: impl Fn(&Value) -> bool,
     ) -> Result<(), SendError> {
         for look in 1..=LOOKS_AFTER_ORDER {
-            let state = match self.state(until).await {
+            // Its own time, not what is left of the order's: that would look like a silent Bond.
+            let state = match self.state(self.answer_by()).await {
                 Ok(state) => state,
                 Err(problem) => {
                     self.lost(problem);
@@ -481,6 +494,10 @@ impl Bond {
             }
             if done {
                 return Ok(());
+            }
+            if Instant::now() >= until {
+                self.take(&state);
+                break;
             }
             sleep(BETWEEN_LOOKS_AFTER_ORDER).await;
         }
