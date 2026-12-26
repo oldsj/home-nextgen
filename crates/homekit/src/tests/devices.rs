@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use tokio::time::{sleep, timeout};
 
 use super::{CODE, DOOR, FAN, LIGHT, LOCK, Mood, Rig, controller::Person};
-use crate::{Contact, LockState, LockTarget, Refusal, State};
+use crate::{Contact, LockState, LockTarget, Property, Refusal, State};
 
 const LIGHT_ON: (u64, u64) = (LIGHT, 11);
 const LOCK_TARGET: (u64, u64) = (LOCK, 62);
@@ -162,6 +162,33 @@ async fn a_late_or_repeated_request_doesnt_open_the_lock() {
         rig.toys.writes(),
         [(LOCK, State::LockTarget(LockTarget::Unlocked))]
     );
+}
+
+/// The one that matters most: a lock nobody knows about must never look locked.
+#[test]
+fn every_state_has_its_own_number() {
+    let numbers = [
+        (State::Lock(LockState::Unlocked), 0),
+        (State::Lock(LockState::Locked), 1),
+        (State::Lock(LockState::Jammed), 2),
+        (State::Lock(LockState::Unknown), 3),
+        (State::LockTarget(LockTarget::Unlocked), 0),
+        (State::LockTarget(LockTarget::Locked), 1),
+        (State::Contact(Contact::Closed), 0),
+        (State::Contact(Contact::Open), 1),
+    ];
+    for (state, number) in numbers {
+        assert_eq!(state.to_json(), json!(number), "{state:?}");
+    }
+    for (value, target) in [
+        (json!(0), LockTarget::Unlocked),
+        (json!(1), LockTarget::Locked),
+        (json!(false), LockTarget::Unlocked),
+        (json!(true), LockTarget::Locked),
+    ] {
+        let state = State::from_json(Property::LockTarget, &value);
+        assert_eq!(state, Some(State::LockTarget(target)));
+    }
 }
 
 /// Controllers read everything first and then say what they follow. The door may open in between.

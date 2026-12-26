@@ -55,6 +55,8 @@ pub(super) struct Line {
 pub(super) struct Halfway {
     pub(super) message: Vec<u8>,
     secret: [u8; 32],
+    /// What the bridge signed, and its signature.
+    pub(super) signed: (Vec<u8>, Signature),
 }
 
 impl Line {
@@ -214,6 +216,16 @@ impl Line {
         person: &Person,
         srp: &[u8],
     ) -> Result<[u8; 32], Refusal> {
+        self.exchange_keys_as(person, &person.key, srp).await
+    }
+
+    /// With the proof made by a key that may not be the person's.
+    pub(super) async fn exchange_keys_as(
+        &mut self,
+        person: &Person,
+        signer: &SigningKey,
+        srp: &[u8],
+    ) -> Result<[u8; 32], Refusal> {
         let key = derive_key(srp, "Pair-Setup-Encrypt-Salt", "Pair-Setup-Encrypt-Info").unwrap();
         let sign = derive_key(
             srp,
@@ -222,8 +234,7 @@ impl Line {
         )
         .unwrap();
         let (id, public) = (person.id.as_bytes(), person.public());
-        let signature = person
-            .key
+        let signature = signer
             .sign(&[sign.as_ref(), id, &public].concat())
             .to_bytes();
         let ours = encode(&[
@@ -288,13 +299,17 @@ impl Line {
             "Pair-Verify-Encrypt-Info",
         )
         .unwrap();
-        open(&key, *b"PV-Msg02", b"", m2.get(tlv::ENCRYPTED).unwrap()).unwrap();
+        let bridge = open(&key, *b"PV-Msg02", b"", m2.get(tlv::ENCRYPTED).unwrap()).unwrap();
+        let bridge = Tlv::parse(&bridge).unwrap();
+        let signed = [&theirs, bridge.get(tlv::IDENTIFIER).unwrap(), &ours].concat();
+        let proof = Signature::from_slice(bridge.get(tlv::SIGNATURE).unwrap()).unwrap();
         let id = person.id.as_bytes();
         let signature = person.key.sign(&[&ours, id, &theirs].concat()).to_bytes();
         let items = encode(&[(tlv::IDENTIFIER, id), (tlv::SIGNATURE, &signature)]);
         Ok(Halfway {
             message: seal(&key, *b"PV-Msg03", b"", &items).unwrap(),
             secret,
+            signed: (signed, proof),
         })
     }
 

@@ -2,9 +2,14 @@
 
 use std::{fs, os::unix::fs::PermissionsExt, sync::Arc};
 
+use sha2::{Digest, Sha256};
+
 use super::{CODE, Folder, Rig, accessories, controller::Person, create_state, info};
 use crate::{
-    Bridge, Config, Error, SetupCode, accessory::Database, forget_controllers, store::Store,
+    Bridge, Config, Error, SetupCode,
+    accessory::Database,
+    forget_controllers,
+    store::{Store, hex::encode},
 };
 
 #[test]
@@ -34,6 +39,16 @@ fn a_state_file_that_isnt_right_is_refused_and_left_alone() {
         fs::write(&path, &bytes).unwrap();
         assert!(matches!(Store::open(&path), Err(Error::State(_))));
         assert_eq!(fs::read(&path).unwrap(), bytes);
+    }
+
+    // Whole, but from another version, or with something in it that this one doesn't know.
+    let json = str::from_utf8(good.split(|byte| *byte == b'\n').next().unwrap()).unwrap();
+    for (old, new) in [("\"version\":1", "\"version\":2"), ("{", "{\"more\":1,")] {
+        let other = json.replacen(old, new, 1);
+        assert_ne!(other, json);
+        let checksum = encode(&Sha256::digest(&other));
+        fs::write(&path, format!("{other}\n{checksum}\n")).unwrap();
+        assert!(matches!(Store::open(&path), Err(Error::State(_))), "{new}");
     }
 
     fs::write(&path, &good).unwrap();

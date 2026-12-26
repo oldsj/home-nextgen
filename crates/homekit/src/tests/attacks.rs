@@ -5,6 +5,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use ed25519_dalek::VerifyingKey;
 use serde_json::json;
 use tokio::{io::AsyncWriteExt, time::sleep};
 
@@ -252,7 +253,39 @@ async fn setup_steps_cant_be_skipped() {
         line.exchange_keys(&other, &[0; 64]).await,
         Err(AUTHENTICATION)
     );
+    // Someone else's key, without its owner's proof.
+    let key = line.prove_code(CODE).await.unwrap();
+    let thief = Person::new("thief");
+    assert_eq!(
+        line.exchange_keys_as(&other, &thief.key, &key).await,
+        Err(AUTHENTICATION)
+    );
     assert!(!rig.bridge.paired());
+}
+
+/// Who knows one of these from last time could read or guess this time.
+#[tokio::test]
+async fn nothing_secret_is_used_twice() {
+    let rig = Rig::with(Limits {
+        pace: Duration::from_millis(100),
+        ..limits()
+    })
+    .await;
+    let mut seen = std::collections::BTreeSet::new();
+    let mut line = rig.line().await;
+    let began = Instant::now();
+    for _ in 0..3 {
+        let start = [(tlv::STATE, [1].as_slice()), (tlv::METHOD, &[0])];
+        let m2 = line.pairing("/pair-setup", &start).await.unwrap();
+        seen.insert(m2.get(tlv::SALT).unwrap().to_vec());
+        seen.insert(m2.get(tlv::PUBLIC_KEY).unwrap().to_vec());
+        let m1 = [(tlv::STATE, [1].as_slice()), (tlv::PUBLIC_KEY, &[9; 32])];
+        let m2 = line.pairing("/pair-verify", &m1).await.unwrap();
+        seen.insert(m2.get(tlv::PUBLIC_KEY).unwrap().to_vec());
+    }
+    assert_eq!(seen.len(), 9);
+    // And between two tries at the code there is a pause.
+    assert!(began.elapsed() >= Duration::from_millis(300));
 }
 
 // Getting a session.
@@ -316,6 +349,32 @@ async fn only_a_known_controller_with_its_own_key_gets_a_session() {
         .await;
     assert_eq!(line.reply().await.unwrap().1, [6, 1, 4, 7, 1, UNKNOWN]);
     assert_eq!(line.get("/accessories").await.0, 470);
+}
+
+/// A false bridge on the network can't pass for the real one.
+#[tokio::test]
+async fn the_bridge_proves_who_it_is() {
+    let rig = Rig::new().await;
+    let owner = Person::new("owner");
+    let mut line = rig.line().await;
+    let bridge = line.set_up(&owner, CODE).await.unwrap();
+    let (signed, proof) = line.start_verify(&owner).await.unwrap().signed;
+    let bridge = VerifyingKey::from_bytes(&bridge).unwrap();
+    bridge.verify_strict(&signed, &proof).unwrap();
+}
+
+/// Who a session belongs to never changes, not even for someone who could have a session too.
+#[tokio::test]
+async fn a_session_keeps_its_controller() {
+    let rig = Rig::new().await;
+    let (owner, guest) = (rig.let_in("owner", true), rig.let_in("guest", false));
+    let mut line = rig.session(&guest).await;
+    assert!(line.verify(&owner).await.is_err());
+    let list = [(tlv::STATE, [1].as_slice()), (tlv::METHOD, &[5])];
+    assert_eq!(
+        line.pairing("/pairings", &list).await.err(),
+        Some(AUTHENTICATION)
+    );
 }
 
 #[tokio::test]
@@ -510,8 +569,15 @@ async fn only_an_admin_changes_or_sees_the_controllers() {
     let one = [[1].as_slice(), &[0; 31]].concat();
     weak[2] = (tlv::IDENTIFIER, b"weak");
     weak[3] = (tlv::PUBLIC_KEY, &one);
-    admin.send("POST", "/pairings", &tlv::encode(&weak)).await;
-    assert_eq!(admin.reply().await.unwrap().0, 400);
+    let long = "x".repeat(37);
+    let mut odd = [add; 3];
+    for (request, id) in odd.iter_mut().zip(["", "two\nlines", &long]) {
+        request[2] = (tlv::IDENTIFIER, id.as_bytes());
+    }
+    for request in [weak].iter().chain(&odd) {
+        admin.send("POST", "/pairings", &tlv::encode(request)).await;
+        assert_eq!(admin.reply().await.unwrap().0, 400);
+    }
 
     for number in rig.ids().len()..16 {
         rig.let_in(&format!("number {number}").replace(' ', "-"), false);
