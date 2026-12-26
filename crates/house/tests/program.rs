@@ -14,12 +14,15 @@ use jiff::{Timestamp, ZonedDateTime};
 #[test]
 fn it_runs_the_rules() {
     let path = std::env::temp_dir().join(format!("house-program-{}.toml", std::process::id()));
-    let now = ZonedDateTime::new(Timestamp::now(), TimeZone::UTC).strftime("%H:%M");
+    // The rule can't start in the last ten minutes of a day, so then it lives somewhere else.
+    let utc = ZonedDateTime::new(Timestamp::now(), TimeZone::UTC);
+    let zone = if utc.hour() == 23 { "Etc/GMT+3" } else { "UTC" };
+    let now = utc.in_tz(zone).unwrap().strftime("%H:%M");
     let settings = format!(
         r#"
         listen = "127.0.0.1:0"
         devices = [{{ name = "sea-fan", kind = "fan" }}]
-        morning_fans = {{ at = "{now}", time_zone = "UTC", fans = ["sea-fan"] }}
+        morning_fans = {{ at = "{now}", time_zone = "{zone}", fans = ["sea-fan"] }}
         "#
     );
     std::fs::write(&path, settings).unwrap();

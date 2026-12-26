@@ -6,7 +6,8 @@
 //! ```
 //!
 //! Then type `power 1`, `speed 3`, `light 0` or `brightness 60` to play somebody with the fan's own
-//! remote, or a mood: `fine`, `refuses`, `stuck`, `hangs-up`, `nonsense`, `gone`.
+//! remote, or a mood: `fine`, `refuses`, `stuck`, `hangs-up`, `nonsense`, `no-fan`, `no-dim`,
+//! `gone`.
 
 #![allow(
     clippy::expect_used,
@@ -41,6 +42,10 @@ pub enum Mood {
     HangsUp,
     /// Says things about its state that can't be.
     Nonsense,
+    /// The device is a fireplace: it can be turned on, and it has no speeds.
+    NoFan,
+    /// Says yes to a brightness, and keeps the old one.
+    NoDim,
     /// Nobody is there.
     Gone,
 }
@@ -230,6 +235,7 @@ impl PretendBond {
                 let actions: Vec<_> = actions.split(' ').collect();
                 (StatusCode::OK, json!({ "type": "CF", "actions": actions }))
             }
+            (&Method::GET, "/properties") if mood == Mood::NoFan => (StatusCode::OK, json!({})),
             (&Method::GET, "/properties") => (
                 StatusCode::OK,
                 json!({ "max_speed": 6, "trust_state": false }),
@@ -278,6 +284,7 @@ impl PretendBond {
                 }
                 ("TurnLightOn", _) => state["light"] = 1.into(),
                 ("TurnLightOff", _) => state["light"] = 0.into(),
+                ("SetBrightness", _) if *self.mood.borrow() == Mood::NoDim => {}
                 ("SetBrightness", Some(percent)) => state["brightness"] = percent.min(100).into(),
                 _ => return false,
             }
@@ -317,6 +324,8 @@ async fn main() -> Result<(), Infallible> {
                     "stuck" => typed.mood(Mood::Stuck),
                     "hangs-up" => typed.mood(Mood::HangsUp),
                     "nonsense" => typed.mood(Mood::Nonsense),
+                    "no-fan" => typed.mood(Mood::NoFan),
+                    "no-dim" => typed.mood(Mood::NoDim),
                     "gone" => typed.mood(Mood::Gone),
                     _ => eprintln!("pretend-bond: no such mood"),
                 },

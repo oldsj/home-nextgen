@@ -7,7 +7,7 @@ A small service that runs the parts of a home that must always work: lights, fan
 ## What it must do
 
 - Work when the internet, the cloud and every other computer in the house are off.
-- Never guess. What isn't known is shown as unknown, and no rule acts on it.
+- Never guess. What isn't known is shown as unknown, and no rule acts on it. Nor is anything known for ever: a device that says nothing for some minutes is unknown.
 - Be small enough for a computer with 1 GB of memory, and for one person to look after.
 
 ## What it is for
@@ -43,19 +43,21 @@ The driver (`crates/house/src/bond.rs`) speaks Bond's [Local API](https://docs-l
 - When a Bond is silent for 4 seconds, can't be reached, or refuses the token, its fan and light are unknown, and we try again every 5 seconds. An answer that makes no sense, such as speed 9 of 6, is unknown too.
 - An order drops a question that is still open, so an answer from before the order can't undo what came of it.
 
-**Orders** go out once and are never repeated by themselves. Whoever asked hears "done" only when the Bond says so and its state agrees. "Not connected" means that nothing was sent, and "not confirmed" that it may have arrived. An order that waited more than 10 seconds behind others isn't sent any more. The morning rule doesn't try again either: if the Bond is silent then, the fan stays on and the log says so.
+**Orders** go out once and are never repeated by themselves. Whoever asked hears "done" only when the Bond says so and its state agrees. "Not connected" means that nothing was sent, and "not confirmed" that it may have arrived. An order that hasn't left within 4 seconds isn't sent any more, because Apple Home gives up after 5. The answer has to come within 10 seconds of the order. After one that got none, the fan and its light are unknown until the Bond says how they are.
 
 **Speed and brightness.** A fan has a few speeds and Apple Home has percent. 40% on a fan with 6 speeds is speed 3, and it stays 40 in Apple Home until the fan is at another speed. A Bond can't take a speed without turning the fan on. So for a fan that is off we keep the speed and use it the next time it is turned on from here. The same goes for the brightness of a light. A restart forgets it.
 
-**`trust_state = false`: a Bond may only believe.** For a fan with a one-way remote, the Bond doesn't hear the fan. It reports what it last sent, so if somebody used the wall switch or the old remote, its state is wrong and we can't tell. `trust_state` is a setting in the Bond for such a fan when one button is both on and off. With `false`, the usual value, the Bond sends the button even when it believes there is nothing to do. With `true` it does nothing then. We don't read or change it. A fan with the Bond built in should know its own state, but only a real one can show that.
+**`trust_state = false`: a Bond may only believe.** For a fan with a one-way remote, the Bond doesn't hear the fan. It reports what it last sent, so if somebody used the wall switch or the old remote, its state is wrong and we can't tell. `trust_state` is a setting in the Bond for such a fan when one button is both on and off. With `false`, the usual value, the Bond sends the button even when it believes there is nothing to do. With `true` it does nothing then. So asking twice for "off" can turn such a fan on. We don't change the setting, and the log says when it is `false`. A fan with the Bond built in should know its own state, but only a real one can show that. The first real fan should be one without `trust_state` in its properties.
 
-**The token** opens everything on that Bond, and Bond's API is plain HTTP. Anybody who can read the traffic on the home network can read the token. The settings refuse an address on the internet, redirects aren't followed, and the token is in a file of its own that only its owner may read.
+**The token** opens everything on that Bond, and Bond's API is plain HTTP. Anybody who can read the traffic on the home network can read the token. The settings refuse an address on the internet, redirects aren't followed, and the token is in a file of its own that only its owner may read. Whoever has the address in the settings gets the token, so the router has to keep that address for the Bond.
+
+**The `device` in the settings** has to be the right one. Without speeds it isn't a fan and gets no order, but nothing here can tell one fan from another.
 
 Not there yet: the direction of a fan, its breeze mode, separate up and down lights, a Bond that runs several fans, and a fan with only one speed.
 
 ## The rules
 
-**Morning fans.** At a set time, in the time zone that the settings name, turn off the listed fans that are on. Each fan is looked at once a day, within ten minutes of that time. After that the day is skipped, because by then someone may want the fan on.
+**Morning fans.** At a set time, in the time zone that the settings name, turn off the listed fans that are on. It tries every minute, for ten minutes, until the fan is known to be off. From then on it leaves the fan alone, because someone may want it on. It doesn't start later than that either, and the log says when it gave up. A fan that someone turns on in the first of those minutes is turned off once.
 
 **Auto-lock.** Lock the door when, for the whole delay and without a break, the door was known to be closed and the bolt was known to be unlocked. What follows from that:
 

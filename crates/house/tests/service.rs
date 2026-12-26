@@ -210,6 +210,7 @@ fn refuses_settings_that_make_no_sense() {
         ("at = \"10:30\"", "at = \"25:30\""),
         ("Atlantic/Azores", "Atlantic/Atlantis"),
         ("time_zone = \"Atlantic/Azores\"\n", ""),
+        ("at = \"10:30\"", "at = \"23:51\""),
         ("name = \"mermaid-fan\"", "name = \"gull-fan\""),
         ("name = \"mermaid-fan\"", "name = \"Mermaid Fan\""),
         ("127.0.0.1:7118", "0.0.0.0:7118"),

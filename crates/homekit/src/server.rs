@@ -38,6 +38,9 @@ pub(crate) struct Limits {
     pub(crate) turn: Duration,
     /// For a device to answer. Apple Home gives up after about 10 seconds.
     pub(crate) device: Duration,
+    /// From the promise of a timed write to the write, however long the controller asks for. They ask for
+    /// a few seconds.
+    pub(crate) timed_write: Duration,
     /// Connections that didn't pass pair-verify yet. One more pushes out the oldest.
     pub(crate) strangers: usize,
     pub(crate) sessions: usize,
@@ -52,6 +55,7 @@ impl Default for Limits {
             pace: Duration::from_millis(500),
             turn: Duration::from_millis(10),
             device: Duration::from_secs(5),
+            timed_write: Duration::from_secs(60),
             strangers: 16,
             sessions: 64,
         }

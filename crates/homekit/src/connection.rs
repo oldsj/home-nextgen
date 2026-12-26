@@ -28,8 +28,6 @@ use crate::{
 const LARGEST_STRANGER_BODY: usize = 4 * 1024;
 /// A scene that sets everything in the house at once.
 const LARGEST_BODY: usize = 64 * 1024;
-/// The longest a timed write may wait. Controllers ask for a few seconds.
-const LONGEST_TIMED_WRITE: Duration = Duration::from_secs(60);
 
 // HAP status codes, from table 6-11 of the specification.
 const NOT_ALLOWED: i32 = -70401;
@@ -299,7 +297,9 @@ impl<D: Devices> Connection<D> {
             ("PUT", "/characteristics", Some(session)) => write(&self.shared, session, &body)
                 .await
                 .unwrap_or_else(bad),
-            ("PUT", "/prepare", Some(session)) => prepare(session, &body).unwrap_or_else(bad),
+            ("PUT", "/prepare", Some(session)) => {
+                prepare(session, &body, self.shared.limits.timed_write).unwrap_or_else(bad)
+            }
             _ => Response::empty("404 Not Found"),
         };
         Ok((response, None))
@@ -604,7 +604,21 @@ async fn write_all<D: Devices>(
         let (shared, by) = (Arc::clone(shared), by.clone());
         writes.spawn(async move {
             let mut done = Vec::new();
-            for (index, _, state) in states {
+            let mut rest = states.as_slice();
+            // What came together goes together. The same property twice is two writes.
+            while !rest.is_empty() {
+                let mut seen = Vec::new();
+                let together = rest
+                    .iter()
+                    .take_while(|(.., state)| {
+                        let new = !seen.contains(&state.property());
+                        seen.push(state.property());
+                        new
+                    })
+                    .count();
+                let (group, later) = rest.split_at(together);
+                rest = later;
+                let states: Vec<_> = group.iter().map(|(.., state)| *state).collect();
                 let now = Instant::now();
                 let result = if !shared.access.knows(&by) {
                     Err(NOT_ALLOWED)
@@ -613,12 +627,13 @@ async fn write_all<D: Devices>(
                 } else if now > latest {
                     Err(Refusal::Busy.status())
                 } else {
-                    timeout(shared.limits.device, shared.devices.write(accessory, state))
+                    let write = shared.devices.write_together(accessory, &states);
+                    timeout(shared.limits.device, write)
                         .await
                         .unwrap_or(Err(Refusal::TimedOut))
                         .map_err(Refusal::status)
                 };
-                done.push((index, result));
+                done.extend(group.iter().map(|(index, ..)| (*index, result)));
             }
             done
         });
@@ -633,9 +648,9 @@ async fn write_all<D: Devices>(
     results
 }
 
-fn prepare(session: &mut Session, body: &[u8]) -> Option<Response> {
+fn prepare(session: &mut Session, body: &[u8], longest: Duration) -> Option<Response> {
     let PrepareRequest { pid, ttl } = serde_json::from_slice(body).ok()?;
-    let until = Instant::now() + Duration::from_millis(ttl).min(LONGEST_TIMED_WRITE);
+    let until = Instant::now() + Duration::from_millis(ttl).min(longest);
     session.prepared = Some(Prepared { pid, until });
     Some(Response::json("200 OK", &json!({ "status": 0 })))
 }

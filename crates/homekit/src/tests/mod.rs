@@ -71,6 +71,8 @@ enum Mood {
 struct Toys {
     states: Mutex<HashMap<(u64, Property), State>>,
     writes: Mutex<Vec<(u64, State)>>,
+    /// What was written in one go.
+    together: Mutex<Vec<(u64, Vec<State>)>>,
     moods: Mutex<HashMap<u64, Mood>>,
     identified: Mutex<Vec<u64>>,
 }
@@ -113,6 +115,15 @@ impl Devices for Toys {
             .unwrap()
             .insert((id, state.property()), state);
         self.writes.lock().unwrap().push((id, state));
+        Ok(())
+    }
+
+    async fn write_together(&self, id: u64, states: &[State]) -> Result<(), Refusal> {
+        let states = states.to_vec();
+        self.together.lock().unwrap().push((id, states.clone()));
+        for state in states {
+            self.write(id, state).await?;
+        }
         Ok(())
     }
 

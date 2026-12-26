@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use jiff::tz::TimeZone;
-use rules::fans::MorningFans;
+use rules::fans::{MorningFans, WINDOW_SECONDS};
 use rules::lock::Limits;
 use rules::{Caller, Kind, Permission};
 use serde::Deserialize;
@@ -21,6 +21,9 @@ use crate::keys::KeyHash;
 const CONFIRM_WITHIN: Duration = Duration::from_secs(20);
 /// Auto-lock stops after this many orders in a row that didn't lock.
 const TRIES: u8 = 3;
+/// A fan, a light or a plug that said nothing for this long is unknown, unless the settings say
+/// otherwise. A Bond is asked every 30 seconds.
+const SILENT_AFTER: Duration = Duration::from_secs(5 * 60);
 
 pub struct Settings {
     pub listen: SocketAddr,
@@ -85,7 +88,10 @@ pub(crate) struct DeviceSettings {
 
 pub(crate) enum Role {
     /// A fan, a light or a plug.
-    Ordinary(Kind),
+    Ordinary {
+        kind: Kind,
+        max_age: Duration,
+    },
     Door {
         max_age: Duration,
     },
@@ -98,7 +104,7 @@ pub(crate) enum Role {
 impl Role {
     pub const fn kind(&self) -> Kind {
         match self {
-            Self::Ordinary(kind) => *kind,
+            Self::Ordinary { kind, .. } => *kind,
             Self::Door { .. } => Kind::Door,
             Self::Lock { .. } => Kind::Lock,
         }
@@ -341,9 +347,9 @@ impl File {
             None => None,
         };
         let role = match (entry.kind, &entry.door, max_age) {
-            (KindEntry::Fan, None, None) => Role::Ordinary(Kind::Fan),
-            (KindEntry::Light, None, None) => Role::Ordinary(Kind::Light),
-            (KindEntry::Plug, None, None) => Role::Ordinary(Kind::Plug),
+            (KindEntry::Fan, None, max_age) => ordinary(Kind::Fan, max_age),
+            (KindEntry::Light, None, max_age) => ordinary(Kind::Light, max_age),
+            (KindEntry::Plug, None, max_age) => ordinary(Kind::Plug, max_age),
             (KindEntry::Door, None, Some(max_age)) => Role::Door { max_age },
             (KindEntry::Lock, Some(door), Some(max_age)) => {
                 let sensor = self.find(door, KindEntry::Door, name)?;
@@ -375,9 +381,7 @@ impl File {
                 ));
             }
             _ => {
-                return bad(format!(
-                    "{name}: only doors and locks have `door` or `silent_after_minutes`"
-                ));
+                return bad(format!("{name}: only a lock has `door`"));
             }
         };
         if entry.dimmable.is_some() && entry.kind != KindEntry::Light {
@@ -510,6 +514,11 @@ impl File {
         let Some(at) = second_of_day(&rule.at) else {
             return bad("morning_fans: `at` is a time such as \"10:30\"");
         };
+        if at + WINDOW_SECONDS > 24 * 3600 {
+            return bad(
+                "morning_fans: `at` is 23:50 or earlier, because the rule needs ten minutes",
+            );
+        }
         // Said here, not taken from the computer: one that was never told would quietly use UTC.
         let Ok(zone) = TimeZone::get(&rule.time_zone) else {
             return bad("morning_fans: `time_zone` is a name such as \"Atlantic/Azores\"");
@@ -524,6 +533,11 @@ impl File {
         let fans = rule.fans.iter().map(|fan| Arc::from(fan.as_str()));
         Ok(Some((MorningFans::new(at, fans), zone)))
     }
+}
+
+fn ordinary(kind: Kind, max_age: Option<Duration>) -> Role {
+    let max_age = max_age.unwrap_or(SILENT_AFTER);
+    Role::Ordinary { kind, max_age }
 }
 
 fn callers(entries: &[CallerEntry]) -> Result<Vec<Known>, BadSettings> {

@@ -169,6 +169,9 @@ impl Thing {
                     Err(SendError::Offline)
                 } else if fails {
                     Err(SendError::Failed)
+                } else if self.silent {
+                    self.set(order.setting);
+                    Err(SendError::NotConfirmed)
                 } else {
                     self.set(order.setting);
                     self.report();
