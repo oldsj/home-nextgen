@@ -110,7 +110,9 @@ async fn when_only_the_last_step_fails_the_answer_is_still_true() {
     admin.pairing("/pairings", &add(&[1])).await.unwrap();
     let mut session = rig.session(&guest).await;
     // What is taken away could come back, so that is an error, though it is gone for now.
-    assert!(admin.pairing("/pairings", &add(&[0])).await.is_err());
+    for _ in 0..2 {
+        assert!(admin.pairing("/pairings", &add(&[0])).await.is_err());
+    }
     assert!(!store().pairing("guest").unwrap().admin);
     let remove = [
         (tlv::STATE, [1].as_slice()),

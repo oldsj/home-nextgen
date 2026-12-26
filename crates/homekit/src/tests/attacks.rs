@@ -168,7 +168,6 @@ fn setup_codes_that_everyone_tries_are_refused() {
     assert!(SetupCode::new(CODE).is_ok());
 }
 
-/// With A = 0 the shared secret is 0, and the proof needs no setup code.
 #[tokio::test]
 async fn a_setup_ends_in_time() {
     let rig = Rig::with(Limits {
@@ -186,6 +185,7 @@ async fn a_setup_ends_in_time() {
     next.pairing("/pair-setup", &start).await.unwrap();
 }
 
+/// With A = 0 the shared secret is 0, and the proof needs no setup code.
 #[tokio::test]
 async fn public_keys_that_make_the_secret_known_are_refused() {
     let rig = Rig::new().await;
@@ -714,6 +714,14 @@ async fn a_removed_controller_is_out_at_once() {
         200
     );
     rig.bridge.shared.access.store().remove("guest").unwrap();
+
+    // An admin that was removed doesn't even hear who the others are.
+    let second = rig.let_in("second", true);
+    let mut old = rig.session(&second).await;
+    rig.bridge.shared.access.store().remove("second").unwrap();
+    let list = [(tlv::STATE, [1].as_slice()), (tlv::METHOD, &[5])];
+    old.send("POST", "/pairings", &tlv::encode(&list)).await;
+    assert!(old.hung_up().await);
 
     // Someone else gets the same name: that doesn't bring an old session back.
     let guest = rig.let_in("guest", false);

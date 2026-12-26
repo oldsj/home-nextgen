@@ -35,7 +35,7 @@ Limits we know of:
 
 - **Apple Home isn't told when a device goes silent, a door sensor included.** It shows the last state, such as "closed", until it asks again. The rules aren't fooled: for them the door is unknown.
 - **Before the first pairing**, someone on the same network can keep the owner waiting, or use up the 100 tries at the setup code. Then nobody can pair until the owner resets it at the computer (`house forget-controllers`, as the user that the service runs as). They can't get in that way.
-- A flood of connections can't end the session of a controller that is paired. It costs some processor time and slows down connecting. From one computer it can't keep anybody from connecting either. From many addresses at once it can, for as long as it lasts. All strangers together get at most 100 answers a second, which is what the 10 ms are for.
+- A flood of connections can't end the session of a controller that is paired. It costs some processor time and slows down connecting. From one computer it can't keep anybody from connecting either. All strangers together get at most 100 answers a second, which is what the 10 ms are for.
 - When the disk is full, removing a controller fails, with an error, and that controller keeps its access. When only the very last step of saving fails, there is an error too, but the controller is out. A power cut could then bring it back.
 - Restoring an old copy of the state file brings removed controllers back, and nothing lists them yet.
 

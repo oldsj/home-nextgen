@@ -214,9 +214,9 @@ struct HomekitEntry {
 
 impl HomekitEntry {
     /// Who can reach the bridge is a choice, never an accident: other computers only when the
-    /// settings name the network, and then no lock and no door sensor. That the network really has
+    /// settings name the network, and then only for lights and fans. That the network really has
     /// this address is checked at the start.
-    fn check_reach(&self, lock_or_door: Option<&str>) -> Result<(), BadSettings> {
+    fn check_reach(&self, not_ready: Option<&str>) -> Result<(), BadSettings> {
         let Some(network) = &self.announce_on else {
             return if self.listen.ip().is_loopback() {
                 Ok(())
@@ -237,10 +237,9 @@ impl HomekitEntry {
                  the home network, such as 192.0.2.7:7118",
             );
         }
-        lock_or_door.map_or(Ok(()), |name| {
+        not_ready.map_or(Ok(()), |name| {
             bad(format!(
-                "homekit: {name}: no lock or door sensor on a network yet. docs/homekit.md says \
-                 what is missing"
+                "homekit: {name}: only lights and fans on a network yet, see docs/homekit.md"
             ))
         })
     }

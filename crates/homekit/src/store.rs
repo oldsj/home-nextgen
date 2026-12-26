@@ -214,7 +214,8 @@ impl Store {
         match self.pairing(&pairing.id) {
             Some(known) if known.key != pairing.key => return Err(NotAdded::Taken),
             Some(known) => {
-                takes_away = known.admin && !pairing.admin;
+                // Also when it already has no more rights: the step that failed may have been this one.
+                takes_away = !pairing.admin;
                 pairing.admission = Arc::clone(&known.admission);
             }
             None if self.state.pairings.len() >= MOST_PAIRINGS => return Err(NotAdded::Full),
