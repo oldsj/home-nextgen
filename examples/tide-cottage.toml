@@ -1,0 +1,78 @@
+# Tide Cottage: a house that doesn't exist, with pretend devices.
+#
+#   cargo run -p house -- run examples/tide-cottage.toml
+#
+# Nobody has a key yet, so every request is refused. `cargo run -p house -- new-key` makes one:
+# give the key to the caller, and put its hash in a copy of this file (`*.local.toml` stays out
+# of Git).
+
+# Only this computer. Any other address is refused for now.
+listen = "127.0.0.1:7117"
+
+# --- Devices. Names are lower-case letters, digits and dashes.
+
+[[devices]]
+name = "gull-fan"
+kind = "fan"
+
+[[devices]]
+name = "porthole-fan"
+kind = "fan"
+
+[[devices]]
+name = "mermaid-fan"
+kind = "fan"
+
+[[devices]]
+name = "jellyfish-lamp"
+kind = "light"
+
+[[devices]]
+name = "lantern-fish"
+kind = "light"
+
+[[devices]]
+name = "whale-kettle"
+kind = "plug"
+
+[[devices]]
+name = "driftwood-door"
+kind = "door"
+# Without a report for this long, nobody knows whether the door is closed.
+silent_after_minutes = 5
+
+[[devices]]
+name = "barnacle-bolt"
+kind = "lock"
+door = "driftwood-door"
+silent_after_minutes = 5
+
+# --- Rules.
+
+# Turn off these fans at this local time, if they are on.
+[morning_fans]
+at = "10:30"
+fans = ["gull-fan", "porthole-fan"]
+
+# Lock when the door has been closed and the bolt unlocked for this long.
+[[auto_lock]]
+lock = "barnacle-bolt"
+delay_minutes = 10
+
+# --- Callers, and what each may do. Without a list, nothing.
+#
+#   read      see devices and their state
+#   control   change fans, lights and plugs
+#   lock      see and lock the lock; without this it doesn't exist for the caller
+#   unlock    unlock it, on top of `lock`
+#   pretend   play the world: open the door, jam the bolt, pull a plug
+
+# A caller without a key can only be a front end inside the service.
+[[callers]]
+name = "homekit"
+may = ["read", "control", "lock"]
+
+# [[callers]]
+# name = "captain"
+# key_hash = "the 64 digits that `house new-key` prints"
+# may = ["read", "control", "lock", "unlock", "pretend"]

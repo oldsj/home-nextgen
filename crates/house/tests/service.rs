@@ -1,0 +1,226 @@
+//! The service from the outside, with the example house.
+
+#![allow(clippy::panic, clippy::unwrap_used)]
+
+use std::net::SocketAddr;
+
+use house::keys::{KeyHash, new_key};
+use house::{Hub, Settings, http};
+use rules::{Kind, State};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::{TcpListener, TcpStream};
+
+const EXAMPLE: &str = include_str!("../../../examples/tide-cottage.toml");
+
+struct Service {
+    address: SocketAddr,
+    hub: Hub,
+}
+
+impl Service {
+    /// The example, with these callers: a name, a key and what each may do.
+    async fn start(callers: &[(&str, &str, &str)]) -> Self {
+        let mut settings = EXAMPLE.to_owned();
+        for (name, key, may) in callers {
+            let hash = KeyHash::of(key).to_hex();
+            settings +=
+                &format!("\n[[callers]]\nname = \"{name}\"\nkey_hash = \"{hash}\"\nmay = {may}\n");
+        }
+        let hub = Hub::start(Settings::parse(&settings).unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(http::serve(listener, hub.clone()));
+        let running = hub.clone();
+        tokio::spawn(async move { running.run().await });
+        Self { address, hub }
+    }
+
+    /// Returns the whole answer, without its date.
+    async fn ask(&self, key: &str, request: &str, body: &str) -> String {
+        let mut stream = TcpStream::connect(self.address).await.unwrap();
+        let length = body.len();
+        let text = format!(
+            "{request} HTTP/1.1\r\nhost: house\r\nauthorization: Bearer {key}\r\n\
+             content-length: {length}\r\n\r\n{body}"
+        );
+        stream.write_all(text.as_bytes()).await.unwrap();
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).await.unwrap();
+        let lines = answer.lines().filter(|line| !line.starts_with("date:"));
+        lines.collect::<Vec<_>>().join("\n")
+    }
+
+    /// Waits until every device has said how it is.
+    async fn ready(&self) {
+        let mut changes = self.hub.front("captain").unwrap().changes();
+        let mut left = self.hub.front("captain").unwrap().devices().len();
+        while left > 0 {
+            left -= usize::from(!changes.next().await.state.is_unknown());
+        }
+    }
+}
+
+fn status(answer: &str) -> &str {
+    answer.split(' ').nth(1).unwrap()
+}
+
+const EVERYTHING: &str = r#"["read", "control", "lock", "unlock", "pretend"]"#;
+
+#[tokio::test]
+async fn starts_from_the_example_and_answers() {
+    let key = new_key().unwrap();
+    let service = Service::start(&[("captain", &key, EVERYTHING)]).await;
+    service.ready().await;
+    let sure = r#"{"fails_percent": 0}"#;
+    for device in ["gull-fan", "barnacle-bolt"] {
+        let request = format!("POST /pretend/{device}");
+        assert_eq!(status(&service.ask(&key, &request, sure).await), "204");
+    }
+
+    let all = service.ask(&key, "GET /devices", "").await;
+    assert_eq!(status(&all), "200");
+    assert!(all.contains(r#""name":"barnacle-bolt""#), "{all}");
+
+    let change = r#"{"state": {"on": false, "speed": 25}}"#;
+    let (fan, bolt) = tokio::join!(
+        service.ask(&key, "PATCH /devices/gull-fan", change),
+        service.ask(
+            &key,
+            "PATCH /devices/barnacle-bolt",
+            r#"{"state": "unlocked"}"#
+        ),
+    );
+    assert_eq!((status(&fan), status(&bolt)), ("204", "204"));
+    let fan = service.ask(&key, "GET /devices/gull-fan", "").await;
+    assert!(fan.contains(r#""state":{"on":false,"speed":25}"#), "{fan}");
+    let bolt = service.ask(&key, "GET /devices/barnacle-bolt", "").await;
+    assert!(bolt.contains(r#""state":"unlocked""#), "{bolt}");
+}
+
+#[tokio::test]
+async fn only_a_key_opens_the_api_and_only_as_far_as_it_may() {
+    let [captain, guest, mate, button] = std::array::from_fn(|_| new_key().unwrap());
+    let service = Service::start(&[
+        ("captain", &captain, EVERYTHING),
+        ("guest", &guest, r#"["read", "control", "pretend"]"#),
+        ("mate", &mate, r#"["read", "lock"]"#),
+        ("button", &button, r#"["control"]"#),
+    ])
+    .await;
+    service.ready().await;
+
+    // No key, a wrong one, and a hash instead of a key.
+    for key in ["", "house_0000", &KeyHash::of(&captain).to_hex()] {
+        for request in [
+            "GET /devices",
+            "PATCH /devices/barnacle-bolt",
+            "GET /nothing",
+        ] {
+            let answer = service.ask(key, request, "").await;
+            assert_eq!(status(&answer), "401", "{request}");
+        }
+    }
+
+    // For a guest the lock is the same as a device that doesn't exist.
+    for method in ["GET /devices", "PATCH /devices", "POST /pretend"] {
+        for body in [
+            "",
+            "nonsense",
+            r#"{"state": "unlocked"}"#,
+            r#"{"jams": true}"#,
+        ] {
+            let lock = format!("{method}/barnacle-bolt");
+            let lock = service.ask(&guest, &lock, body).await;
+            let nothing = format!("{method}/nothing-here");
+            let nothing = service.ask(&guest, &nothing, body).await;
+            assert_eq!(status(&lock), "404");
+            assert_eq!(lock, nothing);
+        }
+    }
+    let all = service.ask(&guest, "GET /devices", "").await;
+    assert!(all.contains("gull-fan") && !all.contains("lock"), "{all}");
+    let front = service.hub.front("guest").unwrap();
+    assert!(
+        front
+            .devices()
+            .iter()
+            .all(|device| device.kind() != Kind::Lock)
+    );
+    let mut changes = front.changes();
+    for _ in front.devices() {
+        assert!(!matches!(changes.next().await.state, State::Lock(_)));
+    }
+
+    // Locking doesn't include unlocking or anything else.
+    for (key, path, body, expected) in [
+        (
+            &mate,
+            "PATCH /devices/barnacle-bolt",
+            r#"{"state": "unlocked"}"#,
+            "403",
+        ),
+        (
+            &mate,
+            "PATCH /devices/gull-fan",
+            r#"{"state": {"on": true}}"#,
+            "403",
+        ),
+        (
+            &mate,
+            "POST /pretend/barnacle-bolt",
+            r#"{"bolt": "unlocked"}"#,
+            "403",
+        ),
+        (&button, "GET /devices/gull-fan", "", "404"),
+        (
+            &button,
+            "PATCH /devices/barnacle-bolt",
+            r#"{"state": "locked"}"#,
+            "404",
+        ),
+    ] {
+        assert_eq!(
+            status(&service.ask(key, path, body).await),
+            expected,
+            "{path} {body}"
+        );
+    }
+
+    let large = format!(r#"{{"state": "{}"}}"#, "x".repeat(5000));
+    let answer = service
+        .ask(&captain, "PATCH /devices/gull-fan", &large)
+        .await;
+    assert_eq!(status(&answer), "413");
+}
+
+#[test]
+fn refuses_settings_that_make_no_sense() {
+    assert!(Settings::parse(EXAMPLE).is_ok());
+    for (from, to) in [
+        ("127.0.0.1:7117", "0.0.0.0:7117"),
+        ("127.0.0.1:7117", "192.0.2.7:7117"),
+        ("delay_minutes = 10", "delay_minutes = 0"),
+        ("delay_minutes = 10", "delay_minutes = 100000"),
+        ("delay_minutes = 10", "delay_minutes = 10\ndelay_hours = 1"),
+        ("lock = \"barnacle-bolt\"", "lock = \"barnacle-blot\""),
+        ("lock = \"barnacle-bolt\"", "lock = \"driftwood-door\""),
+        ("door = \"driftwood-door\"", "door = \"gull-fan\""),
+        ("silent_after_minutes = 5", "silent_after_minutes = 0"),
+        ("fans = [\"gull-fan\"", "fans = [\"seagull-fan\""),
+        ("at = \"10:30\"", "at = \"25:30\""),
+        ("name = \"mermaid-fan\"", "name = \"gull-fan\""),
+        ("name = \"mermaid-fan\"", "name = \"Mermaid Fan\""),
+        (
+            "may = [\"read\", \"control\", \"lock\"]",
+            "may = [\"read\", \"unlock\"]",
+        ),
+        (
+            "may = [\"read\", \"control\", \"lock\"]",
+            "key_hash = \"captain\"",
+        ),
+    ] {
+        let changed = EXAMPLE.replacen(from, to, 1);
+        assert_ne!(changed, EXAMPLE, "{from}");
+        assert!(Settings::parse(&changed).is_err(), "{to}");
+    }
+}
