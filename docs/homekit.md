@@ -29,10 +29,11 @@ Memory is resident memory on 64-bit ARM Linux in a container (`experiments/homek
 
 Limits we know of:
 
-- Someone on the same network can use up the 100 tries at the setup code before the first pairing. Then nobody can pair until the owner resets it. They can't get in that way.
-- A flood of connections from strangers on the network can't get in or keep anyone out for long, but it does cost some processor time and slows down connecting. All strangers together get at most 100 answers a second, which is what the 10 ms are for.
 - **Apple Home isn't told when a device goes silent, a door sensor included.** It shows the last state, such as "closed", until it asks again. The rules aren't fooled: for them the door is unknown.
-- Restoring an old backup of the state file brings removed controllers back.
+- **Before the first pairing**, someone on the same network can keep the owner waiting, or use up the 100 tries at the setup code. Then nobody can pair until the owner resets it at the computer. They can't get in that way.
+- A flood of connections from one computer can't keep a paired owner out. It costs some processor time and slows down connecting. All strangers together get at most 100 answers a second, which is what the 10 ms are for.
+- When the disk is full, removing a controller fails, with an error, and that controller keeps its access.
+- Restoring an old copy of the state file brings removed controllers back, and nothing lists them yet.
 
 ## What is proven, and what isn't
 
@@ -43,7 +44,10 @@ Checked: a review by a second AI model instance that didn't write it, which foun
 Before a real door or lock, all of these:
 
 1. A review of the pairing code by a person who knows cryptography.
-2. A test pairing with a real iPhone, with pretend devices only.
+2. A test pairing with a real iPhone, the Home app and a home hub, with pretend devices only.
 3. A few weeks of lights or fans without surprises.
-4. A way to tell Apple Home that a door sensor has gone silent.
-5. A decision on whether a broken HomeKit state file may stop the whole service at the start, as it does now, or only Apple Home.
+4. A way to tell Apple Home that a door sensor or a lock has gone silent.
+5. Pairing that is only open for a few minutes, when the owner asks for it.
+6. A removed controller loses its access at once, even when that can't be saved.
+7. HomeKit apart from the rules, so that trouble in one, such as a slow disk or a broken state file, can't stop the other.
+8. A list of who is paired.
