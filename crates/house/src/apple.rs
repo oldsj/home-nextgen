@@ -13,8 +13,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use homekit::{
-    Accessory, Bridge, Config, Contact, Devices, Info, LockState, LockTarget, Property, Refusal,
-    SetupCode, State as Shown,
+    Accessory, Bridge, Config, Contact, Devices, Info, LockState, LockTarget, Mdns, Property,
+    Refusal, SetupCode, State as Shown,
 };
 use rules::{Bolt, Command, Door, Kind, Level, Setting, State, Turn};
 use tokio::sync::mpsc;
@@ -68,6 +68,15 @@ pub fn create(apple: &Apple) -> Result<String, Error> {
     Ok(code)
 }
 
+/// Forgets everyone who is paired, and opens pairing again. The identity and the setup code stay.
+///
+/// # Errors
+/// While the service is running, or when the state file can't be read or written.
+pub fn forget_controllers(apple: &Apple) -> Result<(), Error> {
+    let file = &apple.state_file;
+    homekit::forget_controllers(file).map_err(|error| format!("{}: {error}", file.display()).into())
+}
+
 fn random_code() -> Result<String, Error> {
     loop {
         let mut bytes = [0; 8];
@@ -95,7 +104,7 @@ fn read_code(path: &Path) -> Result<SetupCode, Error> {
 /// # Errors
 /// When a file is missing or wrong, or the address is taken or isn't one of this computer.
 pub async fn serve(apple: Apple, hub: &Hub) -> Result<(), Error> {
-    if !apple.listen.ip().is_loopback() {
+    if apple.announce_on.is_none() && !apple.listen.ip().is_loopback() {
         return Err("homekit: only an address of this computer".into());
     }
     let (house, mut told) = House::new(&apple, hub).ok_or("homekit: no such caller")?;
@@ -114,7 +123,12 @@ pub async fn serve(apple: Apple, hub: &Hub) -> Result<(), Error> {
     }
     let code = read_code(code_file).map_err(|error| format!("{}: {error}", code_file.display()))?;
     let bridge = info(apple.name.clone(), 1);
-    let config = Config::new(bridge, code, apple.listen, &apple.state_file);
+    let mut config = Config::new(bridge, code, apple.listen, &apple.state_file);
+    if let Some(network) = &apple.announce_on {
+        let mdns = Mdns::interface(network).map_err(|error| format!("{network}: {error}"))?;
+        config = config.announce(mdns);
+        log(format_args!("homekit: everyone on {network} can see it"));
+    }
     let accessories: Vec<Accessory> = apple
         .shown
         .iter()
@@ -651,6 +665,7 @@ mod tests {
             caller: "homekit".into(),
             name: "Tide Cottage".into(),
             listen: "127.0.0.1:0".parse().unwrap(),
+            announce_on: None,
             state_file: folder.join("bridge.json"),
             setup_code_file: folder.join("setup-code"),
             shown: Vec::new(),

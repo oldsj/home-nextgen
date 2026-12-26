@@ -1,6 +1,7 @@
 //! - `house run SETTINGS` runs the service.
 //! - `house new-key` makes a key for a caller.
 //! - `house new-bridge SETTINGS` makes the bridge for Apple Home and its setup code, once.
+//! - `house forget-controllers SETTINGS` unpairs everyone, while the service is stopped.
 
 use std::error::Error;
 use std::process::ExitCode;
@@ -16,7 +17,12 @@ fn main() -> ExitCode {
         ["run", path] => run(path),
         ["new-key"] => print_new_key(),
         ["new-bridge", path] => new_bridge(path),
-        _ => Err("usage: house run SETTINGS | house new-key | house new-bridge SETTINGS".into()),
+        ["forget-controllers", path] => forget_controllers(path),
+        _ => Err(
+            "usage: house run SETTINGS | house new-key | house new-bridge SETTINGS | \
+                  house forget-controllers SETTINGS"
+                .into(),
+        ),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -44,6 +50,15 @@ fn new_bridge(path: &str) -> Result<(), Box<dyn Error>> {
     println!("setup code: {}", apple::create(&settings)?);
     println!("Keep a copy of the state file somewhere safe. Without it, the whole home has to be");
     println!("set up again.");
+    Ok(())
+}
+
+fn forget_controllers(path: &str) -> Result<(), Box<dyn Error>> {
+    let settings = read(path)?.apple.ok_or("there is no [homekit] in it")?;
+    apple::forget_controllers(&settings)?;
+    println!(
+        "Nobody is paired any more. From the next start, whoever has the setup code can pair."
+    );
     Ok(())
 }
 

@@ -211,6 +211,7 @@ fn refuses_settings_that_make_no_sense() {
         ("name = \"mermaid-fan\"", "name = \"gull-fan\""),
         ("name = \"mermaid-fan\"", "name = \"Mermaid Fan\""),
         ("127.0.0.1:7118", "0.0.0.0:7118"),
+        ("127.0.0.1:7118", "192.0.2.7:7118"),
         ("homekit_id = 3", "homekit_id = 2"),
         ("homekit_id = 2", "homekit_id = 1"),
         ("caller = \"homekit\"", "caller = \"nobody\""),
@@ -230,5 +231,30 @@ fn refuses_settings_that_make_no_sense() {
         let changed = EXAMPLE.replacen(from, to, 1);
         assert_ne!(changed, EXAMPLE, "{from}");
         assert!(Settings::parse(&changed).is_err(), "{to}");
+    }
+}
+
+#[test]
+fn others_reach_the_bridge_only_on_purpose_and_never_a_lock() {
+    let reach = |listen: &str, without: &[&str]| {
+        let on = format!("listen = \"{listen}\"\nannounce_on = \"eth0\"");
+        let mut settings = EXAMPLE.replacen("listen = \"127.0.0.1:7118\"", &on, 1);
+        for line in without {
+            settings = settings.replacen(line, "", 1);
+        }
+        assert_ne!(settings, EXAMPLE);
+        Settings::parse(&settings).is_ok()
+    };
+    let (door, lock) = ("homekit_id = 8\n", "homekit_id = 9\n");
+    assert!(reach("192.0.2.7:7118", &[door, lock]));
+    assert!(!reach("192.0.2.7:7118", &[door]));
+    assert!(!reach("192.0.2.7:7118", &[lock]));
+    for listen in [
+        "0.0.0.0:7118",
+        "127.0.0.1:7118",
+        "9.9.9.9:7118",
+        "[::]:7118",
+    ] {
+        assert!(!reach(listen, &[door, lock]), "{listen}");
     }
 }
