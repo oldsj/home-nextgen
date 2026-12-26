@@ -5,9 +5,8 @@
 //! all of it counts as a person.
 
 use std::collections::HashMap;
-use std::fmt::Display;
 use std::fs::{self, DirBuilder, OpenOptions};
-use std::io::Write as _;
+use std::io::{ErrorKind, Write as _};
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -34,8 +33,11 @@ type Error = Box<dyn std::error::Error>;
 /// Makes the bridge's identity and a random setup code, once, and returns the code. It never
 /// replaces them: with a new identity, everyone has to set up the whole home again.
 ///
+/// When only the code is missing, it makes a new one. Either the first try was cut short, or the
+/// code is lost. The identity stays, and so does everyone who is paired.
+///
 /// # Errors
-/// When one of the files is there already, or can't be written.
+/// When the code is there already, or a file can't be written.
 pub fn create(apple: &Apple) -> Result<String, Error> {
     let code_file = &apple.setup_code_file;
     if code_file.try_exists()? {
@@ -49,8 +51,11 @@ pub fn create(apple: &Apple) -> Result<String, Error> {
                 .create(folder)?;
         }
     }
-    homekit::create_state(&apple.state_file)
-        .map_err(|error| format!("{}: {error}", apple.state_file.display()))?;
+    match homekit::create_state(&apple.state_file) {
+        Ok(()) => {}
+        Err(homekit::Error::Io(error)) if error.kind() == ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(format!("{}: {error}", apple.state_file.display()).into()),
+    }
     let code = random_code()?;
     let mut options = OpenOptions::new();
     let mut file = options
@@ -94,12 +99,19 @@ pub async fn serve(apple: Apple, hub: &Hub) -> Result<(), Error> {
         return Err("homekit: only an address of this computer".into());
     }
     let front = hub.front(&apple.caller).ok_or("homekit: no such caller")?;
-    let new_bridge = |path: &Path, error: &dyn Display| {
-        let path = path.display();
-        format!("{path}: {error}. `house new-bridge SETTINGS` makes it, once")
-    };
-    let code = read_code(&apple.setup_code_file)
-        .map_err(|error| new_bridge(&apple.setup_code_file, &error))?;
+    let code_file = &apple.setup_code_file;
+    for file in [&apple.state_file, code_file] {
+        // Only when it isn't there. Nobody should make a new bridge because something else is wrong.
+        if !file.try_exists()? {
+            let file = file.display();
+            return Err(format!(
+                "{file}: it isn't there. The first time, `house new-bridge SETTINGS` makes it. \
+                 After that, restore your copy"
+            )
+            .into());
+        }
+    }
+    let code = read_code(code_file).map_err(|error| format!("{}: {error}", code_file.display()))?;
     let bridge = info(apple.name.clone(), 1);
     let config = Config::new(bridge, code, apple.listen, &apple.state_file);
     let accessories: Vec<Accessory> = apple
@@ -123,7 +135,7 @@ pub async fn serve(apple: Apple, hub: &Hub) -> Result<(), Error> {
     });
     let bridge = Bridge::start(config, &accessories, Arc::clone(&house))
         .await
-        .map_err(|error| new_bridge(&apple.state_file, &error))?;
+        .map_err(|error| format!("homekit: {error}"))?;
     log(format_args!("homekit: listening on {}", bridge.address()));
 
     loop {
@@ -607,5 +619,43 @@ mod tests {
             assert_eq!(bolt, [Shown::Lock(LockState::Unlocked), UNLOCKED]);
             assert_eq!(listener.hear(&house).await, bolt);
         }
+    }
+
+    #[test]
+    fn a_bridge_is_made_once_and_only_its_owner_can_read_it() {
+        let folder = std::env::temp_dir().join(format!("house-bridge-{}", std::process::id()));
+        let apple = Apple {
+            caller: "homekit".into(),
+            name: "Tide Cottage".into(),
+            listen: "127.0.0.1:0".parse().unwrap(),
+            state_file: folder.join("bridge.json"),
+            setup_code_file: folder.join("setup-code"),
+            shown: Vec::new(),
+        };
+        let (state, code) = (&apple.state_file, &apple.setup_code_file);
+        let first = create(&apple).unwrap();
+        assert_eq!(fs::read_to_string(code).unwrap().trim(), first);
+        for file in [state, code] {
+            let mode = fs::metadata(file).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        let identity = fs::read(state).unwrap();
+        assert!(create(&apple).is_err());
+        assert_eq!(fs::read_to_string(code).unwrap().trim(), first);
+
+        // Only the identity was written, or the code is lost.
+        fs::remove_file(code).unwrap();
+        create(&apple).unwrap();
+        assert!(read_code(code).is_ok());
+        assert_eq!(fs::read(state).unwrap(), identity);
+
+        // The identity is lost. A new one would mean setting up the whole home again.
+        fs::remove_file(state).unwrap();
+        assert!(create(&apple).is_err());
+        assert!(!state.exists());
+
+        fs::set_permissions(code, fs::Permissions::from_mode(0o640)).unwrap();
+        assert!(read_code(code).is_err());
+        fs::remove_dir_all(folder).unwrap();
     }
 }
