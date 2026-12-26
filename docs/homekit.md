@@ -2,6 +2,8 @@
 
 **We use our own small HomeKit server in Rust (`crates/homekit`), for pretend devices now, and later for lights and fans.** A real lock has to wait for more proof: see the end.
 
+Decided on December 26, 2026, by the agent that looks after this project. The owner can turn it around.
+
 Apple lets anyone build a HomeKit accessory for their own use, but offers no server for one. We compared three ways, all with pretend devices on one computer.
 
 | | Our own, in Rust | HAP-NodeJS in a helper process | Reviving an old Rust library |
