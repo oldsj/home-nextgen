@@ -171,8 +171,10 @@ impl Queue {
     }
 
     fn is_stuck(&self, now: Instant) -> bool {
-        self.failing(now)
-            .is_some_and(|(since, _)| now.saturating_duration_since(since) >= self.stuck_after)
+        let too_long = |since| now.saturating_duration_since(since) >= self.stuck_after;
+        self.failing(now).is_some_and(|(since, _)| too_long(since))
+            // One text can be refused while others get through.
+            || self.waiting.iter().any(|waiting| too_long(waiting.due))
     }
 }
 

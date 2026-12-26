@@ -273,6 +273,13 @@ async fn a_broken_way_to_the_phone_is_noticed_even_when_each_warning_ends() {
     queue.failed(later);
     queue.sent(later, What::Lock, &"sea-bolt".into());
     assert!(!queue.is_stuck(later));
+
+    // One is always refused, and others get through.
+    queue.take(later, news(What::Water, "kelp-sink", false));
+    let much_later = later + PACE.stuck_after;
+    queue.sent(much_later - MINUTE, What::Fan, &"sea-fan".into());
+    assert!(!queue.is_stuck(much_later - MINUTE));
+    assert!(queue.is_stuck(much_later));
 }
 
 const KEY: &str = "made-up-key";
