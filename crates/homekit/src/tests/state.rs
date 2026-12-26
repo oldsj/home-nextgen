@@ -51,17 +51,22 @@ async fn what_cant_be_saved_doesnt_happen() {
         key: guest.public(),
         admin: false,
     };
-    folder(0o500);
-    {
-        let mut store = rig.bridge.shared.access.store();
-        assert!(
-            store.add(pairing).is_err()
-                && store.remove("owner").is_err()
-                && store.count_setup().is_err()
-        );
+    // Nothing can be made in it, or it can't be opened to make the change last.
+    for mode in [0o500, 0o300] {
+        folder(mode);
+        {
+            let mut store = rig.bridge.shared.access.store();
+            assert!(
+                store.add(pairing.clone()).is_err()
+                    && store.remove("owner").is_err()
+                    && store.count_setup().is_err()
+            );
+        }
+        folder(0o700);
+        assert_eq!(rig.ids(), ["owner"]);
+        let saved = Store::open(&rig.folder.state_file()).unwrap();
+        assert_eq!(saved.pairings().len(), 1, "a refused change was saved");
     }
-    folder(0o700);
-    assert_eq!(rig.ids(), ["owner"]);
     assert_eq!(rig.restart().await.ids(), ["owner"]);
 }
 
