@@ -158,6 +158,9 @@ struct Inner {
     /// The times that the rules get count from here.
     start: Instant,
     changes: broadcast::Sender<Device>,
+    /// The same without the locks, for callers who may not see them. In one channel, a busy lock
+    /// would push out what they may see, and they could tell.
+    changes_without_locks: broadcast::Sender<Device>,
     core: Mutex<Core>,
 }
 
@@ -165,6 +168,8 @@ struct Core {
     devices: Vec<Slot>,
     callers: Vec<Known>,
     fans: Option<MorningFans>,
+    /// The steady clock and the wall clock at the last event.
+    last: (Instant, SystemTime),
 }
 
 struct Slot {
@@ -241,10 +246,12 @@ impl Hub {
             inner: Arc::new(Inner {
                 start: Instant::now(),
                 changes: broadcast::Sender::new(WAITING_CHANGES),
+                changes_without_locks: broadcast::Sender::new(WAITING_CHANGES),
                 core: Mutex::new(Core {
                     devices: slots,
                     callers: settings.callers,
                     fans: settings.fans,
+                    last: (Instant::now(), SystemTime::now()),
                 }),
             }),
         };
@@ -268,18 +275,8 @@ impl Hub {
     pub async fn run(&self) {
         let mut every = interval(TICK);
         every.set_missed_tick_behavior(MissedTickBehavior::Delay);
-        let mut last = (Instant::now(), SystemTime::now());
         loop {
             every.tick().await;
-            // The steady clock stops while the computer sleeps, so old reports look new. The
-            // wall clock doesn't stop. Setting it forward looks the same, and costs little.
-            let steady = last.0.elapsed();
-            let wall = last.1.elapsed().unwrap_or_default();
-            last = (Instant::now(), SystemTime::now());
-            if wall.saturating_sub(steady) > SLEPT {
-                log(format_args!("the clock jumped: forgetting doors and locks"));
-                self.forget();
-            }
             self.tick(local_time());
         }
     }
@@ -337,17 +334,6 @@ impl Hub {
         });
     }
 
-    fn forget(&self) {
-        self.with(|core, now| {
-            for slot in &mut core.devices {
-                if let What::Door(latest) = &mut slot.known {
-                    latest.forget(now);
-                }
-                slot.lock_event(now, Event::Forget, None);
-            }
-        });
-    }
-
     /// Takes a driver's report in. `None`, and a state that such a device can't have, is unknown.
     fn report(&self, name: &str, state: Option<State>, at: Instant) {
         // Not `duration_since`: that makes an old report look as if it came at the start.
@@ -388,6 +374,9 @@ impl Hub {
     fn with<T>(&self, change: impl FnOnce(&mut Core, Duration) -> T) -> T {
         let mut core = self.core();
         let now = self.inner.start.elapsed();
+        // Before every event, not only on a tick: the first thing after a sleep can be a driver
+        // that asks whether its order still counts.
+        core.forget_after_sleep(now);
         let result = change(&mut core, now);
         for slot in &mut core.devices {
             let device = slot.device(now);
@@ -395,6 +384,9 @@ impl Hub {
                 slot.log_change(&device);
                 // An error only means that nobody listens.
                 let _ = self.inner.changes.send(device.clone());
+                if device.kind() != Kind::Lock {
+                    let _ = self.inner.changes_without_locks.send(device.clone());
+                }
                 slot.told = device;
             }
         }
@@ -403,6 +395,24 @@ impl Hub {
 }
 
 impl Core {
+    /// The steady clock stops while the computer sleeps, so old reports look new. The wall clock
+    /// doesn't stop. Setting it forward looks the same, and costs little.
+    fn forget_after_sleep(&mut self, now: Duration) {
+        let steady = self.last.0.elapsed();
+        let wall = self.last.1.elapsed().unwrap_or_default();
+        self.last = (Instant::now(), SystemTime::now());
+        if wall.saturating_sub(steady) <= SLEPT {
+            return;
+        }
+        log(format_args!("the clock jumped: forgetting doors and locks"));
+        for slot in &mut self.devices {
+            if let What::Door(latest) = &mut slot.known {
+                latest.forget(now);
+            }
+            slot.lock_event(now, Event::Forget, None);
+        }
+    }
+
     fn slot(&mut self, name: &str) -> Option<&mut Slot> {
         self.devices.iter_mut().find(|slot| *slot.name == *name)
     }
@@ -667,8 +677,13 @@ impl Front {
     /// First every device as it is now, then each change.
     #[must_use]
     pub fn changes(&self) -> Changes {
+        let changes = if self.caller.sees(Kind::Lock) {
+            &self.hub.inner.changes
+        } else {
+            &self.hub.inner.changes_without_locks
+        };
         // Listen first, then look: nothing falls in between.
-        let listen = self.hub.inner.changes.subscribe();
+        let listen = changes.subscribe();
         Changes {
             first: self.devices().into(),
             listen,
@@ -683,8 +698,8 @@ pub struct Changes {
     front: Front,
     first: VecDeque<Device>,
     listen: broadcast::Receiver<Device>,
-    /// What this reader heard last about each device, so that it never hears the same again. A
-    /// repeat would tell somebody that a device they can't see had a lot to say.
+    /// What this reader heard last about each device, so that it never hears the same again, even
+    /// when it was too slow.
     told: Vec<Device>,
 }
 
@@ -726,16 +741,18 @@ mod tests {
 
     use super::*;
 
+    // The bolt may be silent for longer than the door, so that a mix-up of the two is noticed.
     const HOUSE: &str = r#"
         listen = "127.0.0.1:0"
         devices = [
             { name = "sea-door", kind = "door", silent_after_minutes = 5 },
-            { name = "sea-bolt", kind = "lock", door = "sea-door", silent_after_minutes = 5 },
+            { name = "sea-bolt", kind = "lock", door = "sea-door", silent_after_minutes = 8 },
         ]
         auto_lock = [{ lock = "sea-bolt", delay_minutes = 10 }]
         callers = [
             { name = "captain", may = ["read", "lock", "unlock"] },
             { name = "guest", may = ["read", "control"] },
+            { name = "button", may = ["control", "lock"] },
         ]
     "#;
     const NOON: LocalTime = LocalTime {
@@ -844,15 +861,55 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn after_a_sleep_an_order_is_worth_nothing_even_before_the_next_tick() {
+        let mut house = House::new();
+        house.quiet_minutes(10).await;
+        let order = house.order().unwrap();
+        // The computer slept for an hour: only the wall clock went on.
+        house.hub.core().last.1 -= Duration::from_secs(3600);
+        assert_eq!(order.take(&house.bolt.link), None);
+        let front = house.hub.front("captain").unwrap();
+        let door = front.device("sea-door").unwrap();
+        assert_eq!(door.state, State::Door(Door::Unknown));
+
+        // The delay starts again, too.
+        house.quiet_minutes(9).await;
+        assert!(house.order().is_none());
+        house.quiet_minutes(1).await;
+        assert!(house.order().is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_guest_cant_tell_that_something_hidden_changed() {
         let house = House::new();
         let mut guest = house.hub.front("guest").unwrap().changes();
         assert_eq!(guest.next().await.state, State::Door(Door::Unknown));
+        house.door.report(State::Door(Door::Open));
+        house.door.report(State::Door(Door::Closed));
         for _ in 0..WAITING_CHANGES {
             house.bolt.link.report(State::Lock(Bolt::Locked));
             house.bolt.link.report(State::Lock(Bolt::Unlocked));
         }
+        // The guest hears every step of the door, as if the lock had said nothing.
+        assert_eq!(guest.next().await.state, State::Door(Door::Open));
+        assert_eq!(guest.next().await.state, State::Door(Door::Closed));
         assert!(timeout(TICK, guest.next()).await.is_err());
+
+        // Too slow for the door itself: still no repeat.
+        for _ in 0..WAITING_CHANGES {
+            house.door.report(State::Door(Door::Open));
+            house.door.report(State::Door(Door::Closed));
+        }
+        assert!(timeout(TICK, guest.next()).await.is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn who_may_not_read_hears_of_no_change() {
+        let house = House::new();
+        let mut button = house.hub.front("button").unwrap().changes();
+        house.door.report(State::Door(Door::Closed));
+        house.bolt.link.report(State::Lock(Bolt::Locked));
+        assert!(timeout(TICK, button.next()).await.is_err());
     }
 
     #[tokio::test(start_paused = true)]
@@ -884,6 +941,31 @@ mod tests {
         // And while it is open, no order leaves at all.
         assert_eq!(lock().await.unwrap(), Err(SendError::DoorOpen));
         assert!(house.order().is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_person_is_never_told_that_a_failed_order_worked() {
+        let house = House::new();
+        let front = house.hub.front("captain").unwrap();
+        let unlock = || {
+            let front = front.clone();
+            tokio::spawn(async move { front.send("sea-bolt", Command::Turn(Turn::Unlock)).await })
+        };
+
+        let answer = unlock();
+        tokio::task::yield_now().await;
+        advance(TICK).await;
+        house.bolt.link.report(State::Lock(Bolt::Jammed));
+        assert_eq!(answer.await.unwrap(), Err(SendError::Jammed));
+
+        // Somebody else gives a newer order, and the lock never says anything about that one.
+        let replaced = unlock();
+        tokio::task::yield_now().await;
+        let answer = unlock();
+        assert_eq!(replaced.await.unwrap(), Err(SendError::Replaced));
+        advance(Duration::from_secs(20)).await;
+        house.hub.tick(NOON);
+        assert_eq!(answer.await.unwrap(), Err(SendError::NotConfirmed));
     }
 
     #[tokio::test(start_paused = true)]

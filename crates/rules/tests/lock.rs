@@ -68,7 +68,7 @@ enum Step {
     Forget,
 }
 
-const STEPS: [Step; 20] = [
+const STEPS: [Step; 21] = [
     Step::Wait(1),
     Step::Door(Door::Closed, 0),
     Step::Bolt(Bolt::Unlocked, 0),
@@ -87,6 +87,7 @@ const STEPS: [Step; 20] = [
     Step::Bolt(Bolt::Locked, 1),
     Step::FutureDoor,
     Step::Wait(3),
+    Step::Stall(1),
     Step::Stall(3),
     Step::ClockBack(1),
     Step::Forget,
@@ -325,11 +326,8 @@ impl Witness {
         // An order that can still move the bolt must be safe now, not only when it was given.
         if let Some(order) = self.on_its_way {
             let answer = self.answer(order);
-            // Even a late report that the door wasn't closed: the order should never have been
-            // given.
-            let against = matches!(step, Step::Door(Door::Open | Door::Unknown, _));
-            if order.by_rule && (door != Door::Closed || against) {
-                return Err("auto-lock's order lives on, but the door isn't closed".into());
+            if order.by_rule && !self.closed_since(order, step) {
+                return Err("auto-lock's order lives on, but the door wasn't always closed".into());
             }
             if order.turn == Turn::Lock && door == Door::Open {
                 return Err("a person's order lives on, but the door is open".into());
@@ -357,18 +355,27 @@ impl Witness {
         }
     }
 
+    /// Was the door known to be closed in every moment since this order? A silence counts, even
+    /// one that is over, and so does a late report that the door wasn't closed: then the order
+    /// should never have been given.
+    fn closed_since(&self, order: Order, step: Step) -> bool {
+        let against = matches!(step, Step::Door(Door::Open | Door::Unknown, _));
+        !against && self.door.all_the_time(Door::Closed, order.given, self.now)
+    }
+
     /// Whoever waits for the order must be told what really happened.
     fn check_end(&self, order: Order, outcome: Outcome, step: Step) -> Result<(), String> {
         let door = self.door.now(self.now).unwrap_or_default();
-        let against = matches!(step, Step::Door(Door::Open | Door::Unknown, _));
+        // The clock can go back to before the order.
+        let in_time = self.now.saturating_sub(order.given) < CONFIRM;
         let true_enough = match outcome {
-            Outcome::Done => self.answer(order) == wanted(order.turn),
-            Outcome::Jammed => self.answer(order) == Bolt::Jammed,
+            Outcome::Done => in_time && self.answer(order) == wanted(order.turn),
+            Outcome::Jammed => in_time && self.answer(order) == Bolt::Jammed,
             Outcome::DoorNotClosed => {
                 order.turn == Turn::Lock
-                    && (door == Door::Open || order.by_rule && (door != Door::Closed || against))
+                    && (door == Door::Open || order.by_rule && !self.closed_since(order, step))
             }
-            Outcome::NotConfirmed => self.now - order.given >= CONFIRM,
+            Outcome::NotConfirmed => !in_time,
             Outcome::Replaced => matches!(step, Step::Person(_)),
             Outcome::Forgotten => matches!(step, Step::Forget | Step::ClockBack(_)),
         };
@@ -555,4 +562,59 @@ fn locks_after_the_delay_tries_again_and_then_tells_somebody() {
     let acts = keeper.step(seconds(START + 26), Event::Bolt(locked));
     assert_eq!(acts, [Act::End(Outcome::Done)]);
     assert_eq!((keeper.tries(), keeper.alert()), (0, None));
+}
+
+/// The witness counts in seconds. Here one millisecond makes the difference.
+#[test]
+fn every_limit_holds_to_the_millisecond() {
+    let at = |ms| seconds(START) + Duration::from_millis(ms);
+    let closed = |ms| {
+        let (value, at) = (Door::Closed, at(ms));
+        Event::Door(Report { value, at })
+    };
+    let bolt = |value, ms| Event::Bolt(Report { value, at: at(ms) });
+    let quiet = || {
+        let limits = Limits {
+            delay: Some(Duration::from_millis(100)),
+            door_max_age: Duration::from_millis(60),
+            bolt_max_age: seconds(1),
+            confirm_within: Duration::from_millis(50),
+            tries: TRIES,
+        };
+        let mut keeper = Keeper::new(limits, at(0));
+        assert_eq!(keeper.step(at(0), closed(0)), []);
+        assert_eq!(keeper.step(at(0), bolt(Bolt::Unlocked, 0)), []);
+        keeper
+    };
+    let lock = || person(Turn::Lock);
+
+    // The whole delay. The door's first report is just new enough when the next one comes.
+    let mut keeper = quiet();
+    assert_eq!(keeper.step(at(60), closed(60)), []);
+    assert_eq!(keeper.step(at(99), Event::Tick), []);
+    assert_eq!(keeper.step(at(100), Event::Tick), [Act::Move(lock())]);
+
+    // Then the door is silent for too long, and nobody looks before it says "closed" again. It
+    // could have been open in between, so the order is over.
+    assert_eq!(keeper.step(at(120), Event::Tick), []);
+    let over = [Act::End(Outcome::DoorNotClosed)];
+    assert_eq!(keeper.step(at(121), closed(121)), over);
+
+    // The same silence during the delay starts it again.
+    let mut keeper = quiet();
+    for ms in [61, 100, 160] {
+        assert_eq!(keeper.step(at(ms), closed(ms)), []);
+    }
+    assert_eq!(keeper.step(at(161), Event::Tick), [Act::Move(lock())]);
+
+    // An answer counts until just before the order is over.
+    for (ms, outcome) in [(49, Outcome::Done), (50, Outcome::NotConfirmed)] {
+        let mut keeper = quiet();
+        assert_eq!(
+            keeper.step(at(0), Event::Person(lock())),
+            [Act::Move(lock())]
+        );
+        let acts = keeper.step(at(ms), bolt(Bolt::Locked, ms));
+        assert_eq!(acts, [Act::End(outcome)]);
+    }
 }
