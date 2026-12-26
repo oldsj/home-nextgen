@@ -741,11 +741,12 @@ mod tests {
 
     use super::*;
 
+    // The bolt may be silent for longer than the door, so that a mix-up of the two is noticed.
     const HOUSE: &str = r#"
         listen = "127.0.0.1:0"
         devices = [
             { name = "sea-door", kind = "door", silent_after_minutes = 5 },
-            { name = "sea-bolt", kind = "lock", door = "sea-door", silent_after_minutes = 5 },
+            { name = "sea-bolt", kind = "lock", door = "sea-door", silent_after_minutes = 8 },
         ]
         auto_lock = [{ lock = "sea-bolt", delay_minutes = 10 }]
         callers = [
@@ -923,6 +924,31 @@ mod tests {
         // And while it is open, no order leaves at all.
         assert_eq!(lock().await.unwrap(), Err(SendError::DoorOpen));
         assert!(house.order().is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_person_is_never_told_that_a_failed_order_worked() {
+        let house = House::new();
+        let front = house.hub.front("captain").unwrap();
+        let unlock = || {
+            let front = front.clone();
+            tokio::spawn(async move { front.send("sea-bolt", Command::Turn(Turn::Unlock)).await })
+        };
+
+        let answer = unlock();
+        tokio::task::yield_now().await;
+        advance(TICK).await;
+        house.bolt.link.report(State::Lock(Bolt::Jammed));
+        assert_eq!(answer.await.unwrap(), Err(SendError::Jammed));
+
+        // Somebody else gives a newer order, and the lock never says anything about that one.
+        let replaced = unlock();
+        tokio::task::yield_now().await;
+        let answer = unlock();
+        assert_eq!(replaced.await.unwrap(), Err(SendError::Replaced));
+        advance(Duration::from_secs(20)).await;
+        house.hub.tick(NOON);
+        assert_eq!(answer.await.unwrap(), Err(SendError::NotConfirmed));
     }
 
     #[tokio::test(start_paused = true)]
