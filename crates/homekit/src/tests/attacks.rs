@@ -13,7 +13,7 @@ use super::{CODE, FAN, LIGHT, LOCK, Mood, Rig, controller::request, limits};
 use crate::{
     Error, SetupCode, State, forget_controllers,
     server::Limits,
-    srp::client::{modulus, prove_with},
+    srp::client::{modulus, prove_with, trace_of_secret},
     store::{Pairing, hex::encode},
     tests::controller::{Line, Person},
     tlv,
@@ -277,8 +277,9 @@ async fn nothing_secret_is_used_twice() {
     for _ in 0..3 {
         let start = [(tlv::STATE, [1].as_slice()), (tlv::METHOD, &[0])];
         let m2 = line.pairing("/pair-setup", &start).await.unwrap();
-        seen.insert(m2.get(tlv::SALT).unwrap().to_vec());
-        seen.insert(m2.get(tlv::PUBLIC_KEY).unwrap().to_vec());
+        let (salt, server) = (m2.get(tlv::SALT).unwrap(), m2.get(tlv::PUBLIC_KEY).unwrap());
+        seen.insert(trace_of_secret(CODE, salt, server));
+        seen.insert(salt.to_vec());
         let m1 = [(tlv::STATE, [1].as_slice()), (tlv::PUBLIC_KEY, &[9; 32])];
         let m2 = line.pairing("/pair-verify", &m1).await.unwrap();
         seen.insert(m2.get(tlv::PUBLIC_KEY).unwrap().to_vec());

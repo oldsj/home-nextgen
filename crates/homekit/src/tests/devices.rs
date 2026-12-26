@@ -197,7 +197,9 @@ async fn a_change_between_reading_and_following_isnt_lost() {
     let rig = Rig::new().await;
     let owner = rig.let_in("owner", true);
     let mut line = rig.session(&owner).await;
-    rig.bridge.changed(LIGHT, State::On(true)).unwrap(); // old news by the time it reads
+    // Old news by the time it reads, or follows without having read.
+    rig.bridge.changed(LIGHT, State::On(true)).unwrap();
+    rig.bridge.changed(FAN, State::Active(true)).unwrap();
     line.get("/accessories").await;
     let open = State::Contact(Contact::Open);
     rig.bridge.changed(DOOR, open).unwrap();
@@ -205,10 +207,25 @@ async fn a_change_between_reading_and_following_isnt_lost() {
     assert!(line.events.is_empty(), "it doesn't follow anything yet");
     let follow = json!({ "characteristics": [
         { "aid": LIGHT, "iid": 11, "ev": true }, { "aid": DOOR, "iid": 51, "ev": true },
+        { "aid": FAN, "iid": 21, "ev": true },
     ] });
     assert_eq!(line.json("PUT", "/characteristics", &follow).await.0, 204);
     let door = json!({ "characteristics": [{ "aid": DOOR, "iid": 51, "value": 1 }] });
     assert_eq!(line.event().await, door);
+
+    // It just heard that the lock doesn't answer. What the lock was before that isn't news.
+    line.get("/characteristics?id=5.61").await;
+    let locked = State::Lock(LockState::Locked);
+    rig.bridge.changed(LOCK, locked).unwrap();
+    let silent = Mood::Refuses(Refusal::Unreachable);
+    rig.toys.moods.lock().unwrap().insert(LOCK, silent);
+    assert_eq!(line.get("/characteristics?id=5.61").await.0, 207);
+    let follow = json!({ "characteristics": [{ "aid": LOCK, "iid": 61, "ev": true }] });
+    assert_eq!(line.json("PUT", "/characteristics", &follow).await.0, 204);
+    for _ in 0..2 {
+        assert_eq!(line.get("/characteristics?id=3.21").await.0, 200);
+    }
+    assert!(line.events.is_empty(), "{:?}", line.events);
 }
 
 /// A controller that was told "no answer" doesn't know the state any more, so it hears it again.

@@ -203,6 +203,9 @@ impl Config {
 
 /// Makes the file with the bridge's identity. It never replaces one: with a new identity, everyone has to set
 /// up the whole home again. So do this once, on purpose, and keep a copy of the file somewhere safe.
+///
+/// A copy also brings back every controller that was removed after it was made. If there may be one, call
+/// [`forget_controllers`] on the restored file and set the bridge up again.
 pub fn create_state(state_file: &Path) -> Result<(), Error> {
     let _lock = lock(state_file)?;
     Store::create(state_file)

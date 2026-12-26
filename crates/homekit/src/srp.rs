@@ -174,6 +174,19 @@ pub(crate) mod client {
         *bytes(N)
     }
 
+    /// x, and what is left of B without the code: g^b, which nobody else can see.
+    fn open_up(code: &str, salt: &[u8], server: &[u8]) -> (U512, Element) {
+        let x = hash(&[salt, hash(&[USER, b":", code.as_bytes()]).as_ref()]);
+        let x = U512::from_be_slice(x.as_ref());
+        let server = Element::new(&U3072::from_be_slice(server));
+        (x, server - multiplier() * Element::new(&G).pow(&x))
+    }
+
+    /// The same each time if the server's secret b is.
+    pub(crate) fn trace_of_secret(code: &str, salt: &[u8], server: &[u8]) -> Vec<u8> {
+        bytes(&open_up(code, salt, server).1.retrieve()).to_vec()
+    }
+
     /// Its public key A, its proof, and K. `trim` leaves out leading zeros, as Apple's HomeKitADK does.
     pub(crate) fn prove(
         code: &str,
@@ -183,12 +196,9 @@ pub(crate) mod client {
         trim: bool,
     ) -> ([u8; LENGTH], Hash, Hash) {
         let a = *bytes(&Element::new(&G).pow(&secret).retrieve());
-        let x = hash(&[salt, hash(&[USER, b":", code.as_bytes()]).as_ref()]);
-        let x = U512::from_be_slice(x.as_ref());
+        let (x, base) = open_up(code, salt, server);
         let u = U512::from_be_slice(hash(&[&a, server]).as_ref());
         // S = (B - k * g^x) ^ (a + u * x)
-        let base =
-            Element::new(&U3072::from_be_slice(server)) - multiplier() * Element::new(&G).pow(&x);
         let shared = bytes(&(base.pow(&secret) * base.pow(&u).pow(&x)).retrieve());
         let (key, proof) = prove_with(salt, &a, server, shared.as_ref(), trim);
         (a, proof, key)
