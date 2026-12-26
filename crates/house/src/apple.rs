@@ -517,6 +517,15 @@ mod tests {
         assert_eq!(states(State::Door(Door::Unknown)), []);
         let unknown = states(State::Lock(Bolt::Unknown));
         assert_eq!(unknown, [Shown::Lock(LockState::Unknown)]);
+        let jammed = states(State::Lock(Bolt::Jammed));
+        assert_eq!(jammed, [Shown::Lock(LockState::Jammed), UNLOCKED]);
+    }
+
+    #[test]
+    fn a_lock_only_takes_an_order_in_time() {
+        // Without this, an order that got stuck on its way could open the door later.
+        let lock = accessory(Kind::Lock);
+        assert_eq!(lock, homekit::Kind::Lock { timed: true });
     }
 
     #[tokio::test(start_paused = true)]
@@ -524,7 +533,8 @@ mod tests {
         let (house, mut listener, captain) = house("homekit");
         sleep(Duration::from_secs(2)).await;
         assert_eq!(house.write(BOLT, UNLOCKED).await, Err(Refusal::NotNow));
-        assert_eq!(listener.told.recv().await, Some(BOLT));
+        let told = timeout(Duration::from_secs(1), listener.told.recv()).await;
+        assert_eq!(told, Ok(Some(BOLT)));
         assert_eq!(house.read(BOLT, Property::LockTarget).await, Ok(LOCKED));
 
         // It may lock, but not while the door is open.
