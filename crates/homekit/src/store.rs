@@ -82,9 +82,7 @@ pub(crate) fn lock(path: &Path) -> Result<File, Error> {
             check_owner(&file, Path::new(&beside), path)?;
             file
         }
-        Err(error) if error.kind() == ErrorKind::AlreadyExists => {
-            OpenOptions::new().write(true).open(&beside)?
-        }
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => File::open(&beside)?,
         Err(error) => return Err(error.into()),
     };
     match file.try_lock() {

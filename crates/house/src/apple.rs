@@ -45,6 +45,10 @@ type Error = Box<dyn std::error::Error>;
 /// When the code is there already, or a file can't be written.
 pub fn create(apple: &Apple) -> Result<String, Error> {
     let code_file = &apple.setup_code_file;
+    // An empty one is what a full disk or a power cut left of the first try.
+    if fs::symlink_metadata(code_file).is_ok_and(|it| it.is_file() && it.len() == 0) {
+        fs::remove_file(code_file)?;
+    }
     if code_file.try_exists()? {
         return Err(format!("{}: it is there already", code_file.display()).into());
     }
@@ -704,8 +708,10 @@ mod tests {
         assert!(create(&apple).is_err());
         assert_eq!(fs::read_to_string(code).unwrap().trim(), first);
 
-        // Only the identity was written, or the code is lost.
+        // Only the identity was written, or the code is lost, or the disk was full.
         fs::remove_file(code).unwrap();
+        create(&apple).unwrap();
+        fs::write(code, "").unwrap();
         create(&apple).unwrap();
         assert!(read_code(code).is_ok());
         assert_eq!(fs::read(state).unwrap(), identity);

@@ -208,6 +208,8 @@ fn refuses_settings_that_make_no_sense() {
         ("silent_after_minutes = 5", "silent_after_minutes = 0"),
         ("fans = [\"gull-fan\"", "fans = [\"seagull-fan\""),
         ("at = \"10:30\"", "at = \"25:30\""),
+        ("Atlantic/Azores", "Atlantic/Atlantis"),
+        ("time_zone = \"Atlantic/Azores\"\n", ""),
         ("name = \"mermaid-fan\"", "name = \"gull-fan\""),
         ("name = \"mermaid-fan\"", "name = \"Mermaid Fan\""),
         ("127.0.0.1:7118", "0.0.0.0:7118"),
@@ -233,6 +235,17 @@ fn refuses_settings_that_make_no_sense() {
         assert_ne!(changed, EXAMPLE, "{from}");
         assert!(Settings::parse(&changed).is_err(), "{to}");
     }
+}
+
+#[test]
+fn files_count_from_the_folder_of_the_settings() {
+    let folder = std::env::temp_dir().join(format!("house-settings-{}", std::process::id()));
+    std::fs::create_dir(&folder).unwrap();
+    let path = folder.join("house.toml");
+    std::fs::write(&path, EXAMPLE).unwrap();
+    let apple = Settings::read(&path).unwrap().apple.unwrap();
+    std::fs::remove_dir_all(&folder).unwrap();
+    assert_eq!(apple.setup_code_file(), folder.join("data/setup-code"));
 }
 
 #[test]

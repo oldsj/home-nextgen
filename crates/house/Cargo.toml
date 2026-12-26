@@ -15,7 +15,8 @@ homekit = { version = "0.1.0", path = "../homekit" }
 http-body-util = "0.1.5"
 hyper = { version = "1", default-features = false, features = ["client", "http1", "server"] }
 hyper-util = { version = "0.1.22", default-features = false, features = ["tokio"] }
-jiff = { version = "1", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
+# The system's time zones, and its own where the system has none.
+jiff = { version = "1", default-features = false, features = ["std", "tzdb-bundle-always", "tzdb-zoneinfo"] }
 log = "0.4"
 rules = { version = "0.1.0", path = "../rules" }
 serde = { version = "1", features = ["derive"] }

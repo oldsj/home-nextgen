@@ -1,7 +1,7 @@
 /target/
 node_modules/
 # Real settings, pairings and keys never belong here. The examples are made up.
-/data/
+data/
 *.local.toml
 *.key
 *.pem

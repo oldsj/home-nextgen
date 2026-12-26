@@ -17,9 +17,9 @@ Apple lets anyone build a HomeKit accessory for their own use, but offers no ser
 
 Memory is resident memory on 64-bit ARM Linux in a container (`experiments/homekit/measure.sh`), not on the small computer it is meant for.
 
-**The old library is out.** It is unmaintained, and our review found problems serious enough not to use it.
+**The old library is out.** Nobody maintains it, so reviving it would make it ours to look after anyway.
 
-**The Node helper is the way back.** It has years of real use, which ours doesn't. But it needs about 30 times the memory and a second process to supervise. When told to use one network address, it still listens on all of them, on purpose, and we would have to keep others out ourselves. The front end is one file (`crates/house/src/apple.rs`), so changing over later stays cheap. Everyone would have to pair again.
+**The Node helper is the way back.** It has years of real use, which ours doesn't. But it needs about 30 times the memory and a second process to supervise. When told to use one network address, it still listens on all of them, on purpose, and we would have to keep others out ourselves. Changing over later is real work: our front end is one file (`crates/house/src/apple.rs`), but the service can't talk to a helper yet, and everyone would have to pair again.
 
 ## What ours does and doesn't do
 

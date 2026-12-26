@@ -57,7 +57,7 @@ impl House {
                 {{ name = "sea-fan", kind = "fan" }},
                 {{ name = "sea-lamp", kind = "light", dimmable = {dimmable} }},
             ]
-            morning_fans = {{ at = "10:30", fans = ["sea-fan"] }}
+            morning_fans = {{ at = "10:30", time_zone = "UTC", fans = ["sea-fan"] }}
             callers = [{{ name = "captain", may = ["read", "control"] }}]
             [[bonds]]
             name = "sea-bond"

@@ -10,6 +10,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 
+use jiff::tz::TimeZone;
+use jiff::{Timestamp, ZonedDateTime};
 use rules::fans::{LocalTime, MorningFans};
 use rules::lock::{Act, Alert, Event, Keeper, Latest, Outcome, Report};
 use rules::{Allowed, BoltOrder, Caller, Command, Denied, Door, Kind, Permission};
@@ -180,6 +182,8 @@ struct Inner {
     /// The same without the locks, for callers who may not see them. In one channel, a busy lock
     /// would push out what they may see, and they could tell.
     changes_without_locks: broadcast::Sender<Device>,
+    /// For the morning fans.
+    zone: TimeZone,
     core: Mutex<Core>,
 }
 
@@ -291,15 +295,17 @@ impl Hub {
                 },
             });
         }
+        let (fans, zone) = settings.fans.unzip();
         let hub = Self {
             inner: Arc::new(Inner {
                 start: Instant::now(),
                 changes: broadcast::Sender::new(WAITING_CHANGES),
                 changes_without_locks: broadcast::Sender::new(WAITING_CHANGES),
+                zone: zone.unwrap_or(TimeZone::UTC),
                 core: Mutex::new(Core {
                     devices: slots,
                     callers: settings.callers,
-                    fans: settings.fans,
+                    fans,
                     last: (Instant::now(), SystemTime::now()),
                 }),
             }),
@@ -325,9 +331,15 @@ impl Hub {
     pub async fn run(&self) {
         let mut every = interval(TICK);
         every.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let zone = &self.inner.zone;
+        if self.core().fans.is_some() {
+            let now = ZonedDateTime::new(Timestamp::now(), zone.clone());
+            let (time, zone) = (now.strftime("%H:%M"), zone.iana_name().unwrap_or("UTC"));
+            log(format_args!("morning-fans: it is {time} in {zone}"));
+        }
         loop {
             every.tick().await;
-            self.tick(local_time());
+            self.tick(local_time(zone));
         }
     }
 
@@ -617,8 +629,8 @@ async fn wait(answered: oneshot::Receiver<Result<(), SendError>>) -> Result<(), 
     }
 }
 
-fn local_time() -> LocalTime {
-    let now = jiff::ZonedDateTime::now();
+fn local_time(zone: &TimeZone) -> LocalTime {
+    let now = ZonedDateTime::new(Timestamp::now(), zone.clone());
     let day = i64::from(now.year()) * 10_000 + i64::from(now.month()) * 100 + i64::from(now.day());
     let part = |value: i8| u32::try_from(value).unwrap_or_default();
     LocalTime {

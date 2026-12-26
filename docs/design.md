@@ -55,7 +55,7 @@ Not there yet: the direction of a fan, its breeze mode, separate up and down lig
 
 ## The rules
 
-**Morning fans.** At a set local time, turn off the listed fans that are on. Each fan is looked at once a day, within ten minutes of that time. After that the day is skipped, because by then someone may want the fan on.
+**Morning fans.** At a set time, in the time zone that the settings name, turn off the listed fans that are on. Each fan is looked at once a day, within ten minutes of that time. After that the day is skipped, because by then someone may want the fan on.
 
 **Auto-lock.** Lock the door when, for the whole delay and without a break, the door was known to be closed and the bolt was known to be unlocked. What follows from that:
 
@@ -97,9 +97,10 @@ One thing would be worth it: **an alert when the house goes quiet**, because a s
 
 In this order, each with the owner's yes:
 
-1. Fans or lights only, for a few weeks, beside whatever runs them now. Each thing moves only when it has proven itself here, and the old way keeps running until then. A real Bond, a real iPhone and home hub, and the announcement on the network.
+1. A real iPhone and home hub with pretend devices, and the announcement on the network.
 2. A backup of the HomeKit state file, and a tested restore. Without it the whole home has to be set up again.
-3. The lock last, after an independent review of the pairing code, those weeks without surprises, and the list below.
+3. Fans or lights only, for a few weeks, beside whatever runs them now, with a real Bond. Each thing moves only when it has proven itself here, and the old way keeps running until then.
+4. The lock last, after an independent review of the pairing code, those weeks without surprises, and the list below.
 
 What the lock still needs:
 

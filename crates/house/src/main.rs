@@ -4,6 +4,7 @@
 //! - `house forget-controllers SETTINGS` unpairs everyone, while the service is stopped.
 
 use std::error::Error;
+use std::path::Path;
 use std::process::ExitCode;
 
 use house::keys::{KeyHash, new_key};
@@ -41,8 +42,7 @@ fn print_new_key() -> Result<(), Box<dyn Error>> {
 }
 
 fn read(path: &str) -> Result<Settings, Box<dyn Error>> {
-    let text = std::fs::read_to_string(path).map_err(|error| format!("{path}: {error}"))?;
-    Ok(Settings::parse(&text).map_err(|error| format!("{path}: {error}"))?)
+    Ok(Settings::read(Path::new(path)).map_err(|error| format!("{path}: {error}"))?)
 }
 
 fn new_bridge(path: &str) -> Result<(), Box<dyn Error>> {
@@ -72,12 +72,11 @@ async fn run(path: &str) -> Result<(), Box<dyn Error>> {
     let mut settings = read(path)?;
     apple::log_too();
     let apple = settings.apple.take();
+    // First, and only once: when the address is taken, that is probably this service, and two of them
+    // would both act on the same devices.
     let listener = TcpListener::bind(settings.listen).await?;
     let hub = Hub::start(settings).map_err(|error| format!("{path}: {error}"))?;
     eprintln!("house: listening on {}", listener.local_addr()?);
-    // Without a time zone on this computer, this shows UTC, and so do the rules.
-    let time = jiff::ZonedDateTime::now().strftime("%H:%M");
-    eprintln!("house: the local time is {time}");
     tokio::select! {
         result = http::serve(listener, hub.clone()) => Ok(result?),
         () = hub.run() => Err("the rules stopped".into()),
