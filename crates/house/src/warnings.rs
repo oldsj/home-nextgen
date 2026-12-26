@@ -24,9 +24,6 @@ use crate::{log, secrets};
 
 /// After a warning was delivered, the same one about the same device waits at least this long.
 const AGAIN_AFTER: Duration = Duration::from_secs(10 * 60);
-/// When a warning can't be delivered for this long, "still here" stops too. Then the watcher outside
-/// is the one who speaks up.
-const STUCK_AFTER: Duration = Duration::from_secs(15 * 60);
 /// The same trouble, in the log.
 const SAY_AGAIN: Duration = Duration::from_secs(60 * 60);
 /// News that nobody has looked at yet. A call takes ten seconds at most, so there are never many.
@@ -83,12 +80,16 @@ pub(crate) struct Pace {
     pub still_here: Duration,
     pub try_again: Duration,
     pub answer_within: Duration,
+    /// When a warning can't be delivered for this long, "still here" stops too. Then the watcher
+    /// outside is the one who speaks up.
+    pub stuck_after: Duration,
 }
 
 pub(crate) const PACE: Pace = Pace {
     still_here: Duration::from_secs(5 * 60),
     try_again: Duration::from_secs(30),
     answer_within: Duration::from_secs(10),
+    stuck_after: Duration::from_secs(15 * 60),
 };
 
 struct Waiting {
@@ -100,8 +101,8 @@ struct Waiting {
 
 /// The texts that have to go out. Each stays until it is delivered or over, and there is at most one
 /// for each device and thing that can be wrong with it.
-#[derive(Default)]
 struct Queue {
+    stuck_after: Duration,
     waiting: Vec<Waiting>,
     sent: Vec<(What, Arc<str>, Instant)>,
     /// The first and the last time that sending failed, since it worked. It isn't about one text: when
@@ -110,6 +111,15 @@ struct Queue {
 }
 
 impl Queue {
+    const fn new(pace: Pace) -> Self {
+        Self {
+            stuck_after: pace.stuck_after,
+            waiting: Vec::new(),
+            sent: Vec::new(),
+            failing: None,
+        }
+    }
+
     fn take(&mut self, now: Instant, news: News) {
         let News { what, device, over } = news;
         let before = self.waiting.len();
@@ -152,7 +162,7 @@ impl Queue {
     /// The way to the phone still doesn't work, as far as anybody tried.
     fn failing(&self, now: Instant) -> Option<(Instant, Instant)> {
         self.failing
-            .filter(|(_, last)| now.saturating_duration_since(*last) < STUCK_AFTER)
+            .filter(|(_, last)| now.saturating_duration_since(*last) < self.stuck_after)
     }
 
     fn failed(&mut self, now: Instant) {
@@ -162,7 +172,7 @@ impl Queue {
 
     fn is_stuck(&self, now: Instant) -> bool {
         self.failing(now)
-            .is_some_and(|(since, _)| now.saturating_duration_since(since) >= STUCK_AFTER)
+            .is_some_and(|(since, _)| now.saturating_duration_since(since) >= self.stuck_after)
     }
 }
 
@@ -256,7 +266,7 @@ impl Trouble {
 
 /// Runs as long as the house does.
 pub(crate) async fn run(phone: Phone, mut news: mpsc::Receiver<News>, hub: Hub, pace: Pace) {
-    let mut queue = Queue::default();
+    let mut queue = Queue::new(pace);
     let (mut phone_trouble, mut watcher_trouble) = (Trouble::default(), Trouble::default());
     let mut try_at = Instant::now();
     // Not at once: a service that starts again and again would sound healthy.

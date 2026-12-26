@@ -225,7 +225,7 @@ fn news(what: What, device: &str, over: bool) -> News {
 
 #[tokio::test(start_paused = true)]
 async fn a_text_waits_until_it_is_sent_or_over() {
-    let mut queue = Queue::default();
+    let mut queue = Queue::new(PACE);
     let start = Instant::now();
     queue.take(start, news(What::Fan, "sea-fan", false));
     queue.take(start, news(What::Lock, "sea-bolt", false));
@@ -256,7 +256,7 @@ async fn a_text_waits_until_it_is_sent_or_over() {
 
 #[tokio::test(start_paused = true)]
 async fn a_broken_way_to_the_phone_is_noticed_even_when_each_warning_ends() {
-    let mut queue = Queue::default();
+    let mut queue = Queue::new(PACE);
     let start = Instant::now();
     for minute in 0..15 {
         let now = start + minute * MINUTE;
@@ -265,11 +265,11 @@ async fn a_broken_way_to_the_phone_is_noticed_even_when_each_warning_ends() {
         queue.take(now, news(What::Lock, "sea-bolt", true));
         assert!(!queue.is_stuck(now), "{minute}");
     }
-    let later = start + STUCK_AFTER;
+    let later = start + PACE.stuck_after;
     queue.failed(later);
     assert!(queue.is_stuck(later));
     // Nothing was tried for a while, so nobody knows whether it still is.
-    assert!(!queue.is_stuck(later + STUCK_AFTER));
+    assert!(!queue.is_stuck(later + PACE.stuck_after));
     queue.failed(later);
     queue.sent(later, What::Lock, &"sea-bolt".into());
     assert!(!queue.is_stuck(later));
@@ -280,6 +280,7 @@ const FAST: Pace = Pace {
     still_here: Duration::from_millis(100),
     try_again: Duration::from_millis(50),
     answer_within: Duration::from_millis(500),
+    stuck_after: Duration::from_millis(300),
 };
 
 fn secret(text: &str) -> PathBuf {
@@ -355,6 +356,16 @@ async fn the_watcher_hears_nothing_when_the_rules_stand_still() {
     house.hub.tick(NOON);
     soon(phone.until(|heard| heard.still_here >= 2)).await;
 
+    // Nor while no text gets through.
+    phone.mood(Mood::Refuses);
+    house.sink.link.report(State::Leak(Leak::Wet));
+    tokio::time::sleep(FAST.stuck_after * 2).await;
+    let before = phone.heard();
+    tokio::time::sleep(FAST.still_here * 3).await;
+    assert_eq!(phone.heard().still_here, before.still_here);
+    phone.mood(Mood::Fine);
+    soon(phone.until(|heard| heard.still_here > before.still_here)).await;
+
     // Nor right after a start, or one that starts again and again would sound healthy.
     let phone = PretendPhone::start(0, KEY).await;
     let before = Instant::now();
@@ -397,13 +408,13 @@ async fn a_house_with_warnings_in_its_settings_sends_them() {
 #[tokio::test(start_paused = true)]
 async fn it_is_not_well_when_a_text_is_stuck_or_the_rules_are() {
     let mut house = House::new();
-    let mut queue = Queue::default();
+    let mut queue = Queue::new(PACE);
     let why = |house: &House, queue: &Queue| not_well(&house.hub, queue).map(|it| it.to_string());
     assert!(why(&house, &queue).unwrap().contains("rules"));
     house.wait(MINUTE).await;
     assert_eq!(why(&house, &queue), None);
     queue.failed(Instant::now());
-    house.wait(STUCK_AFTER - MINUTE).await;
+    house.wait(PACE.stuck_after - MINUTE).await;
     queue.failed(Instant::now());
     assert_eq!(why(&house, &queue), None);
     house.wait(MINUTE).await;
