@@ -348,6 +348,8 @@ async fn requests_that_make_no_sense_change_nothing() {
         ((LIGHT, 12), json!(-1), -70410),
         ((LIGHT, 11), json!("on"), -70410),
         ((LIGHT, 11), json!(2), -70410),
+        ((LIGHT, 11), json!(null), -70410),
+        ((LOCK, 62), json!(null), -70410),
         ((LOCK, 61), json!(0), -70404),
         ((DOOR, 51), json!(0), -70404),
         ((LIGHT, 5), json!("a name"), -70404),

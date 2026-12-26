@@ -554,6 +554,8 @@ fn check_write<D: Devices>(
     let place = (wanted.aid, wanted.iid);
     let found = shared.database.find(place).ok_or(NOT_FOUND)?;
     let state = match (&wanted.value, &found.source) {
+        // It asks for nothing, or for null. "Done" would be a lie.
+        (None, _) if wanted.ev.is_none() => return Err(INVALID),
         (None, _) => None,
         (Some(_), _) if !found.may("pw") => return Err(READ_ONLY),
         (Some(_), _) if found.may("tw") && !timed => return Err(INVALID),
