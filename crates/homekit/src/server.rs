@@ -2,6 +2,7 @@
 
 use std::{
     collections::{HashMap, VecDeque},
+    net::IpAddr,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::Duration,
 };
@@ -68,6 +69,7 @@ pub(crate) struct Shared<D> {
 /// A connection that didn't pass pair-verify yet.
 struct Stranger {
     id: u64,
+    from: IpAddr,
     /// It has the turn to set the bridge up, so it isn't pushed out.
     setting_up: bool,
     task: AbortHandle,
@@ -119,15 +121,31 @@ impl<D> Shared<D> {
         }
     }
 
-    /// Makes room for one more. Whoever really wants something is done in a moment, so the oldest goes.
-    fn push_out(&self, strangers: &mut VecDeque<Stranger>) {
+    /// Starts a new connection, and makes room for it first. Whoever really wants something is done in a
+    /// moment, so the oldest goes. It is one of the address that has the most, or a single computer that
+    /// connects again and again would push out everyone else.
+    pub(crate) fn welcome(&self, id: u64, from: IpAddr, start: impl FnOnce() -> AbortHandle) {
+        let mut strangers = self.strangers();
         strangers.retain(|stranger| !stranger.task.is_finished());
-        if strangers.len() >= self.limits.strangers
-            && let Some(oldest) = strangers.iter().position(|stranger| !stranger.setting_up)
-            && let Some(oldest) = strangers.remove(oldest)
-        {
-            oldest.task.abort();
+        if strangers.len() >= self.limits.strangers {
+            let may_go = || strangers.iter().filter(|stranger| !stranger.setting_up);
+            let same = |stranger: &Stranger| may_go().filter(|it| it.from == stranger.from).count();
+            // Of several with the most, this gives the last one, so the oldest must come last.
+            let oldest = may_go().rev().max_by_key(|stranger| same(stranger));
+            if let Some(id) = oldest.map(|stranger| stranger.id)
+                && let Some(at) = strangers.iter().position(|stranger| stranger.id == id)
+                && let Some(oldest) = strangers.remove(at)
+            {
+                oldest.task.abort();
+            }
         }
+        let task = start();
+        strangers.push_back(Stranger {
+            id,
+            from,
+            setting_up: false,
+            task,
+        });
     }
 
     pub(crate) fn announce(&self) {
@@ -184,9 +202,9 @@ pub(crate) async fn accept<D: Devices>(shared: Arc<Shared<D>>, listener: TcpList
     let mut connections = JoinSet::new();
     let mut last = 0;
     loop {
-        let stream = tokio::select! {
+        let (stream, from) = tokio::select! {
             accepted = listener.accept() => match accepted {
-                Ok((stream, _)) => stream,
+                Ok(accepted) => accepted,
                 Err(error) => {
                     // Out of file handles, for example. It passes, so don't spin and don't stop.
                     log::warn!("can't accept a HomeKit connection: {error}");
@@ -203,13 +221,6 @@ pub(crate) async fn accept<D: Devices>(shared: Arc<Shared<D>>, listener: TcpList
         };
         last += 1;
         let connection = Connection::new(Arc::clone(&shared), stream, last);
-        let mut strangers = shared.strangers();
-        shared.push_out(&mut strangers);
-        let task = connections.spawn(connection.run());
-        strangers.push_back(Stranger {
-            id: last,
-            setting_up: false,
-            task,
-        });
+        shared.welcome(last, from.ip(), || connections.spawn(connection.run()));
     }
 }

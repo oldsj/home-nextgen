@@ -766,6 +766,40 @@ async fn many_connections_shut_nobody_out() {
     rig.session(&owner).await;
 }
 
+/// A phone needs a moment between its messages. One computer that keeps connecting mustn't push it out.
+#[tokio::test]
+async fn a_crowd_from_one_address_pushes_out_only_itself() {
+    let rig = Rig::with(Limits {
+        strangers: 4,
+        ..limits()
+    })
+    .await;
+    let mut last = 1000; // far from the bridge's own numbers
+    let mut arrive = |host: u8| {
+        last += 1;
+        let task = tokio::spawn(std::future::pending::<()>());
+        let handle = task.abort_handle();
+        let from = [192, 0, 2, host].into();
+        rig.bridge.shared.welcome(last, from, || handle);
+        task
+    };
+    let (phone, tablet) = (arrive(1), arrive(2));
+    let crowd: Vec<_> = (0..50).map(|_| arrive(9)).collect();
+    sleep(Duration::from_millis(20)).await;
+    assert!(!phone.is_finished() && !tablet.is_finished());
+    let left = |tasks: &[tokio::task::JoinHandle<()>]| {
+        let left = tasks.iter().map(|task| !task.is_finished());
+        left.collect::<Vec<_>>()
+    };
+    assert_eq!(left(&crowd)[47..], [false, true, true]);
+    // When nobody has more than the others, it is simply the oldest.
+    let others = [arrive(3), arrive(4), arrive(5)];
+    sleep(Duration::from_millis(20)).await;
+    assert_eq!(left(&crowd)[49..], [true]);
+    assert_eq!(left(&others), [true; 3]);
+    assert!(phone.is_finished() && tablet.is_finished());
+}
+
 #[tokio::test]
 async fn a_controller_that_doesnt_listen_is_cut_off() {
     let rig = Rig::new().await;
