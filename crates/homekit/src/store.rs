@@ -9,6 +9,7 @@ use std::{
     io::{self, ErrorKind, Write},
     os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use ed25519_dalek::{SigningKey, VerifyingKey};
@@ -36,6 +37,26 @@ pub(crate) struct Pairing {
     pub(crate) key: [u8; 32],
     /// May add and remove controllers.
     pub(crate) admin: bool,
+    /// Another one each time that it is let in, see [`Self::is_still`].
+    #[serde(skip)]
+    admission: Arc<()>,
+}
+
+impl Pairing {
+    pub(crate) fn new(id: String, key: [u8; 32], admin: bool) -> Self {
+        Self {
+            id,
+            key,
+            admin,
+            admission: Arc::default(),
+        }
+    }
+
+    /// Whether this is the same controller, and it was never away. One that was removed and let in again has to
+    /// prove itself again, so its old sessions stay closed.
+    pub(crate) fn is_still(&self, before: &Self) -> bool {
+        Arc::ptr_eq(&self.admission, &before.admission)
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -65,6 +86,8 @@ pub(crate) enum NotAdded {
 pub(crate) struct Store {
     path: PathBuf,
     state: State,
+    /// The last step of a save. In a test it can fail.
+    pub(crate) sync: fn(&File) -> io::Result<()>,
 }
 
 /// Keeps the state file for one program, for as long as the result lives. Two would undo each other's changes,
@@ -123,12 +146,14 @@ impl Store {
         Ok(Self {
             path: path.to_owned(),
             state,
+            sync: File::sync_all,
         })
     }
 
-    /// Changes are saved first. When that fails, nothing has changed. Only when the disk fails at the very
-    /// last step, it has changed and there is an error too: a power cut could still undo it.
-    fn change(&mut self, edit: impl FnOnce(&mut State)) -> io::Result<()> {
+    /// Changes are saved first. When that fails, nothing has changed. The result inside is about the very last
+    /// step. When only that fails, it has changed, but a power cut could still undo it. For who is let in that is
+    /// good enough. For who is kept out it isn't, so then the caller passes the error on.
+    fn change(&mut self, edit: impl FnOnce(&mut State)) -> io::Result<io::Result<()>> {
         let mut state = self.state.clone();
         edit(&mut state);
         // Without an admin nobody could ever change the pairings again, so the rest go too.
@@ -139,7 +164,7 @@ impl Store {
         let folder = replace(&self.path, &state).inspect_err(failed)?;
         // From here on a restart finds the new state, so this one must match it, whatever happens next.
         self.state = state;
-        folder.sync_all().inspect_err(failed)
+        Ok((self.sync)(&folder).inspect_err(failed))
     }
 
     pub(crate) fn device_id(&self) -> &str {
@@ -168,7 +193,7 @@ impl Store {
 
     /// Called before a setup code is checked, so that pulling the plug doesn't give a free guess.
     pub(crate) fn count_setup(&mut self) -> io::Result<()> {
-        self.change(|state| state.failed_setups = state.failed_setups.saturating_add(1))
+        self.change(|state| state.failed_setups = state.failed_setups.saturating_add(1))?
     }
 
     /// The first controller, which just proved that it knows the setup code.
@@ -176,28 +201,38 @@ impl Store {
         if self.paired() {
             return Err(ErrorKind::AlreadyExists.into());
         }
-        self.change(|state| {
+        let _ = self.change(|state| {
             state.failed_setups = 0;
             state.pairings.push(pairing);
-        })
+        })?;
+        Ok(())
     }
 
     /// Another controller, or a change to what one may do.
-    pub(crate) fn add(&mut self, pairing: Pairing) -> Result<(), NotAdded> {
+    pub(crate) fn add(&mut self, mut pairing: Pairing) -> Result<(), NotAdded> {
+        let mut takes_away = false;
         match self.pairing(&pairing.id) {
             Some(known) if known.key != pairing.key => return Err(NotAdded::Taken),
+            Some(known) => {
+                takes_away = known.admin && !pairing.admin;
+                pairing.admission = Arc::clone(&known.admission);
+            }
             None if self.state.pairings.len() >= MOST_PAIRINGS => return Err(NotAdded::Full),
-            _ => {}
+            None => {}
         }
-        self.change(|state| {
+        let changed = self.change(|state| {
             state.pairings.retain(|known| known.id != pairing.id);
             state.pairings.push(pairing);
-        })
-        .map_err(|_| NotAdded::NotSaved)
+        });
+        match changed {
+            Ok(Err(_)) if !takes_away => Ok(()),
+            Ok(Ok(())) => Ok(()),
+            _ => Err(NotAdded::NotSaved),
+        }
     }
 
     pub(crate) fn remove(&mut self, id: &str) -> io::Result<()> {
-        self.change(|state| state.pairings.retain(|known| known.id != id))
+        self.change(|state| state.pairings.retain(|known| known.id != id))?
     }
 
     /// Forgets every controller and failed setup, and stays the same bridge.
@@ -205,7 +240,7 @@ impl Store {
         self.change(|state| {
             state.pairings.clear();
             state.failed_setups = 0;
-        })
+        })?
     }
 
     /// `HomeKit`'s `c#`: one more whenever the accessories differ from the last run, so controllers ask again.
@@ -214,7 +249,7 @@ impl Store {
             self.change(|state| {
                 state.layout = layout;
                 state.config_number = state.config_number.checked_add(1).unwrap_or(1);
-            })?;
+            })??;
         }
         Ok(self.state.config_number)
     }

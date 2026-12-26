@@ -1,6 +1,9 @@
 //! What someone on the same network could try.
 
 use std::{
+    fs,
+    io::ErrorKind,
+    os::unix::fs::PermissionsExt,
     sync::{Mutex, Once},
     time::{Duration, Instant},
 };
@@ -72,6 +75,24 @@ async fn guesses_are_counted_through_reconnects_and_restarts_and_then_end() {
     forget_controllers(&folder.state_file()).unwrap();
     let rig = Rig::start(folder, limits()).await;
     rig.line().await.set_up(&owner, CODE).await.unwrap();
+}
+
+#[tokio::test]
+async fn no_guess_when_it_cant_be_counted() {
+    let rig = Rig::new().await;
+    let folder =
+        |mode| fs::set_permissions(&rig.folder.0, fs::Permissions::from_mode(mode)).unwrap();
+    folder(0o500);
+    let answers = (
+        rig.line().await.prove_code(WRONG).await,
+        rig.line().await.prove_code(CODE).await,
+    );
+    folder(0o700);
+    assert_eq!(answers, (Err(UNKNOWN), Err(UNKNOWN)));
+
+    // A power cut could still give this one back.
+    rig.bridge.shared.access.store().sync = |_| Err(ErrorKind::Other.into());
+    assert_eq!(rig.line().await.prove_code(CODE).await, Err(UNKNOWN));
 }
 
 #[tokio::test]
@@ -148,6 +169,23 @@ fn setup_codes_that_everyone_tries_are_refused() {
 }
 
 /// With A = 0 the shared secret is 0, and the proof needs no setup code.
+#[tokio::test]
+async fn a_setup_ends_in_time() {
+    let rig = Rig::with(Limits {
+        setup: Duration::from_millis(300),
+        ..limits()
+    })
+    .await;
+    let start = [(tlv::STATE, [1].as_slice()), (tlv::METHOD, &[0])];
+    let mut line = rig.line().await;
+    line.pairing("/pair-setup", &start).await.unwrap();
+    sleep(Duration::from_millis(200)).await;
+    line.pairing("/pair-setup", &start).await.unwrap(); // starting again gives no more time
+    sleep(Duration::from_millis(200)).await;
+    let mut next = rig.line().await;
+    next.pairing("/pair-setup", &start).await.unwrap();
+}
+
 #[tokio::test]
 async fn public_keys_that_make_the_secret_known_are_refused() {
     let rig = Rig::new().await;
@@ -643,9 +681,39 @@ async fn a_removed_controller_is_out_at_once() {
     line.send("PUT", "/characteristics", body.as_bytes()).await;
     sleep(Duration::from_millis(50)).await;
     admin.pairing("/pairings", &remove).await.unwrap();
-    assert_eq!(line.reply().await.unwrap().0, 207);
     assert!(line.hung_up().await);
     assert!(rig.toys.writes().is_empty());
+
+    // Nor does one that is under way, and letting the guest in again doesn't bring the old session back.
+    let guest = rig.let_in("guest", false);
+    let (mut waits, mut idle) = (rig.session(&guest).await, rig.session(&guest).await);
+    let slow = Mood::Slow(Duration::from_millis(100));
+    rig.toys.moods.lock().unwrap().insert(LIGHT, slow);
+    waits.send("GET", "/characteristics?id=2.11", b"").await;
+    sleep(Duration::from_millis(50)).await;
+    rig.bridge.shared.access.store().remove("guest").unwrap();
+    let again = Person {
+        id: guest.id.clone(),
+        key: guest.key.clone(),
+    };
+    rig.bridge
+        .shared
+        .access
+        .store()
+        .add(Pairing::new("guest".into(), again.public(), false))
+        .unwrap();
+    assert!(waits.hung_up().await);
+    idle.send("GET", "/characteristics?id=2.11", b"").await;
+    assert!(idle.hung_up().await);
+    assert_eq!(
+        rig.session(&again)
+            .await
+            .get("/characteristics?id=2.11")
+            .await
+            .0,
+        200
+    );
+    rig.bridge.shared.access.store().remove("guest").unwrap();
 
     // Someone else gets the same name: that doesn't bring an old session back.
     let guest = rig.let_in("guest", false);
@@ -654,11 +722,11 @@ async fn a_removed_controller_is_out_at_once() {
         let mut store = rig.bridge.shared.access.store();
         store.remove("guest").unwrap();
         store
-            .add(Pairing {
-                id: "guest".into(),
-                key: Person::new("guest").public(),
-                admin: false,
-            })
+            .add(Pairing::new(
+                "guest".into(),
+                Person::new("guest").public(),
+                false,
+            ))
             .unwrap();
     }
     rig.bridge.shared.pairings_changed();
@@ -865,6 +933,23 @@ async fn a_crowd_from_one_address_pushes_out_only_itself() {
     assert_eq!(left(&crowd)[49..], [true]);
     assert_eq!(left(&others), [true; 3]);
     assert!(phone.is_finished() && tablet.is_finished());
+}
+
+#[tokio::test]
+async fn a_crowd_cant_end_a_session() {
+    let rig = Rig::with(Limits {
+        strangers: 4,
+        ..limits()
+    })
+    .await;
+    let owner = rig.let_in("owner", true);
+    let mut session = rig.session(&owner).await;
+    let mut crowd = Vec::new();
+    for _ in 0..20 {
+        crowd.push(rig.line().await);
+    }
+    sleep(Duration::from_millis(50)).await;
+    assert_eq!(session.get("/characteristics?id=2.11").await.0, 200);
 }
 
 /// One pair-verify costs a stranger a hundred bytes, and the bridge a lot of arithmetic.

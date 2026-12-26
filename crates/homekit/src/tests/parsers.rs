@@ -163,11 +163,7 @@ fn damaged_pairing_messages_let_nobody_in() {
 
     // An admin's own messages, damaged: they may do something, but never leave it without an admin.
     let owner = Person::new("owner");
-    let owner = Pairing {
-        id: owner.id.clone(),
-        key: owner.public(),
-        admin: true,
-    };
+    let owner = Pairing::new(owner.id.clone(), owner.public(), true);
     access.store().add(owner.clone()).unwrap();
     let friend = Person::new("friend").public();
     let add = encode(&[
@@ -199,11 +195,7 @@ fn damage_inside_the_encryption_lets_nobody_in() {
         SetupCode::new(CODE).unwrap(),
     );
     let owner = Person::new("owner");
-    let pairing = Pairing {
-        id: owner.id.clone(),
-        key: owner.public(),
-        admin: true,
-    };
+    let pairing = Pairing::new(owner.id.clone(), owner.public(), true);
     access.store().add(pairing).unwrap();
     let mut verify = Verify::default();
     let mut good = 0;

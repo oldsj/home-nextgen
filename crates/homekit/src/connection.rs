@@ -302,6 +302,13 @@ impl<D: Devices> Connection<D> {
             }
             _ => Response::empty("404 Not Found"),
         };
+        // It was removed while this was being done. Only a controller that removes itself still gets its answer.
+        if let Some(session) = &self.session
+            && path != "/pairings"
+            && !self.shared.access.knows(&session.controller)
+        {
+            return Err(Refused);
+        }
         Ok((response, None))
     }
 

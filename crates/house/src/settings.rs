@@ -507,8 +507,8 @@ impl File {
         }
         // docs/homekit.md says what the others still need.
         let ready = |kind| match kind {
-            Kind::Fan | Kind::Light | Kind::Plug => true,
-            Kind::Door | Kind::Leak | Kind::Lock => false,
+            Kind::Fan | Kind::Light => true,
+            Kind::Plug | Kind::Door | Kind::Leak | Kind::Lock => false,
         };
         let not_ready = shown.iter().find(|shown| !ready(shown.kind));
         entry.check_reach(not_ready.map(|shown| &*shown.name))?;

@@ -181,6 +181,8 @@ impl Line {
             return Err(0);
         };
         let reply = Tlv::parse(&body).unwrap();
+        let sent = items.iter().find(|item| item.0 == tlv::STATE).unwrap().1;
+        assert_eq!(reply.byte(tlv::STATE), Some(sent[0] + 1));
         reply.byte(tlv::ERROR).map_or(Ok(reply), Err)
     }
 

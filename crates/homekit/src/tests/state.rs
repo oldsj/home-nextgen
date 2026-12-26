@@ -1,6 +1,6 @@
 //! What must stay the same between two runs.
 
-use std::{fs, os::unix::fs::PermissionsExt, sync::Arc};
+use std::{fs, io::ErrorKind, os::unix::fs::PermissionsExt, sync::Arc};
 
 use sha2::{Digest, Sha256};
 
@@ -10,6 +10,7 @@ use crate::{
     accessory::Database,
     forget_controllers,
     store::{Store, hex::encode},
+    tlv,
 };
 
 #[test]
@@ -63,11 +64,7 @@ async fn what_cant_be_saved_doesnt_happen() {
     let folder =
         |mode| fs::set_permissions(&rig.folder.0, fs::Permissions::from_mode(mode)).unwrap();
     let guest = Person::new("guest");
-    let pairing = crate::store::Pairing {
-        id: guest.id.clone(),
-        key: guest.public(),
-        admin: false,
-    };
+    let pairing = crate::store::Pairing::new(guest.id.clone(), guest.public(), false);
     // Nothing can be made in it, or it can't be opened to make the change last.
     for mode in [0o500, 0o300] {
         let changes: [&dyn Fn(&mut Store) -> bool; 3] = [
@@ -87,6 +84,52 @@ async fn what_cant_be_saved_doesnt_happen() {
         }
     }
     assert_eq!(rig.restart().await.ids(), ["owner"]);
+}
+
+/// Then everything has changed, only a power cut could undo it. Who asked must not hear anything else than what
+/// is true, and a session must not outlive its pairing.
+#[tokio::test]
+async fn when_only_the_last_step_fails_the_answer_is_still_true() {
+    let rig = Rig::new().await;
+    let owner = rig.let_in("owner", true);
+    let mut admin = rig.session(&owner).await;
+    let store = || rig.bridge.shared.access.store();
+    store().sync = |_| Err(ErrorKind::Other.into());
+
+    let guest = Person::new("guest");
+    let public = guest.public();
+    let add = |admin: &'static [u8]| {
+        [
+            (tlv::STATE, [1].as_slice()),
+            (tlv::METHOD, &[3]),
+            (tlv::IDENTIFIER, b"guest"),
+            (tlv::PUBLIC_KEY, &public),
+            (tlv::PERMISSIONS, admin),
+        ]
+    };
+    admin.pairing("/pairings", &add(&[1])).await.unwrap();
+    let mut session = rig.session(&guest).await;
+    // What is taken away could come back, so that is an error, though it is gone for now.
+    assert!(admin.pairing("/pairings", &add(&[0])).await.is_err());
+    assert!(!store().pairing("guest").unwrap().admin);
+    let remove = [
+        (tlv::STATE, [1].as_slice()),
+        (tlv::METHOD, &[4]),
+        (tlv::IDENTIFIER, b"guest"),
+    ];
+    assert!(admin.pairing("/pairings", &remove).await.is_err());
+    assert_eq!(rig.ids(), ["owner"]);
+    assert!(session.hung_up().await); // without having asked for anything
+
+    // The first controller too: a bridge that says no must not be taken.
+    store().reset().unwrap_err();
+    assert!(!store().paired());
+    store().sync = |file| file.sync_all();
+    let mut line = rig.line().await;
+    let key = line.prove_code(CODE).await.unwrap();
+    store().sync = |_| Err(ErrorKind::Other.into());
+    line.exchange_keys(&owner, &key).await.unwrap();
+    assert_eq!(rig.ids(), ["owner"]);
 }
 
 /// The power went off just before the new file took the place of the old one.

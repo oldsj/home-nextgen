@@ -82,11 +82,11 @@ impl Access {
         self.store.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Still a controller, and still the same one.
+    /// Still a controller, and it was never removed meanwhile.
     pub(crate) fn knows(&self, controller: &Pairing) -> bool {
         self.store()
             .pairing(&controller.id)
-            .is_some_and(|known| known.key == controller.key)
+            .is_some_and(|known| known.is_still(controller))
     }
 }
 
@@ -337,10 +337,11 @@ pub(crate) fn manage(access: &Access, by: &Pairing, body: &[u8]) -> Option<Answe
     // What it may do now, not when it connected.
     if !store
         .pairing(&by.id)
-        .is_some_and(|known| known.key == by.key && known.admin)
+        .is_some_and(|known| known.is_still(by) && known.admin)
     {
         return Some(answer(2, Err(Error::Authentication), false));
     }
+    let before = store.pairings().to_vec();
     let result = match method {
         3 => add(&mut store, &request)?,
         4 => {
@@ -350,7 +351,8 @@ pub(crate) fn manage(access: &Access, by: &Pairing, body: &[u8]) -> Option<Answe
         5 => return Some(answer(2, Ok(list(&store)), false)),
         _ => return None,
     };
-    let changed = result.is_ok();
+    // Not the same as whether it went well: see `Store::change`.
+    let changed = store.pairings() != before;
     if changed {
         log::info!(
             "HomeKit's controllers changed, there are {} now",
@@ -400,11 +402,8 @@ fn controller(id: &[u8], key: &[u8], admin: bool) -> Option<Pairing> {
         .filter(|id| (1..=36).contains(&id.len()))?;
     let key: [u8; 32] = key.try_into().ok()?;
     let weak = VerifyingKey::from_bytes(&key).ok()?.is_weak();
-    (!weak && id.bytes().all(|byte| byte.is_ascii_graphic())).then(|| Pairing {
-        id: id.to_owned(),
-        key,
-        admin,
-    })
+    (!weak && id.bytes().all(|byte| byte.is_ascii_graphic()))
+        .then(|| Pairing::new(id.to_owned(), key, admin))
 }
 
 fn check_signature(by: &Pairing, message: &[&[u8]], signature: Option<&[u8]>) -> Result<(), Error> {
