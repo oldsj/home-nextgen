@@ -6,9 +6,9 @@
 
 use std::collections::HashMap;
 use std::convert::Infallible;
-use std::fs::{self, DirBuilder, OpenOptions};
+use std::fs::{self, DirBuilder};
 use std::io::{ErrorKind, Write as _};
-use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
+use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -19,7 +19,7 @@ use homekit::{
 };
 use rules::{Bolt, Command, Door, Kind, Level, Setting, State, Turn};
 use tokio::sync::mpsc;
-use tokio::time::{sleep, timeout};
+use tokio::time::{Instant, sleep, timeout};
 
 use crate::hub::{Changes, Device, Front, Hub, SendError};
 use crate::log;
@@ -30,6 +30,8 @@ use crate::settings::Apple;
 const ACCEPTED_AFTER: Duration = Duration::from_secs(1);
 /// After it couldn't start.
 const TRY_AGAIN: Duration = Duration::from_secs(10);
+/// The same reason, in the log.
+const SAY_AGAIN: Duration = Duration::from_secs(60 * 60);
 
 type Error = Box<dyn std::error::Error>;
 
@@ -60,12 +62,7 @@ pub fn create(apple: &Apple) -> Result<String, Error> {
         Err(error) => return Err(format!("{}: {error}", apple.state_file.display()).into()),
     }
     let code = random_code()?;
-    let mut options = OpenOptions::new();
-    let mut file = options
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(code_file)?;
+    let mut file = homekit::create_beside(&apple.state_file, code_file)?;
     writeln!(file, "{code}")?;
     file.sync_all()?;
     Ok(code)
@@ -104,16 +101,19 @@ fn read_code(path: &Path) -> Result<SetupCode, Error> {
 
 /// Shows the house in Apple Home, for as long as the house runs.
 ///
-/// When it can't start, it says why and tries again. A network that isn't up yet, or a missing file,
-/// must not stop the rules.
+/// When it can't start, it says why, now and every hour, and tries again. A network that isn't up
+/// yet, or a missing file, must not stop the rules.
 pub async fn serve(apple: Apple, hub: &Hub) -> Infallible {
-    let mut said = String::new();
+    let mut said: Option<(String, Instant)> = None;
     loop {
         let Err(error) = show(&apple, hub).await;
         let error = error.to_string();
-        if error != said {
-            log(format_args!("homekit: not in Apple Home yet: {error}"));
-            said = error;
+        let known = said
+            .as_ref()
+            .is_some_and(|(said, at)| *said == error && at.elapsed() < SAY_AGAIN);
+        if !known {
+            log(format_args!("homekit: not in Apple Home: {error}"));
+            said = Some((error, Instant::now()));
         }
         sleep(TRY_AGAIN).await;
     }

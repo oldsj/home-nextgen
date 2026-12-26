@@ -72,13 +72,23 @@ pub(crate) struct Store {
 pub(crate) fn lock(path: &Path) -> Result<File, Error> {
     let mut beside = path.as_os_str().to_owned();
     beside.push(".lock");
-    let file = OpenOptions::new()
+    // Only a file that is new here gets another owner. The name could be a link to somebody else's file, made by
+    // whoever may write to this folder, and root would give that file away.
+    let new = OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(false)
+        .create_new(true)
         .mode(0o600)
-        .open(beside)?;
-    keep_owner(&file, path)?;
+        .open(&beside);
+    let file = match new {
+        Ok(file) => {
+            keep_owner(&file, path)?;
+            file
+        }
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+            OpenOptions::new().write(true).open(&beside)?
+        }
+        Err(error) => return Err(error.into()),
+    };
     match file.try_lock() {
         Ok(()) => Ok(file),
         Err(TryLockError::WouldBlock) => Err(Error::State("a running bridge is using it")),
@@ -275,8 +285,8 @@ fn replace(path: &Path, state: &State) -> io::Result<File> {
 }
 
 /// Gives a file to whoever owns the state file, if there is one. Root may do something here for the service, and
-/// the service must still be able to read the result.
-fn keep_owner(file: &File, state_file: &Path) -> io::Result<()> {
+/// the service must still be able to read the result. Only for a file that `create_new` just made.
+pub(crate) fn keep_owner(file: &File, state_file: &Path) -> io::Result<()> {
     let owner = match fs::metadata(state_file) {
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
         about => about?,

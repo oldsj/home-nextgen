@@ -9,9 +9,9 @@ use ed25519_dalek::VerifyingKey;
 use serde_json::json;
 use tokio::{io::AsyncWriteExt, time::sleep};
 
-use super::{CODE, FAN, LIGHT, LOCK, Mood, Rig, controller::request, limits};
+use super::{CODE, FAN, Folder, LIGHT, LOCK, Mood, Rig, controller::request, limits};
 use crate::{
-    Error, SetupCode, State, forget_controllers,
+    Error, SetupCode, State, create_beside, create_state, forget_controllers,
     server::Limits,
     srp::client::{modulus, prove_with, trace_of_secret},
     store::{Pairing, hex::encode},
@@ -992,4 +992,18 @@ async fn secrets_are_not_logged_or_printed() {
         );
     }
     assert!(!format!("{:?}", SetupCode::new(CODE).unwrap()).contains("48"));
+}
+
+#[test]
+fn a_planted_link_is_never_followed_to_a_new_file() {
+    // Root may run this in a folder that the service can write to, and gives new files to the service.
+    let folder = Folder::new();
+    create_state(&folder.state_file()).unwrap();
+    let elsewhere = folder.state_file().with_file_name("elsewhere");
+    let lock = folder.state_file().with_extension("json.lock");
+    let _ = std::fs::remove_file(&lock);
+    std::os::unix::fs::symlink(&elsewhere, &lock).unwrap();
+    assert!(forget_controllers(&folder.state_file()).is_err());
+    assert!(create_beside(&folder.state_file(), &lock).is_err());
+    assert!(!elsewhere.exists());
 }

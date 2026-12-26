@@ -53,9 +53,10 @@ mod tlv;
 
 use std::{
     fmt,
-    fs::File,
+    fs::{File, OpenOptions},
     io,
     net::SocketAddr,
+    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -69,7 +70,7 @@ pub use announce::{Announce, Announcement, Mdns};
 use accessory::Database;
 use pairing::Access;
 use server::{Limits, Shared, accept};
-use store::{Store, lock};
+use store::{Store, keep_owner, lock};
 
 /// What the bridge asks of its caller. Several calls may run at the same time.
 pub trait Devices: Send + Sync + 'static {
@@ -216,6 +217,18 @@ pub fn create_state(state_file: &Path) -> Result<(), Error> {
 pub fn forget_controllers(state_file: &Path) -> Result<(), Error> {
     let _lock = lock(state_file)?;
     Ok(Store::open(state_file)?.reset()?)
+}
+
+/// Makes a new file that only the state file's owner can read, such as for the setup code. It never replaces one,
+/// and never follows a link.
+pub fn create_beside(state_file: &Path, new: &Path) -> Result<File, Error> {
+    let file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(new)?;
+    keep_owner(&file, state_file)?;
+    Ok(file)
 }
 
 /// A running bridge. It stops when this is dropped.
