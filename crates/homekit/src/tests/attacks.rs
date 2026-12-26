@@ -267,7 +267,7 @@ async fn setup_steps_cant_be_skipped() {
 #[tokio::test]
 async fn nothing_secret_is_used_twice() {
     let rig = Rig::with(Limits {
-        pace: Duration::from_millis(100),
+        pace: Duration::from_millis(400),
         ..limits()
     })
     .await;
@@ -286,7 +286,7 @@ async fn nothing_secret_is_used_twice() {
     }
     assert_eq!(seen.len(), 9);
     // And between two tries at the code there is a pause.
-    assert!(began.elapsed() >= Duration::from_millis(300));
+    assert!(began.elapsed() >= Duration::from_millis(1200));
 }
 
 // Getting a session.
