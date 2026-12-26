@@ -104,8 +104,10 @@ pub(crate) struct BoltJob {
 impl BoltJob {
     /// Which way to turn, or `None` when the order is over, such as because the door opened.
     /// There is no other way to find out, so a driver can't forget to ask. Call it last, right
-    /// before the bolt moves.
-    pub fn take(self) -> Option<Turn> {
+    /// before the bolt moves: a bolt that is moving can't be called back.
+    pub fn take(self, link: &Link) -> Option<Turn> {
+        // Time alone can end an order, when a report gets too old between two ticks.
+        link.hub.check(&link.name);
         (!self.withdrawn.load(Ordering::SeqCst)).then(|| self.order.turn())
     }
 }
@@ -126,7 +128,8 @@ impl Link {
         self.report_at(state, Instant::now());
     }
 
-    /// For a report that was already true at an earlier time.
+    /// For a report that was already true at an earlier time. One from before the service started
+    /// doesn't count: after a restart, nothing is known until a device says it again.
     pub fn report_at(&self, state: State, at: Instant) {
         self.hub.report(&self.name, Some(state), at);
     }
@@ -325,6 +328,15 @@ impl Hub {
         });
     }
 
+    /// Looks at the time for one lock, between two ticks.
+    fn check(&self, name: &str) {
+        self.with(|core, now| {
+            if let Some(slot) = core.slot(name) {
+                slot.lock_event(now, Event::Tick, None);
+            }
+        });
+    }
+
     fn forget(&self) {
         self.with(|core, now| {
             for slot in &mut core.devices {
@@ -338,7 +350,10 @@ impl Hub {
 
     /// Takes a driver's report in. `None`, and a state that such a device can't have, is unknown.
     fn report(&self, name: &str, state: Option<State>, at: Instant) {
-        let at = at.duration_since(self.inner.start);
+        // Not `duration_since`: that makes an old report look as if it came at the start.
+        let Some(at) = at.checked_duration_since(self.inner.start) else {
+            return;
+        };
         self.with(|core, now| {
             let Some(slot) = core.slot(name) else { return };
             let state = state
@@ -658,6 +673,7 @@ impl Front {
             first: self.devices().into(),
             listen,
             front: self.clone(),
+            told: Vec::new(),
         }
     }
 }
@@ -667,6 +683,9 @@ pub struct Changes {
     front: Front,
     first: VecDeque<Device>,
     listen: broadcast::Receiver<Device>,
+    /// What this reader heard last about each device, so that it never hears the same again. A
+    /// repeat would tell somebody that a device they can't see had a lot to say.
+    told: Vec<Device>,
 }
 
 impl Changes {
@@ -674,17 +693,28 @@ impl Changes {
     /// steps in between, but never the last state. Safe to use in `select!`.
     pub async fn next(&mut self) -> Device {
         loop {
-            if let Some(device) = self.first.pop_front() {
-                return device;
+            let device = match self.first.pop_front() {
+                Some(device) => device,
+                None => match self.listen.recv().await {
+                    Ok(device) if self.front.caller.sees(device.kind()) => device,
+                    Ok(_) => continue,
+                    // Too slow. Skip what is left and start again from how things are now.
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        let told = std::mem::take(&mut self.told);
+                        *self = self.front.changes();
+                        self.told = told;
+                        continue;
+                    }
+                    // Can't happen while there is a front, which keeps the hub alive.
+                    Err(broadcast::error::RecvError::Closed) => std::future::pending().await,
+                },
+            };
+            match self.told.iter_mut().find(|told| told.name == device.name) {
+                Some(told) if *told == device => continue,
+                Some(told) => *told = device.clone(),
+                None => self.told.push(device.clone()),
             }
-            match self.listen.recv().await {
-                Ok(device) if self.front.caller.sees(device.kind()) => return device,
-                Ok(_) => {}
-                // Too slow. Skip what is left and start again from how things are now.
-                Err(broadcast::error::RecvError::Lagged(_)) => *self = self.front.changes(),
-                // Can't happen while there is a front, which keeps the hub alive.
-                Err(broadcast::error::RecvError::Closed) => std::future::pending().await,
-            }
+            return device;
         }
     }
 }
@@ -754,7 +784,10 @@ mod tests {
         house.quiet_minutes(9).await;
         assert!(house.order().is_none());
         house.quiet_minutes(1).await;
-        assert_eq!(house.order().unwrap().take(), Some(Turn::Lock));
+        assert_eq!(
+            house.order().unwrap().take(&house.bolt.link),
+            Some(Turn::Lock)
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -767,7 +800,7 @@ mod tests {
                 Some(open) => house.door.report(open),
                 None => house.door.lost(),
             }
-            assert_eq!(order.take(), None);
+            assert_eq!(order.take(&house.bolt.link), None);
         }
     }
 
@@ -788,6 +821,41 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_door_report_from_before_the_start_is_worth_nothing() {
+        advance(Duration::from_secs(3600)).await;
+        let old = Instant::now();
+        advance(Duration::from_secs(3600)).await;
+        let mut house = House::new();
+        house.door.report_at(State::Door(Door::Closed), old);
+        let front = house.hub.front("captain").unwrap();
+        let door = front.device("sea-door").unwrap();
+        assert_eq!(door.state, State::Door(Door::Unknown));
+        assert!(house.order().is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_order_is_worth_nothing_once_the_door_report_is_too_old() {
+        let mut house = House::new();
+        house.quiet_minutes(10).await;
+        let order = house.order().unwrap();
+        // The last report was a minute ago. It gets too old, and no tick comes in between.
+        advance(Duration::from_secs(4 * 60 + 1)).await;
+        assert_eq!(order.take(&house.bolt.link), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_guest_cant_tell_that_something_hidden_changed() {
+        let house = House::new();
+        let mut guest = house.hub.front("guest").unwrap().changes();
+        assert_eq!(guest.next().await.state, State::Door(Door::Unknown));
+        for _ in 0..WAITING_CHANGES {
+            house.bolt.link.report(State::Lock(Bolt::Locked));
+            house.bolt.link.report(State::Lock(Bolt::Unlocked));
+        }
+        assert!(timeout(TICK, guest.next()).await.is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_person_gets_an_answer_and_the_door_can_stop_the_order() {
         let mut house = House::new();
         let front = house.hub.front("captain").unwrap();
@@ -801,7 +869,7 @@ mod tests {
         tokio::task::yield_now().await;
         let order = house.order().unwrap();
         advance(TICK).await;
-        assert_eq!(order.take(), Some(Turn::Lock));
+        assert_eq!(order.take(&house.bolt.link), Some(Turn::Lock));
         house.bolt.link.report(State::Lock(Bolt::Locked));
         assert_eq!(answer.await.unwrap(), Ok(()));
 
@@ -810,7 +878,7 @@ mod tests {
         tokio::task::yield_now().await;
         let order = house.order().unwrap();
         house.door.report(State::Door(Door::Open));
-        assert_eq!(order.take(), None);
+        assert_eq!(order.take(&house.bolt.link), None);
         assert_eq!(answer.await.unwrap(), Err(SendError::DoorOpen));
 
         // And while it is open, no order leaves at all.

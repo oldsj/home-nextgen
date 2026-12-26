@@ -195,7 +195,9 @@ impl Thing {
     }
 
     async fn turn(&mut self, job: BoltJob) {
-        let Some(turn) = job.take() else { return };
+        let Some(turn) = job.take(&self.link) else {
+            return;
+        };
         sleep(BOLT_MOVES).await;
         self.state = State::Lock(match turn {
             _ if self.jams => Bolt::Jammed,
