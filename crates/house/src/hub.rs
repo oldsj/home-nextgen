@@ -165,6 +165,8 @@ struct Core {
     devices: Vec<Slot>,
     callers: Vec<Known>,
     fans: Option<MorningFans>,
+    /// The steady clock and the wall clock at the last event.
+    last: (Instant, SystemTime),
 }
 
 struct Slot {
@@ -245,6 +247,7 @@ impl Hub {
                     devices: slots,
                     callers: settings.callers,
                     fans: settings.fans,
+                    last: (Instant::now(), SystemTime::now()),
                 }),
             }),
         };
@@ -268,18 +271,8 @@ impl Hub {
     pub async fn run(&self) {
         let mut every = interval(TICK);
         every.set_missed_tick_behavior(MissedTickBehavior::Delay);
-        let mut last = (Instant::now(), SystemTime::now());
         loop {
             every.tick().await;
-            // The steady clock stops while the computer sleeps, so old reports look new. The
-            // wall clock doesn't stop. Setting it forward looks the same, and costs little.
-            let steady = last.0.elapsed();
-            let wall = last.1.elapsed().unwrap_or_default();
-            last = (Instant::now(), SystemTime::now());
-            if wall.saturating_sub(steady) > SLEPT {
-                log(format_args!("the clock jumped: forgetting doors and locks"));
-                self.forget();
-            }
             self.tick(local_time());
         }
     }
@@ -337,17 +330,6 @@ impl Hub {
         });
     }
 
-    fn forget(&self) {
-        self.with(|core, now| {
-            for slot in &mut core.devices {
-                if let What::Door(latest) = &mut slot.known {
-                    latest.forget(now);
-                }
-                slot.lock_event(now, Event::Forget, None);
-            }
-        });
-    }
-
     /// Takes a driver's report in. `None`, and a state that such a device can't have, is unknown.
     fn report(&self, name: &str, state: Option<State>, at: Instant) {
         // Not `duration_since`: that makes an old report look as if it came at the start.
@@ -388,6 +370,9 @@ impl Hub {
     fn with<T>(&self, change: impl FnOnce(&mut Core, Duration) -> T) -> T {
         let mut core = self.core();
         let now = self.inner.start.elapsed();
+        // Before every event, not only on a tick: the first thing after a sleep can be a driver
+        // that asks whether its order still counts.
+        core.forget_after_sleep(now);
         let result = change(&mut core, now);
         for slot in &mut core.devices {
             let device = slot.device(now);
@@ -403,6 +388,24 @@ impl Hub {
 }
 
 impl Core {
+    /// The steady clock stops while the computer sleeps, so old reports look new. The wall clock
+    /// doesn't stop. Setting it forward looks the same, and costs little.
+    fn forget_after_sleep(&mut self, now: Duration) {
+        let steady = self.last.0.elapsed();
+        let wall = self.last.1.elapsed().unwrap_or_default();
+        self.last = (Instant::now(), SystemTime::now());
+        if wall.saturating_sub(steady) <= SLEPT {
+            return;
+        }
+        log(format_args!("the clock jumped: forgetting doors and locks"));
+        for slot in &mut self.devices {
+            if let What::Door(latest) = &mut slot.known {
+                latest.forget(now);
+            }
+            slot.lock_event(now, Event::Forget, None);
+        }
+    }
+
     fn slot(&mut self, name: &str) -> Option<&mut Slot> {
         self.devices.iter_mut().find(|slot| *slot.name == *name)
     }
@@ -841,6 +844,25 @@ mod tests {
         // The last report was a minute ago. It gets too old, and no tick comes in between.
         advance(Duration::from_secs(4 * 60 + 1)).await;
         assert_eq!(order.take(&house.bolt.link), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn after_a_sleep_an_order_is_worth_nothing_even_before_the_next_tick() {
+        let mut house = House::new();
+        house.quiet_minutes(10).await;
+        let order = house.order().unwrap();
+        // The computer slept for an hour: only the wall clock went on.
+        house.hub.core().last.1 -= Duration::from_secs(3600);
+        assert_eq!(order.take(&house.bolt.link), None);
+        let front = house.hub.front("captain").unwrap();
+        let door = front.device("sea-door").unwrap();
+        assert_eq!(door.state, State::Door(Door::Unknown));
+
+        // The delay starts again, too.
+        house.quiet_minutes(9).await;
+        assert!(house.order().is_none());
+        house.quiet_minutes(1).await;
+        assert!(house.order().is_some());
     }
 
     #[tokio::test(start_paused = true)]
