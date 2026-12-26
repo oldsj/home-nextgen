@@ -1,0 +1,500 @@
+//! Apple Home as a front end. It shows the devices that have a `homekit_id`, and acts as one caller
+//! with that caller's permissions, like everybody else.
+//!
+//! Apple Home doesn't say who pressed a button, or whether it was one of its own automations. So
+//! all of it counts as a person.
+
+use std::collections::HashMap;
+use std::fmt::Display;
+use std::fs::{self, DirBuilder, OpenOptions};
+use std::io::Write as _;
+use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
+use std::path::Path;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use homekit::{
+    Accessory, Bridge, Config, Contact, Devices, Info, LockState, LockTarget, Property, Refusal,
+    SetupCode, State as Shown,
+};
+use rules::{Bolt, Command, Door, Kind, Level, Setting, State, Turn};
+use tokio::sync::mpsc;
+use tokio::time::timeout;
+
+use crate::hub::{Front, Hub, SendError};
+use crate::log;
+use crate::settings::Apple;
+
+/// A bolt takes longer to move than Apple Home likes to wait. When nothing was wrong for this long,
+/// the order counts as accepted, and what came of it follows as a change.
+const ACCEPTED_AFTER: Duration = Duration::from_secs(1);
+
+type Error = Box<dyn std::error::Error>;
+
+/// Makes the bridge's identity and a random setup code, once, and returns the code. It never
+/// replaces them: with a new identity, everyone has to set up the whole home again.
+///
+/// # Errors
+/// When one of the files is there already, or can't be written.
+pub fn create(apple: &Apple) -> Result<String, Error> {
+    let code_file = &apple.setup_code_file;
+    if code_file.try_exists()? {
+        return Err(format!("{}: it is there already", code_file.display()).into());
+    }
+    for file in [&apple.state_file, code_file] {
+        if let Some(folder) = file.parent().filter(|it| !it.as_os_str().is_empty()) {
+            DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(folder)?;
+        }
+    }
+    homekit::create_state(&apple.state_file)
+        .map_err(|error| format!("{}: {error}", apple.state_file.display()))?;
+    let code = random_code()?;
+    let mut options = OpenOptions::new();
+    let mut file = options
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(code_file)?;
+    writeln!(file, "{code}")?;
+    file.sync_all()?;
+    Ok(code)
+}
+
+fn random_code() -> Result<String, Error> {
+    loop {
+        let mut bytes = [0; 8];
+        getrandom::fill(&mut bytes).map_err(|_| "no random numbers")?;
+        let digits = format!("{:08}", u64::from_le_bytes(bytes) % 100_000_000);
+        let (first, rest) = digits.split_at(3);
+        let (second, third) = rest.split_at(2);
+        let code = format!("{first}-{second}-{third}");
+        // It refuses the easy ones, so take another.
+        if SetupCode::new(&code).is_ok() {
+            return Ok(code);
+        }
+    }
+}
+
+fn read_code(path: &Path) -> Result<SetupCode, Error> {
+    if fs::metadata(path)?.permissions().mode() & 0o077 != 0 {
+        return Err("other users may read it: chmod 600".into());
+    }
+    Ok(SetupCode::new(fs::read_to_string(path)?.trim())?)
+}
+
+/// Shows the house in Apple Home. It never returns, unless it can't start.
+///
+/// # Errors
+/// When a file is missing or wrong, or the address is taken or isn't one of this computer.
+pub async fn serve(apple: Apple, hub: &Hub) -> Result<(), Error> {
+    if !apple.listen.ip().is_loopback() {
+        return Err("homekit: only an address of this computer".into());
+    }
+    let front = hub.front(&apple.caller).ok_or("homekit: no such caller")?;
+    let new_bridge = |path: &Path, error: &dyn Display| {
+        let path = path.display();
+        format!("{path}: {error}. `house new-bridge SETTINGS` makes it, once")
+    };
+    let code = read_code(&apple.setup_code_file)
+        .map_err(|error| new_bridge(&apple.setup_code_file, &error))?;
+    let bridge = info(apple.name.clone(), 1);
+    let config = Config::new(bridge, code, apple.listen, &apple.state_file);
+    let accessories: Vec<Accessory> = apple
+        .shown
+        .iter()
+        .map(|(id, name, kind)| Accessory {
+            id: *id,
+            info: info(title(name), *id),
+            kind: accessory(*kind),
+        })
+        .collect();
+
+    let mut changes = front.changes();
+    let (tell, mut told) = mpsc::unbounded_channel();
+    let names = apple.shown.iter().map(|(id, name, _)| (*id, name.clone()));
+    let house = House {
+        front: front.clone(),
+        names: names.collect(),
+        wanted: Arc::default(),
+        tell,
+    };
+    let bridge = Bridge::start(config, &accessories, house)
+        .await
+        .map_err(|error| new_bridge(&apple.state_file, &error))?;
+    log(format_args!("homekit: listening on {}", bridge.address()));
+
+    loop {
+        let (id, states) = tokio::select! {
+            device = changes.next() => {
+                let shown = apple.shown.iter().find(|(_, name, _)| *name == device.name);
+                let Some((id, ..)) = shown else { continue };
+                (*id, states(device.state))
+            }
+            Some(told) = told.recv() => told,
+        };
+        for state in states {
+            if let Err(error) = bridge.changed(id, state) {
+                log(format_args!("homekit: {error}"));
+            }
+        }
+    }
+}
+
+fn info(name: String, id: u64) -> Info {
+    Info {
+        name,
+        manufacturer: "home-nextgen".into(),
+        model: "Pretend".into(),
+        serial: format!("house-{id}"),
+        firmware: env!("CARGO_PKG_VERSION").into(),
+    }
+}
+
+/// `gull-fan` is "Gull fan". People can rename it in Apple Home.
+fn title(name: &str) -> String {
+    let mut title = name.replace('-', " ");
+    if let Some(first) = title.get_mut(..1) {
+        first.make_ascii_uppercase();
+    }
+    title
+}
+
+const fn accessory(kind: Kind) -> homekit::Kind {
+    match kind {
+        Kind::Fan => homekit::Kind::Fan,
+        Kind::Light => homekit::Kind::Light { dimmable: true },
+        Kind::Plug => homekit::Kind::Outlet,
+        Kind::Door => homekit::Kind::ContactSensor,
+        // An order that got stuck on its way must not open the door later.
+        Kind::Lock => homekit::Kind::Lock { timed: true },
+    }
+}
+
+/// What Apple Home is told about a device. Nothing when the state isn't known: there is no way to
+/// say so, except for the bolt. Whoever asks gets an error, see [`House::read`].
+fn states(state: State) -> Vec<Shown> {
+    match state {
+        State::Fan(Some(fan)) => vec![Shown::Active(fan.on), Shown::Speed(fan.speed.percent())],
+        State::Light(Some(light)) => vec![
+            Shown::On(light.on),
+            Shown::Brightness(light.brightness.percent()),
+        ],
+        State::Plug(Some(on)) => vec![Shown::On(on)],
+        State::Door(Door::Open) => vec![Shown::Contact(Contact::Open)],
+        State::Door(Door::Closed) => vec![Shown::Contact(Contact::Closed)],
+        State::Lock(Bolt::Locked) => vec![
+            Shown::Lock(LockState::Locked),
+            Shown::LockTarget(LockTarget::Locked),
+        ],
+        State::Lock(Bolt::Unlocked) => vec![
+            Shown::Lock(LockState::Unlocked),
+            Shown::LockTarget(LockTarget::Unlocked),
+        ],
+        // The next tap should ask to lock.
+        State::Lock(Bolt::Jammed) => vec![
+            Shown::Lock(LockState::Jammed),
+            Shown::LockTarget(LockTarget::Unlocked),
+        ],
+        State::Lock(Bolt::Unknown) => vec![Shown::Lock(LockState::Unknown)],
+        State::Fan(None) | State::Light(None) | State::Plug(None) | State::Door(Door::Unknown) => {
+            Vec::new()
+        }
+    }
+}
+
+/// What a write in Apple Home asks for. `None`: nothing that a device can do.
+fn command(kind: Kind, state: Shown) -> Option<Command> {
+    let (on, level) = match state {
+        Shown::On(on) | Shown::Active(on) => (Some(on), None),
+        // Zero is off.
+        Shown::Brightness(percent) | Shown::Speed(percent) => match Level::new(percent) {
+            Some(level) => (None, Some(level)),
+            None => (Some(false), None),
+        },
+        Shown::LockTarget(target) => {
+            return Some(Command::Turn(match target {
+                LockTarget::Locked => Turn::Lock,
+                LockTarget::Unlocked => Turn::Unlock,
+            }));
+        }
+        Shown::Contact(_) | Shown::Lock(_) => return None,
+    };
+    Some(Command::Set(match kind {
+        Kind::Fan => Setting::Fan { on, speed: level },
+        Kind::Light => Setting::Light {
+            on,
+            brightness: level,
+        },
+        Kind::Plug => Setting::Plug { on: on? },
+        Kind::Door | Kind::Lock => return None,
+    }))
+}
+
+const fn refusal(error: SendError) -> Refusal {
+    match error {
+        // Never "busy": Apple Home could then try again by itself, much later.
+        SendError::Forbidden
+        | SendError::WrongKind
+        | SendError::DoorOpen
+        | SendError::Jammed
+        | SendError::Replaced => Refusal::NotNow,
+        SendError::NoSuchDevice | SendError::Offline | SendError::Failed => Refusal::Unreachable,
+        SendError::NotConfirmed => Refusal::TimedOut,
+    }
+}
+
+struct House {
+    front: Front,
+    names: HashMap<u64, Arc<str>>,
+    /// The last order for each bolt, while it is on its way.
+    wanted: Arc<Mutex<Wanted>>,
+    /// Something to tell Apple Home about one accessory.
+    tell: mpsc::UnboundedSender<(u64, Vec<Shown>)>,
+}
+
+#[derive(Default)]
+struct Wanted {
+    count: u64,
+    /// For each accessory, the number of the order and where the bolt should go.
+    orders: HashMap<u64, (u64, LockTarget)>,
+}
+
+fn open(wanted: &Mutex<Wanted>) -> MutexGuard<'_, Wanted> {
+    wanted.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Wanted {
+    fn begin(&mut self, accessory: u64, target: LockTarget) -> u64 {
+        self.count += 1;
+        self.orders.insert(accessory, (self.count, target));
+        self.count
+    }
+
+    /// Whether this was still the last order for its accessory.
+    fn end(&mut self, accessory: u64, order: u64) -> bool {
+        let last = self.orders.get(&accessory);
+        let mine = last.is_some_and(|(number, _)| *number == order);
+        if mine {
+            self.orders.remove(&accessory);
+        }
+        mine
+    }
+}
+
+impl Devices for House {
+    async fn read(&self, id: u64, property: Property) -> Result<Shown, Refusal> {
+        let name = self.names.get(&id).ok_or(Refusal::Unreachable)?;
+        let device = self.front.device(name).ok_or(Refusal::Unreachable)?;
+        // An error, not a guess: Apple Home then says that it doesn't respond.
+        if device.state.is_unknown() {
+            return Err(Refusal::Unreachable);
+        }
+        if property == Property::LockTarget
+            && let Some((_, target)) = open(&self.wanted).orders.get(&id)
+        {
+            return Ok(Shown::LockTarget(*target));
+        }
+        let mut states = states(device.state).into_iter();
+        states
+            .find(|state| state.property() == property)
+            .ok_or(Refusal::Unreachable)
+    }
+
+    async fn write(&self, id: u64, state: Shown) -> Result<(), Refusal> {
+        let name = self.names.get(&id).ok_or(Refusal::Unreachable)?;
+        let kind = self.front.kind(name).ok_or(Refusal::Unreachable)?;
+        let command = command(kind, state).ok_or(Refusal::NotNow)?;
+        let (front, name, tell) = (self.front.clone(), name.clone(), self.tell.clone());
+        let Shown::LockTarget(target) = state else {
+            // In a task of its own, because Apple Home may stop waiting.
+            let sent = tokio::spawn(async move { front.send(&name, command).await });
+            return sent
+                .await
+                .unwrap_or(Err(SendError::Failed))
+                .map_err(refusal);
+        };
+
+        let order = open(&self.wanted).begin(id, target);
+        let wanted = Arc::clone(&self.wanted);
+        let mut sent = tokio::spawn(async move {
+            let result = front.send(&name, command).await;
+            // Whatever came of it, Apple Home should show what is, not what somebody asked for.
+            if open(&wanted).end(id, order)
+                && let Some(device) = front.device(&name)
+            {
+                let _ = tell.send((id, states(device.state)));
+            }
+            result
+        });
+        match timeout(ACCEPTED_AFTER, &mut sent).await {
+            Ok(result) => result.unwrap_or(Err(SendError::Failed)).map_err(refusal),
+            Err(_) => {
+                let _ = self.tell.send((id, vec![state]));
+                Ok(())
+            }
+        }
+    }
+
+    fn identify(&self, id: u64) {
+        match self.names.get(&id) {
+            Some(name) => log(format_args!("homekit: somebody is looking for {name}")),
+            None => log(format_args!("homekit: somebody is looking for the bridge")),
+        }
+    }
+}
+
+/// Passes on what the `homekit` crate logs.
+struct Lines;
+
+impl ::log::Log for Lines {
+    fn enabled(&self, about: &::log::Metadata<'_>) -> bool {
+        about.level() <= ::log::Level::Info && about.target().starts_with("homekit")
+    }
+
+    fn log(&self, record: &::log::Record<'_>) {
+        if self.enabled(record.metadata()) {
+            log(format_args!("homekit: {}", record.args()));
+        }
+    }
+
+    fn flush(&self) {}
+}
+
+/// Call it once, at the start.
+pub fn log_too() {
+    // An error only means that somebody else listens already.
+    if ::log::set_logger(&Lines).is_ok() {
+        ::log::set_max_level(::log::LevelFilter::Info);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::time::sleep;
+
+    use super::*;
+    use crate::Settings;
+    use crate::pretend::{BoltMove, DoorMove, Pretend};
+
+    const HOUSE: &str = r#"
+        listen = "127.0.0.1:0"
+        devices = [
+            { name = "sea-door", kind = "door", silent_after_minutes = 5 },
+            { name = "sea-bolt", kind = "lock", door = "sea-door", silent_after_minutes = 5 },
+        ]
+        callers = [
+            { name = "homekit", may = ["read", "lock"] },
+            { name = "captain", may = ["read", "lock", "unlock", "pretend"] },
+        ]
+    "#;
+    const DOOR: u64 = 2;
+    const BOLT: u64 = 3;
+    const LOCKED: Shown = Shown::LockTarget(LockTarget::Locked);
+    const UNLOCKED: Shown = Shown::LockTarget(LockTarget::Unlocked);
+
+    /// Apple Home as this caller, what it is told, and the captain.
+    fn house(caller: &str) -> (House, mpsc::UnboundedReceiver<(u64, Vec<Shown>)>, Front) {
+        let hub = Hub::start(Settings::parse(HOUSE).unwrap());
+        let (captain, front) = (hub.front("captain").unwrap(), hub.front(caller).unwrap());
+        captain
+            .pretend("sea-bolt", Pretend::FailsPercent(0))
+            .unwrap();
+        // Without this, an order that nobody confirms would never end.
+        tokio::spawn(async move { hub.run().await });
+        let (tell, told) = mpsc::unbounded_channel();
+        let house = House {
+            front,
+            names: [(DOOR, "sea-door".into()), (BOLT, "sea-bolt".into())].into(),
+            wanted: Arc::default(),
+            tell,
+        };
+        (house, told, captain)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn what_nobody_knows_is_an_error_and_never_closed_or_locked() {
+        let (house, _told, captain) = house("homekit");
+        let everything = [
+            (DOOR, Property::Contact),
+            (BOLT, Property::Lock),
+            (BOLT, Property::LockTarget),
+        ];
+        // Before the first report, and after the connection is lost.
+        for round in 0..2 {
+            for (id, property) in everything {
+                assert_eq!(house.read(id, property).await, Err(Refusal::Unreachable));
+            }
+            if round == 0 {
+                sleep(Duration::from_secs(2)).await;
+                assert_eq!(house.read(BOLT, Property::LockTarget).await, Ok(LOCKED));
+                for device in ["sea-door", "sea-bolt"] {
+                    captain.pretend(device, Pretend::Connected(false)).unwrap();
+                }
+                sleep(Duration::from_secs(2)).await;
+            }
+        }
+        assert_eq!(states(State::Door(Door::Unknown)), []);
+        let unknown = states(State::Lock(Bolt::Unknown));
+        assert_eq!(unknown, [Shown::Lock(LockState::Unknown)]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn apple_home_cant_do_more_than_its_caller_and_shows_what_is() {
+        let (house, mut told, captain) = house("homekit");
+        sleep(Duration::from_secs(2)).await;
+        assert_eq!(house.write(BOLT, UNLOCKED).await, Err(Refusal::NotNow));
+        assert_eq!(
+            told.recv().await.unwrap(),
+            (BOLT, states(State::Lock(Bolt::Locked)))
+        );
+        assert_eq!(house.read(BOLT, Property::LockTarget).await, Ok(LOCKED));
+
+        // It may lock, but not while the door is open.
+        captain
+            .pretend("sea-bolt", Pretend::Bolt(BoltMove::Unlocked))
+            .unwrap();
+        captain
+            .pretend("sea-door", Pretend::Door(DoorMove::Open))
+            .unwrap();
+        sleep(Duration::from_secs(2)).await;
+        assert_eq!(house.write(BOLT, LOCKED).await, Err(Refusal::NotNow));
+        assert_eq!(house.read(BOLT, Property::LockTarget).await, Ok(UNLOCKED));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_accepted_order_that_fails_or_is_replaced_goes_back_to_what_is() {
+        let (house, mut told, captain) = house("captain");
+        sleep(Duration::from_secs(2)).await;
+        assert_eq!(house.write(BOLT, UNLOCKED).await, Ok(()));
+        assert_eq!(told.recv().await.unwrap(), (BOLT, vec![UNLOCKED]));
+        assert_eq!(
+            told.recv().await.unwrap(),
+            (BOLT, states(State::Lock(Bolt::Unlocked)))
+        );
+
+        // The lock never answers.
+        captain
+            .pretend("sea-bolt", Pretend::FailsPercent(100))
+            .unwrap();
+        assert_eq!(house.write(BOLT, LOCKED).await, Ok(()));
+        assert_eq!(house.read(BOLT, Property::LockTarget).await, Ok(LOCKED));
+        assert_eq!(told.recv().await.unwrap(), (BOLT, vec![LOCKED]));
+        assert_eq!(
+            told.recv().await.unwrap(),
+            (BOLT, states(State::Lock(Bolt::Unlocked)))
+        );
+        assert_eq!(house.read(BOLT, Property::LockTarget).await, Ok(UNLOCKED));
+
+        // Somebody else gives another order meanwhile.
+        captain
+            .pretend("sea-bolt", Pretend::FailsPercent(0))
+            .unwrap();
+        assert_eq!(house.write(BOLT, LOCKED).await, Ok(()));
+        let other = captain.send("sea-bolt", Command::Turn(Turn::Unlock)).await;
+        assert_eq!(other, Ok(()));
+        assert_eq!(house.read(BOLT, Property::LockTarget).await, Ok(UNLOCKED));
+    }
+}

@@ -294,10 +294,12 @@ name = "house"
 version = "0.1.0"
 dependencies = [
  "getrandom",
+ "homekit",
  "http-body-util",
  "hyper",
  "hyper-util",
  "jiff",
+ "log",
  "rules",
  "serde",
  "serde_json",

@@ -72,6 +72,7 @@ class Check:
         self.data: dict | None = None  # the saved pairing
         self.pairing: IpPairing | None = None
         self.ids: dict[str, tuple[int, int]] = {}
+        self.timed = False  # whether the lock only takes timed writes
 
     def discovery(self) -> IpDiscovery:
         return IpDiscovery(
@@ -139,6 +140,8 @@ class Check:
                     for name, pair in wanted.items():
                         if (service["type"], char["type"]) == pair:
                             self.ids.setdefault(name, (accessory["aid"], char["iid"]))
+                            if name == "lock.target":
+                                self.timed = "tw" in char["perms"]
         missing = sorted(wanted.keys() - self.ids.keys())
         expect(not missing, f"not listed: {', '.join(missing)}")
         expect(kinds & {S.FAN, S.FAN_V2}, "not listed: fan")
@@ -160,10 +163,31 @@ class Check:
         expect(got == (on, bright), f"wrote {(on, bright)}, read back {got}")
 
     async def write_lock(self):
+        """The lock takes a new target, and the bolt gets there."""
         target = 1 - await self.value("lock.target")
-        await self.write(self.pairing, **{"lock.target": target})
+        if self.timed:
+            await self.write_timed(target)
+        else:
+            await self.write(self.pairing, **{"lock.target": target})
         got = await self.value("lock.target")
         expect(got == target, f"wrote {target}, read back {got}")
+        for _ in range(50):
+            if await self.value("lock.current") == target:
+                return "timed" if self.timed else None
+            await asyncio.sleep(0.1)
+        raise Failed("the bolt didn't get there within 5 s")
+
+    async def write_timed(self, target: int):
+        """aiohomekit can't do this by itself. Without the first message, the lock must refuse."""
+        aid, iid = self.ids["lock.target"]
+        wanted = {"characteristics": [{"aid": aid, "iid": iid, "value": target}]}
+        put = self.pairing.connection.put_json
+        refused = await put("/characteristics", wanted)
+        expect(refused and refused["characteristics"][0]["status"], "a plain write turned a lock that needs a timed one")
+        pid = 17648419804431800014  # as large as Apple's
+        await put("/prepare", {"ttl": 5000, "pid": pid})
+        refused = await put("/characteristics", wanted | {"pid": pid})
+        expect(not refused, f"timed write refused: {refused}")
 
     async def event(self):
         """One connection subscribes, another one writes: a server doesn't send you your own change."""

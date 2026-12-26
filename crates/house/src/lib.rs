@@ -16,6 +16,7 @@
 use std::fmt;
 use std::io::Write as _;
 
+pub mod apple;
 pub mod http;
 mod hub;
 pub mod keys;

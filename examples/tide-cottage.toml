@@ -1,5 +1,6 @@
 # Tide Cottage: a house that doesn't exist, with pretend devices.
 #
+#   cargo run -p house -- new-bridge examples/tide-cottage.toml    once, for Apple Home
 #   cargo run -p house -- run examples/tide-cottage.toml
 #
 # Nobody has a key yet, so every request is refused. `cargo run -p house -- new-key` makes one:
@@ -10,40 +11,51 @@
 listen = "127.0.0.1:7117"
 
 # --- Devices. Names are lower-case letters, digits and dashes.
+#
+# Apple Home shows the ones with a `homekit_id`: 2 or more, and never the same number for another
+# device later, because it hangs rooms and scenes on it.
 
 [[devices]]
 name = "gull-fan"
 kind = "fan"
+homekit_id = 2
 
 [[devices]]
 name = "porthole-fan"
 kind = "fan"
+homekit_id = 3
 
 [[devices]]
 name = "mermaid-fan"
 kind = "fan"
+homekit_id = 4
 
 [[devices]]
 name = "jellyfish-lamp"
 kind = "light"
+homekit_id = 5
 
 [[devices]]
 name = "lantern-fish"
 kind = "light"
+homekit_id = 6
 
 [[devices]]
 name = "whale-kettle"
 kind = "plug"
+homekit_id = 7
 
 [[devices]]
 name = "driftwood-door"
 kind = "door"
+homekit_id = 8
 # Without a report for this long, nobody knows whether the door is closed.
 silent_after_minutes = 5
 
 [[devices]]
 name = "barnacle-bolt"
 kind = "lock"
+homekit_id = 9
 door = "driftwood-door"
 silent_after_minutes = 5
 
@@ -59,6 +71,15 @@ fans = ["gull-fan", "porthole-fan"]
 lock = "barnacle-bolt"
 delay_minutes = 10
 
+# --- Apple Home. `house new-bridge` makes both files. They hold secrets, so they stay out of Git.
+
+[homekit]
+caller = "homekit"
+name = "Tide Cottage"
+listen = "127.0.0.1:7118"
+state_file = "data/bridge.json"
+setup_code_file = "data/setup-code"
+
 # --- Callers, and what each may do. Without a list, nothing.
 #
 #   read      see devices and their state
@@ -67,7 +88,8 @@ delay_minutes = 10
 #   unlock    unlock it, on top of `lock`
 #   pretend   play the world: open the door, jam the bolt, pull a plug
 
-# A caller without a key can only be a front end inside the service.
+# A caller without a key can only be a front end inside the service. Apple Home may lock here, but
+# not unlock.
 [[callers]]
 name = "homekit"
 may = ["read", "control", "lock"]

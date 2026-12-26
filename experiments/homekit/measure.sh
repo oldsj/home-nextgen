@@ -3,6 +3,7 @@
 #
 #   experiments/homekit/measure.sh node                               the Node helper (npm ci first)
 #   experiments/homekit/measure.sh rust [FOLDER] [PACKAGE] [EXAMPLE]  a Rust example, called with: PORT STATE_FOLDER
+#   experiments/homekit/measure.sh house                              the whole service, with the made-up house
 #
 # FOLDER is a cargo workspace, this repo unless given; it is copied, never changed. PACKAGE is homekit and EXAMPLE
 # is pretend unless given. Measuring takes about a minute, after the first run has fetched images and built. The
@@ -47,7 +48,21 @@ case $option in
     in_server cp "/target/$package-$example" /server
     program="/server $port /tmp/state"
     ;;
-  *) sed -n '2,13p' "$0" >&2; exit 2 ;;
+  house)
+    git -C "$here/../.." ls-files -co --exclude-standard | tar --no-xattrs -C "$here/../.." -cf - -T - |
+      docker run -i --rm --name "$client" -v homekit-measure-cargo:/usr/local/cargo/registry \
+        -v "homekit-measure-target:/target" -e CARGO_TARGET_DIR=/target -e CARGO_HOME=/usr/local/cargo "$rust_image" \
+        sh -c "mkdir /src && tar -C /src -xf - && cd /src && rm -f rust-toolchain.toml &&
+          nice -n 15 cargo build -j 4 --release -q -p house >&2"
+    docker run -d --init --name "$server" --network none --memory 1g -v homekit-measure-target:/target:ro "$run_image" \
+      sleep 600 >/dev/null
+    in_server cp /target/release/house /server
+    docker cp -q "$here/../../examples/tide-cottage.toml" "$server:/house.toml"
+    in_server sh -c "sed -i -e 's|127.0.0.1:7118|127.0.0.1:$port|' -e 's|\"data/|\"/tmp/state/|' /house.toml &&
+      /server new-bridge /house.toml >/dev/null && echo $code >/tmp/state/setup-code"
+    program='/server run /house.toml'
+    ;;
+  *) sed -n '2,14p' "$0" >&2; exit 2 ;;
 esac
 in_server mkdir -p /tmp/state
 
