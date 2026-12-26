@@ -1,5 +1,6 @@
 //! Telling Apple Home that the bridge is here (mDNS, also known as Bonjour).
 
+use std::io::{self, ErrorKind};
 use std::net::IpAddr;
 
 use mdns_sd::{IfKind, ServiceDaemon, ServiceInfo};
@@ -48,9 +49,12 @@ impl Mdns {
         Self::on(IfKind::LoopbackV4)
     }
 
-    /// Everything on this interface's network hears it, for example on `eth0`.
-    pub fn interface(name: &str) -> Result<Self, mdns_sd::Error> {
-        Self::on(IfKind::Name(name.to_owned()))
+    /// Everything on this interface's network hears it, for example on `eth0`. `address` is where the bridge
+    /// listens. It fails unless this interface is up and has it right now: otherwise the bridge would be on
+    /// another network than the one that was named, or nobody would hear the announcement.
+    pub fn interface(name: &str, address: IpAddr) -> io::Result<Self> {
+        check(name, address)?;
+        Self::on(IfKind::Name(name.to_owned())).map_err(io::Error::other)
     }
 
     fn on(only: IfKind) -> Result<Self, mdns_sd::Error> {
@@ -59,6 +63,22 @@ impl Mdns {
         daemon.enable_interface(only)?;
         Ok(Self(daemon))
     }
+}
+
+/// Whether an announcement on this interface is heard, and leads to this address. mDNS leaves out an interface
+/// that isn't up when it starts, and those that go to one other computer, such as a VPN.
+fn check(name: &str, address: IpAddr) -> io::Result<()> {
+    let ready = if_addrs::get_if_addrs()?.iter().any(|interface| {
+        interface.name == name
+            && interface.ip() == address
+            && interface.is_oper_up()
+            && !interface.is_p2p()
+    });
+    if ready {
+        return Ok(());
+    }
+    let why = format!("the network interface {name} isn't up with the address {address}");
+    Err(io::Error::new(ErrorKind::AddrNotAvailable, why))
 }
 
 impl Announce for Mdns {
@@ -90,5 +110,21 @@ impl Drop for Mdns {
     fn drop(&mut self) {
         // It says goodbye on its own thread.
         let _ = self.0.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::Ipv4Addr;
+
+    use super::*;
+
+    #[test]
+    fn the_named_network_must_have_the_address() {
+        // What this computer calls itself: Linux or a Mac.
+        let on = |address: Ipv4Addr| ["lo", "lo0"].map(|name| check(name, address.into()));
+        assert!(on(Ipv4Addr::LOCALHOST).iter().any(Result::is_ok));
+        assert!(on(Ipv4Addr::new(192, 0, 2, 7)).iter().all(Result::is_err));
+        assert!(check("no-such-network", Ipv4Addr::LOCALHOST.into()).is_err());
     }
 }

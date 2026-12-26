@@ -7,7 +7,7 @@
 use std::{
     fs::{self, File, OpenOptions, TryLockError},
     io::{self, ErrorKind, Write},
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
 };
 
@@ -72,12 +72,21 @@ pub(crate) struct Store {
 pub(crate) fn lock(path: &Path) -> Result<File, Error> {
     let mut beside = path.as_os_str().to_owned();
     beside.push(".lock");
-    let file = OpenOptions::new()
+    let new = OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(false)
+        .create_new(true)
         .mode(0o600)
-        .open(beside)?;
+        .open(&beside);
+    let file = match new {
+        Ok(file) => {
+            check_owner(&file, Path::new(&beside), path)?;
+            file
+        }
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+            OpenOptions::new().write(true).open(&beside)?
+        }
+        Err(error) => return Err(error.into()),
+    };
     match file.try_lock() {
         Ok(()) => Ok(file),
         Err(TryLockError::WouldBlock) => Err(Error::State("a running bridge is using it")),
@@ -266,10 +275,27 @@ fn replace(path: &Path, state: &State) -> io::Result<File> {
         .create_new(true)
         .mode(0o600)
         .open(&beside)?;
+    check_owner(&file, Path::new(&beside), path)?;
     file.write_all(&text)?;
     file.sync_all()?;
     fs::rename(&beside, path)?;
     Ok(folder)
+}
+
+/// Refuses a file that was just made when somebody else owns the state file, and removes it again. The service
+/// couldn't read it. Giving it away isn't safe: when root runs this in a folder that the service can write to, a
+/// link there can lead anywhere.
+pub(crate) fn check_owner(new: &File, name: &Path, state_file: &Path) -> io::Result<()> {
+    let owner = match fs::metadata(state_file) {
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        about => about?.uid(),
+    };
+    if owner == new.metadata()?.uid() {
+        return Ok(());
+    }
+    fs::remove_file(name)?;
+    let why = "another user owns the state file: run this as that user";
+    Err(io::Error::new(ErrorKind::PermissionDenied, why))
 }
 
 fn checksum(json: &[u8]) -> String {

@@ -1,6 +1,7 @@
 //! - `house run SETTINGS` runs the service.
 //! - `house new-key` makes a key for a caller.
 //! - `house new-bridge SETTINGS` makes the bridge for Apple Home and its setup code, once.
+//! - `house forget-controllers SETTINGS` unpairs everyone, while the service is stopped.
 
 use std::error::Error;
 use std::process::ExitCode;
@@ -16,7 +17,12 @@ fn main() -> ExitCode {
         ["run", path] => run(path),
         ["new-key"] => print_new_key(),
         ["new-bridge", path] => new_bridge(path),
-        _ => Err("usage: house run SETTINGS | house new-key | house new-bridge SETTINGS".into()),
+        ["forget-controllers", path] => forget_controllers(path),
+        _ => Err(
+            "usage: house run SETTINGS | house new-key | house new-bridge SETTINGS | \
+                  house forget-controllers SETTINGS"
+                .into(),
+        ),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -47,6 +53,18 @@ fn new_bridge(path: &str) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+fn forget_controllers(path: &str) -> Result<(), Box<dyn Error>> {
+    let settings = read(path)?.apple.ok_or("there is no [homekit] in it")?;
+    apple::forget_controllers(&settings)?;
+    let code_file = settings.setup_code_file().display();
+    println!(
+        "Nobody is paired any more. From the next start, whoever has the setup code can pair."
+    );
+    println!("If somebody has it who shouldn't, delete {code_file} first, and make a new one with");
+    println!("`house new-bridge`.");
+    Ok(())
+}
+
 /// Runs until something breaks. Then the service manager should start it again: a house without
 /// its rules is worse than one that restarts.
 #[tokio::main(flavor = "current_thread")]
@@ -63,11 +81,11 @@ async fn run(path: &str) -> Result<(), Box<dyn Error>> {
     tokio::select! {
         result = http::serve(listener, hub.clone()) => Ok(result?),
         () = hub.run() => Err("the rules stopped".into()),
-        result = async {
+        never = async {
             match apple {
                 Some(apple) => apple::serve(apple, &hub).await,
                 None => std::future::pending().await,
             }
-        } => result,
+        } => match never {},
     }
 }

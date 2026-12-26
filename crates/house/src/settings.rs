@@ -3,8 +3,8 @@
 
 use std::collections::HashSet;
 use std::fmt;
-use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::net::{IpAddr, SocketAddr};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -34,10 +34,20 @@ pub struct Apple {
     pub(crate) caller: String,
     pub(crate) name: String,
     pub(crate) listen: SocketAddr,
+    /// The network interface to announce the bridge on. Without one, only this computer can use it.
+    pub(crate) announce_on: Option<String>,
     pub(crate) state_file: PathBuf,
     pub(crate) setup_code_file: PathBuf,
     /// The devices with a `homekit_id`.
     pub(crate) shown: Vec<(u64, Arc<str>, Kind)>,
+}
+
+impl Apple {
+    /// Who has what is in this file can pair, as long as nobody is paired.
+    #[must_use]
+    pub fn setup_code_file(&self) -> &Path {
+        &self.setup_code_file
+    }
 }
 
 pub(crate) struct DeviceSettings {
@@ -127,8 +137,43 @@ struct HomekitEntry {
     caller: String,
     name: String,
     listen: SocketAddr,
+    announce_on: Option<String>,
     state_file: PathBuf,
     setup_code_file: PathBuf,
+}
+
+impl HomekitEntry {
+    /// Who can reach the bridge is a choice, never an accident: other computers only when the
+    /// settings name the network, and then no lock and no door sensor. That the network really has
+    /// this address is checked at the start.
+    fn check_reach(&self, lock_or_door: Option<&str>) -> Result<(), BadSettings> {
+        let Some(network) = &self.announce_on else {
+            return if self.listen.ip().is_loopback() {
+                Ok(())
+            } else {
+                bad("homekit: without `announce_on`, `listen` is only an address of this computer")
+            };
+        };
+        if network.trim().is_empty() {
+            return bad("homekit: `announce_on` is a network interface, such as \"eth0\"");
+        }
+        let at_home = match self.listen.ip() {
+            IpAddr::V4(ip) => ip.is_private() || ip.is_documentation(),
+            IpAddr::V6(_) => false,
+        };
+        if !at_home {
+            return bad(
+                "homekit: with `announce_on`, `listen` is this computer's own IPv4 address on \
+                 the home network, such as 192.0.2.7:7118",
+            );
+        }
+        lock_or_door.map_or(Ok(()), |name| {
+            bad(format!(
+                "homekit: {name}: no lock or door sensor on a network yet. docs/homekit.md says \
+                 what is missing"
+            ))
+        })
+    }
 }
 
 #[derive(Deserialize)]
@@ -299,9 +344,13 @@ impl File {
         if shown.is_empty() {
             return bad("homekit: no device has a `homekit_id`");
         }
-        if !entry.listen.ip().is_loopback() {
-            return bad("homekit: `listen` is only an address of this computer");
-        }
+        // docs/homekit.md says what the others still need.
+        let ready = |kind| match kind {
+            Kind::Fan | Kind::Light | Kind::Plug => true,
+            Kind::Door | Kind::Lock => false,
+        };
+        let not_ready = shown.iter().find(|(_, _, kind)| !ready(*kind));
+        entry.check_reach(not_ready.map(|(_, name, _)| &**name))?;
         let caller = callers
             .iter()
             .find(|known| **known.caller.name() == *entry.caller);
@@ -322,6 +371,7 @@ impl File {
             caller: entry.caller.clone(),
             name: entry.name.clone(),
             listen: entry.listen,
+            announce_on: entry.announce_on.clone(),
             state_file: entry.state_file.clone(),
             setup_code_file: entry.setup_code_file.clone(),
             shown,
