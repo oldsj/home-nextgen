@@ -72,10 +72,11 @@ pub(crate) async fn run(driver: Driver) {
     let Driver {
         link,
         kind,
+        dimmable,
         mut jobs,
         mut world,
     } = driver;
-    let mut thing = Thing::new(link, kind);
+    let mut thing = Thing::new(link, kind, dimmable);
     // It takes a moment to connect.
     thing.dawdle().await;
     let mut heartbeat = interval(HEARTBEAT);
@@ -91,7 +92,7 @@ pub(crate) async fn run(driver: Driver) {
 }
 
 impl Thing {
-    fn new(link: Link, kind: Kind) -> Self {
+    fn new(link: Link, kind: Kind, dimmable: bool) -> Self {
         let level = |percent| Level::new(percent);
         Self {
             // Different for each device, and the same every time.
@@ -104,9 +105,9 @@ impl Thing {
             link,
             state: match kind {
                 Kind::Fan => State::Fan(level(40).map(|speed| Fan { on: true, speed })),
-                Kind::Light => State::Light(level(70).map(|brightness| Light {
+                Kind::Light => State::Light(Some(Light {
                     on: false,
-                    brightness,
+                    brightness: level(70).filter(|_| dimmable),
                 })),
                 Kind::Plug => State::Plug(Some(false)),
                 Kind::Door => State::Door(Door::Closed),
@@ -160,7 +161,9 @@ impl Thing {
         self.dawdle().await;
         let fails = self.random(100) < u64::from(self.fails_percent);
         match job {
-            Job::Set(setting, answer) => {
+            Job::Set {
+                setting, answer, ..
+            } => {
                 let result = if !self.connected {
                     Err(SendError::Offline)
                 } else if fails {
@@ -187,7 +190,7 @@ impl Thing {
             }
             (State::Light(Some(light)), Setting::Light { on, brightness }) => {
                 light.on = on.unwrap_or(light.on);
-                light.brightness = brightness.unwrap_or(light.brightness);
+                light.brightness = brightness.or(light.brightness);
             }
             (State::Plug(on), Setting::Plug { on: wanted }) => *on = Some(wanted),
             _ => {}

@@ -26,7 +26,7 @@ impl Service {
             settings +=
                 &format!("\n[[callers]]\nname = \"{name}\"\nkey_hash = \"{hash}\"\nmay = {may}\n");
         }
-        let hub = Hub::start(Settings::parse(&settings).unwrap());
+        let hub = Hub::start(Settings::parse(&settings).unwrap()).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         tokio::spawn(http::serve(listener, hub.clone()));
@@ -212,6 +212,7 @@ fn refuses_settings_that_make_no_sense() {
         ("name = \"mermaid-fan\"", "name = \"Mermaid Fan\""),
         ("127.0.0.1:7118", "0.0.0.0:7118"),
         ("127.0.0.1:7118", "192.0.2.7:7118"),
+        ("kind = \"fan\"", "kind = \"fan\"\ndimmable = false"),
         ("homekit_id = 3", "homekit_id = 2"),
         ("homekit_id = 2", "homekit_id = 1"),
         ("caller = \"homekit\"", "caller = \"nobody\""),

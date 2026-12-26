@@ -73,7 +73,7 @@ async fn run(path: &str) -> Result<(), Box<dyn Error>> {
     apple::log_too();
     let apple = settings.apple.take();
     let listener = TcpListener::bind(settings.listen).await?;
-    let hub = Hub::start(settings);
+    let hub = Hub::start(settings).map_err(|error| format!("{path}: {error}"))?;
     eprintln!("house: listening on {}", listener.local_addr()?);
     // Without a time zone on this computer, this shows UTC, and so do the rules.
     let time = jiff::ZonedDateTime::now().strftime("%H:%M");

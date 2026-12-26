@@ -193,7 +193,10 @@ fn view(device: &Device) -> Value {
         ),
         State::Light(light) => (
             "light",
-            light.map(|light| json!({ "on": light.on, "brightness": light.brightness.percent() })),
+            light.map(|light| match light.brightness {
+                Some(brightness) => json!({ "on": light.on, "brightness": brightness.percent() }),
+                None => json!({ "on": light.on }),
+            }),
         ),
         State::Plug(on) => ("plug", on.map(|on| json!({ "on": on }))),
         State::Door(door) => (
