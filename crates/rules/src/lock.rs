@@ -196,8 +196,9 @@ impl Keeper {
         }
         self.now = now;
         // First what the time alone changed. Otherwise a report that ends a long silence would
-        // hide that there was one.
+        // hide that there was one, and an answer that comes too late would still count.
         self.check_waiting();
+        self.check_sent(&mut acts);
 
         match event {
             Event::Tick => {}
