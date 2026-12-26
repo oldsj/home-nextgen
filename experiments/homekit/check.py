@@ -12,7 +12,8 @@
 
 The server must be unpaired and show a pretend light, contact sensor, lock and fan. Only this machine is
 contacted, and nothing is looked up on the network. Prints one line per step, then a JSON summary as the last
-line. Exit code 1 when a step fails; the steps after it are skipped, and a pairing it made is removed.
+line. Exit code 1 when a step fails. It carries on after a failure unless the rest needs that step, and removes
+the pairing it made.
 
     ... check.py --port 51826 --code 101-48-005 --hold 8 --marks FOLDER
 
@@ -209,17 +210,27 @@ class Check:
         raise Failed("a second pair-setup was let in while paired")
 
     async def not_verified_refused(self):
-        """Without pair-verify nothing may be read."""
-        plain = HomeKitConnection(None, [HOST], self.port)
-        try:
-            await plain.ensure_connection()
+        """Without pair-verify nothing may be read or written."""
+        aid, iid = self.ids["lock.target"]
+        before = await self.value("lock.target")
+        turn = json.dumps({"characteristics": [{"aid": aid, "iid": iid, "value": 1 - before}]}).encode()
+        let_in = []
+        for what, ask in {
+            "list": lambda plain: plain.get("/accessories"),
+            "read": lambda plain: plain.get(f"/characteristics?id={aid}.{iid}"),
+            "turn the lock": lambda plain: plain.put("/characteristics", turn),
+        }.items():
+            plain = HomeKitConnection(None, [HOST], self.port)
             try:
-                answer = await plain.get("/accessories")
-            except HomeKitException:
-                return
-            expect(answer.code >= 400, f"/accessories answered {answer.code} without a session")
-        finally:
-            await plain.close()
+                await plain.ensure_connection()
+                with contextlib.suppress(HomeKitException):  # refused, or the connection was closed
+                    if (await ask(plain)).code < 400:
+                        let_in.append(what)
+            finally:
+                await plain.close()
+        if await self.value("lock.target") != before and "turn the lock" not in let_in:
+            let_in.append("turn the lock")
+        expect(not let_in, f"anyone can {', '.join(let_in)} without pairing")
 
     async def remove_pairing(self):
         """The pairing goes, its other open session ends with it, and it can't come back."""
@@ -272,11 +283,13 @@ class Check:
         writer.close()
         return True
 
+    NEEDED = (pair, verify, list_accessories)
+
     async def run(self) -> bool:
-        results, failed = [], False
+        results, stuck = [], False
         for step in self.STEPS:
             name = step.__name__.replace("_", " ")
-            if failed:
+            if stuck:
                 results.append({"step": name, "result": "skipped"})
                 print(f"skip {name}")
                 continue
@@ -292,13 +305,15 @@ class Check:
                 note, why = None, f"{type(error).__name__}: {error}"
             ms = round((time.monotonic() - start) * 1000)
             failed = why is not None
+            stuck = failed and step in self.NEEDED
             results.append({"step": name, "result": "fail" if failed else "ok", "ms": ms} | ({"why": why} if why else {}))
             print(f"{'FAIL' if failed else 'ok  '} {name} ({ms} ms){f': {why or note}' if why or note else ''}", flush=True)
         if self.pairing:
             await end(self.pairing)
         await self.clean_up()
-        print(json.dumps({"ok": not failed, "port": self.port, "steps": results}))
-        return not failed
+        ok = all(result["result"] == "ok" for result in results)
+        print(json.dumps({"ok": ok, "port": self.port, "steps": results}))
+        return ok
 
     async def hold(self, count: int, marks: Path) -> bool:
         async def until(name):
