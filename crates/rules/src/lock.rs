@@ -202,9 +202,13 @@ impl Keeper {
         match event {
             Event::Tick => {}
             Event::Door(report) => {
-                // Even a late one: the door wasn't closed all the time.
+                // Even a late one: the door wasn't closed all the time, so auto-lock's order
+                // should not have been given.
                 if report.value != Door::Closed {
                     self.waiting_since = None;
+                    if self.sent.is_some_and(|sent| sent.by_rule) {
+                        self.end(Outcome::DoorNotClosed, &mut acts);
+                    }
                 }
                 self.door.take(now, report);
             }

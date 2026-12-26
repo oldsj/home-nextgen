@@ -308,6 +308,11 @@ impl Witness {
             }
             _ => {}
         }
+        // Even a late report that the door wasn't closed: the order should never have been given.
+        let against = matches!(step, Step::Door(Door::Open | Door::Unknown, _));
+        if against && matches!(self.on_its_way, Some((_, true))) {
+            return Err("auto-lock's order outlived a report against it".into());
+        }
         if self.jammed && keeper.alert() != Some(Alert::Jammed) {
             return Err("a jam without an alert".into());
         }
