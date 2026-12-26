@@ -520,11 +520,10 @@ async fn write<D: Devices>(
         statuses.push(status.err().unwrap_or(0));
     }
 
-    for (index, place, state, result) in write_all(shared, &session.controller, until, states).await
-    {
-        if let Some(known) = session.known.get_mut(&place) {
-            known.told = result.is_ok().then_some(state);
-        }
+    let now = shared.news.count();
+    let results = write_all(shared, &session.controller, until, states).await;
+    for (index, place, state, result) in results {
+        session.known(place, now).told = result.is_ok().then_some(state);
         if let Some(status) = statuses.get_mut(index) {
             *status = result.err().unwrap_or(0);
         }

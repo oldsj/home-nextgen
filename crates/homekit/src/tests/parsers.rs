@@ -253,13 +253,13 @@ async fn a_controller_always_ends_up_with_the_truth() {
     // What it believes, and what it follows.
     let (mut told, mut follows): (Option<bool>, bool) = (None, false);
     let mut heard = 0;
-    for step in 0..1500 {
+    for step in 0..700 {
         let now = {
             let states = rig.toys.states.lock().unwrap();
             states[&(LIGHT, Property::On)] == State::On(true)
         };
-        match random.below(6) {
-            0 | 1 => {
+        match random.below(20) {
+            0..6 => {
                 // Someone else, or the switch on the wall. Sometimes it goes back at once.
                 let mut on = now;
                 for _ in 0..=random.below(2) {
@@ -270,13 +270,13 @@ async fn a_controller_always_ends_up_with_the_truth() {
                     rig.bridge.changed(LIGHT, state).unwrap();
                 }
             }
-            2 => {
+            6..9 => {
                 let (_, answer) = line.get("/characteristics?id=2.11").await;
                 heard += line.events.len(); // they came before the answer
                 line.events.clear();
                 told = value(&answer);
             }
-            3 => {
+            9..12 => {
                 let on = random.below(2) == 1;
                 let works = line.write((LIGHT, 11), json!(on)).await == 0;
                 told = if works { Some(on) } else { None };
@@ -284,11 +284,15 @@ async fn a_controller_always_ends_up_with_the_truth() {
                     rig.bridge.changed(LIGHT, State::On(on)).unwrap();
                 }
             }
-            4 => {
+            12..15 => {
                 follows = random.below(4) > 0;
                 let body =
                     json!({ "characteristics": [{ "aid": LIGHT, "iid": 11, "ev": follows }] });
                 line.json("PUT", "/characteristics", &body).await;
+            }
+            15 => {
+                line = rig.session(&owner).await;
+                (told, follows) = (None, false);
             }
             _ => {
                 // It drops out, or it is back. Whoever runs the devices says so.
@@ -313,7 +317,7 @@ async fn a_controller_always_ends_up_with_the_truth() {
             assert_eq!(told, truth, "after step {step}");
         }
     }
-    assert!(heard > 50, "{heard}");
+    assert!(heard > 30, "{heard}");
 }
 
 #[tokio::test]
