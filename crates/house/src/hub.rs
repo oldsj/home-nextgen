@@ -6,7 +6,6 @@
 
 use std::collections::VecDeque;
 use std::fmt;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 
@@ -27,8 +26,8 @@ use crate::settings::{BadSettings, Known, Role, Settings};
 
 /// How often time is looked at.
 const TICK: Duration = Duration::from_secs(1);
-/// When the wall clock gains this much on the steady clock, the computer probably slept.
-const SLEPT: Duration = Duration::from_secs(10);
+/// When the wall clock and the steady clock are this far apart, the computer probably slept.
+const SLEPT: Duration = Duration::from_secs(2);
 /// An ordinary device that doesn't answer in this time has failed.
 const ANSWER_WITHIN: Duration = Duration::from_secs(10);
 /// Orders waiting for one device. More are refused.
@@ -94,40 +93,59 @@ pub(crate) type Answer = oneshot::Sender<Result<(), SendError>>;
 
 /// What a driver gets to do.
 pub(crate) enum Job {
-    Set {
-        setting: Setting,
-        /// When nobody waits for the answer any more. An order that hasn't left by then is over.
-        until: Instant,
-        answer: Answer,
-    },
+    Set(SetJob),
     Bolt(BoltJob),
 }
 
-/// An order for the bolt on its way to the lock.
-pub(crate) struct BoltJob {
-    order: BoltOrder,
-    withdrawn: Arc<AtomicBool>,
+/// An order for an ordinary device. It is only worth something for as long as somebody waits.
+pub(crate) struct SetJob {
+    order: Order,
+    /// How often the computer had slept when it was given.
+    sleeps: u64,
 }
 
-impl Job {
-    fn set(setting: Setting, answer: Answer) -> Self {
+/// What a driver gets when it takes a [`SetJob`].
+pub(crate) struct Order {
+    pub setting: Setting,
+    /// When nobody waits for the answer any more. A request that hasn't left by then stays.
+    pub until: Instant,
+    pub answer: Answer,
+}
+
+impl SetJob {
+    fn new(setting: Setting, sleeps: u64, answer: Answer) -> Self {
         let until = Instant::now() + ANSWER_WITHIN;
-        Self::Set {
+        let order = Order {
             setting,
             until,
             answer,
-        }
+        };
+        Self { order, sleeps }
+    }
+
+    /// What to do, or `None` when it is too late. Call it last, right before the device acts.
+    pub fn take(self, link: &Link) -> Option<Order> {
+        // Through the hub, which notices that the computer slept: the time in `until` stood still.
+        let sleeps = link.hub.with(|core, _| core.sleeps);
+        let in_time = sleeps == self.sleeps && Instant::now() < self.order.until;
+        in_time.then_some(self.order)
     }
 }
+
+/// Says that there is an order for the bolt. The order itself stays in the hub, so there is only
+/// ever the newest one.
+pub(crate) struct BoltJob(());
 
 impl BoltJob {
     /// Which way to turn, or `None` when the order is over, such as because the door opened.
     /// There is no other way to find out, so a driver can't forget to ask. Call it last, right
     /// before the bolt moves: a bolt that is moving can't be called back.
+    ///
+    /// From here on, what the driver says about the bolt is the answer. So it says nothing until
+    /// the movement is over, and then always where the bolt is, even if that is nothing new, with
+    /// [`Link::report`] and not with the lock's own time.
     pub fn take(self, link: &Link) -> Option<Turn> {
-        // Time alone can end an order, when a report gets too old between two ticks.
-        link.hub.check(&link.name);
-        (!self.withdrawn.load(Ordering::SeqCst)).then(|| self.order.turn())
+        link.hub.take(&link.name)
     }
 }
 
@@ -144,18 +162,18 @@ impl Link {
     }
 
     pub fn report(&self, state: State) {
-        self.report_at(state, Instant::now());
+        self.report_at(state, None);
     }
 
     /// For a report that was already true at an earlier time. One from before the service started
     /// doesn't count: after a restart, nothing is known until a device says it again.
-    pub fn report_at(&self, state: State, at: Instant) {
+    pub fn report_at(&self, state: State, at: Option<Instant>) {
         self.hub.report(&self.name, Some(state), at);
     }
 
     /// The device can't be reached any more, so nothing is known about it.
     pub fn lost(&self) {
-        self.hub.report(&self.name, None, Instant::now());
+        self.hub.report(&self.name, None, None);
     }
 }
 
@@ -193,6 +211,8 @@ struct Core {
     fans: Option<MorningFans>,
     /// The steady clock and the wall clock at the last event.
     last: (Instant, SystemTime),
+    /// How often the computer slept, or its clock jumped.
+    sleeps: u64,
 }
 
 struct Slot {
@@ -221,7 +241,8 @@ struct Lock {
 
 /// The order on its way to the lock.
 struct Sent {
-    withdrawn: Arc<AtomicBool>,
+    /// Until the driver takes it.
+    order: Option<BoltOrder>,
     /// The person who waits for it. `None` for auto-lock.
     answer: Option<Answer>,
 }
@@ -296,9 +317,10 @@ impl Hub {
             });
         }
         let (fans, zone) = settings.fans.unzip();
+        let start = Instant::now();
         let hub = Self {
             inner: Arc::new(Inner {
-                start: Instant::now(),
+                start,
                 changes: broadcast::Sender::new(WAITING_CHANGES),
                 changes_without_locks: broadcast::Sender::new(WAITING_CHANGES),
                 zone: zone.unwrap_or(TimeZone::UTC),
@@ -306,7 +328,8 @@ impl Hub {
                     devices: slots,
                     callers: settings.callers,
                     fans,
-                    last: (Instant::now(), SystemTime::now()),
+                    last: (start, wall_clock(start)),
+                    sleeps: 0,
                 }),
             }),
         };
@@ -387,22 +410,31 @@ impl Hub {
         });
     }
 
-    /// Looks at the time for one lock, between two ticks.
-    fn check(&self, name: &str) {
+    /// The order for this lock, for its driver, once.
+    fn take(&self, name: &str) -> Option<Turn> {
         self.with(|core, now| {
-            if let Some(slot) = core.slot(name) {
-                slot.lock_event(now, Event::Tick, None);
-            }
-        });
+            let slot = core.slot(name)?;
+            // Time alone can end an order, when a report gets too old between two ticks.
+            slot.lock_event(now, Event::Tick, None);
+            let What::Lock(lock) = &mut slot.known else {
+                return None;
+            };
+            let order = lock.sent.as_mut()?.order.take()?;
+            slot.lock_event(now, Event::Taken, None);
+            Some(order.turn())
+        })
     }
 
     /// Takes a driver's report in. `None`, and a state that such a device can't have, is unknown.
-    fn report(&self, name: &str, state: Option<State>, at: Instant) {
+    /// `at` is `None` for now, which only the hub knows once it is locked.
+    fn report(&self, name: &str, state: Option<State>, at: Option<Instant>) {
         // Not `duration_since`: that makes an old report look as if it came at the start.
-        let Some(at) = at.checked_duration_since(self.inner.start) else {
+        let at = at.map(|at| at.checked_duration_since(self.inner.start));
+        if at == Some(None) {
             return;
-        };
+        }
         self.with(|core, now| {
+            let at = at.flatten().unwrap_or(now);
             let Some(slot) = core.slot(name) else { return };
             let state = state
                 .filter(|state| state.kind() == slot.told.kind())
@@ -438,7 +470,7 @@ impl Hub {
         let now = self.inner.start.elapsed();
         // Before every event, not only on a tick: the first thing after a sleep can be a driver
         // that asks whether its order still counts.
-        core.forget_after_sleep(now);
+        core.forget_after_sleep(self.inner.start, now);
         let result = change(&mut core, now);
         for slot in &mut core.devices {
             let device = slot.device(now);
@@ -458,14 +490,20 @@ impl Hub {
 
 impl Core {
     /// The steady clock stops while the computer sleeps, so old reports look new. The wall clock
-    /// doesn't stop. Setting it forward looks the same, and costs little.
-    fn forget_after_sleep(&mut self, now: Duration) {
-        let steady = self.last.0.elapsed();
-        let wall = self.last.1.elapsed().unwrap_or_default();
-        self.last = (Instant::now(), SystemTime::now());
-        if wall.saturating_sub(steady) <= SLEPT {
+    /// doesn't stop. Setting it by more than [`SLEPT`] looks the same, forward or back. Then a door
+    /// that was known to be open is unknown until its next report, and a person's order to lock
+    /// isn't refused.
+    fn forget_after_sleep(&mut self, start: Instant, now: Duration) {
+        let (steady, wall) = (self.last.0.elapsed(), wall_clock(start));
+        let apart = match wall.duration_since(self.last.1) {
+            Ok(wall) => wall.abs_diff(steady),
+            Err(back) => back.duration() + steady,
+        };
+        self.last = (Instant::now(), wall);
+        if apart <= SLEPT {
             return;
         }
+        self.sleeps += 1;
         log(format_args!("the clock jumped: forgetting doors and locks"));
         for slot in &mut self.devices {
             if let What::Door(latest) = &mut slot.known {
@@ -480,6 +518,7 @@ impl Core {
     }
 
     fn morning_fans(&mut self, local: LocalTime) {
+        let sleeps = self.sleeps;
         let Some(rule) = &mut self.fans else { return };
         let off = rule.tick(local, |name| {
             let slot = self.devices.iter().find(|slot| *slot.name == *name)?;
@@ -500,7 +539,9 @@ impl Core {
                 on: Some(false),
                 speed: None,
             };
-            let _ = slot.jobs.try_send(Job::set(setting, answer));
+            let _ = slot
+                .jobs
+                .try_send(Job::Set(SetJob::new(setting, sleeps, answer)));
             tokio::spawn(async move {
                 if let Err(why) = wait(answered).await {
                     log(format_args!("morning-fans: {name} may still be on: {why}"));
@@ -536,7 +577,7 @@ impl Slot {
             match new.alert {
                 Some(Alert::Jammed) => log(format_args!("ALERT {name}: the bolt is jammed")),
                 Some(Alert::NotLocking) => log(format_args!(
-                    "ALERT {name}: auto-lock gave up, and it is still unlocked"
+                    "ALERT {name}: auto-lock gave up, and nobody saw it lock"
                 )),
                 None => log(format_args!("{name}: the alert is over")),
             }
@@ -563,19 +604,17 @@ impl Slot {
                             lock.door,
                         ));
                     }
-                    let withdrawn = Arc::new(AtomicBool::new(false));
                     lock.sent = Some(Sent {
-                        withdrawn: Arc::clone(&withdrawn),
+                        order: Some(order),
                         answer,
                     });
-                    // If the driver can't take it, the order isn't confirmed. The keeper sees that.
-                    let _ = self.jobs.try_send(Job::Bolt(BoltJob { order, withdrawn }));
+                    // When it is full, the driver comes for an order anyway, and gets this one.
+                    let _ = self.jobs.try_send(Job::Bolt(BoltJob(())));
                 }
                 Act::End(outcome) => {
                     let Some(sent) = lock.sent.take() else {
                         continue;
                     };
-                    sent.withdrawn.store(true, Ordering::SeqCst);
                     let who = match sent.answer {
                         Some(answer) => {
                             // An error only means that nobody waits any more.
@@ -626,6 +665,16 @@ async fn wait(answered: oneshot::Receiver<Result<(), SendError>>) -> Result<(), 
         // The driver dropped it.
         Ok(Err(_)) => Err(SendError::Failed),
         Err(_) => Err(SendError::NotConfirmed),
+    }
+}
+
+/// In tests it follows the pretend steady clock. Otherwise every step of that would look like a
+/// wall clock that was set back. So no test notices if the service stops asking the real one.
+fn wall_clock(start: Instant) -> SystemTime {
+    if cfg!(test) {
+        SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000) + start.elapsed()
+    } else {
+        SystemTime::now()
     }
 }
 
@@ -688,6 +737,7 @@ impl Front {
     pub async fn send(&self, name: &str, command: Command) -> Result<(), SendError> {
         let (answer, answered) = oneshot::channel();
         let ordinary = self.hub.with(|core, now| {
+            let sleeps = core.sleeps;
             let slot = core.slot(name).ok_or(SendError::NoSuchDevice)?;
             match self.caller.allow(slot.told.kind(), command) {
                 Ok(Allowed::Set(Setting::Light {
@@ -695,7 +745,8 @@ impl Front {
                     ..
                 })) if !slot.dimmable => Err(SendError::WrongKind),
                 Ok(Allowed::Set(setting)) => {
-                    let sent = slot.jobs.try_send(Job::set(setting, answer));
+                    let job = SetJob::new(setting, sleeps, answer);
+                    let sent = slot.jobs.try_send(Job::Set(job));
                     sent.map_err(|_| SendError::Failed)?;
                     Ok(true)
                 }
@@ -909,7 +960,7 @@ mod tests {
         let old = Instant::now();
         advance(Duration::from_secs(3600)).await;
         let mut house = House::new();
-        house.door.report_at(State::Door(Door::Closed), old);
+        house.door.report_at(State::Door(Door::Closed), Some(old));
         let front = house.hub.front("captain").unwrap();
         let door = front.device("sea-door").unwrap();
         assert_eq!(door.state, State::Door(Door::Unknown));
@@ -918,12 +969,24 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn an_order_is_worth_nothing_once_the_door_report_is_too_old() {
-        let mut house = House::new();
-        house.quiet_minutes(10).await;
-        let order = house.order().unwrap();
-        // The last report was a minute ago. It gets too old, and no tick comes in between.
-        advance(Duration::from_secs(4 * 60 + 1)).await;
-        assert_eq!(order.take(&house.bolt.link), None);
+        for (more, counts) in [(1, true), (3, false)] {
+            let mut house = House::new();
+            // The door's last report is 298 seconds old when auto-lock acts. The limit is 300.
+            for second in 0..600 {
+                if [0, 100, 200, 302].contains(&second) {
+                    house.door.report(State::Door(Door::Closed));
+                }
+                if second % 60 == 0 {
+                    house.bolt.link.report(State::Lock(Bolt::Unlocked));
+                }
+                advance(TICK).await;
+                house.hub.tick(NOON);
+            }
+            let order = house.order().unwrap();
+            // No tick comes in between.
+            advance(Duration::from_secs(more)).await;
+            assert_eq!(order.take(&house.bolt.link).is_some(), counts);
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -993,6 +1056,7 @@ mod tests {
         let order = house.order().unwrap();
         advance(TICK).await;
         assert_eq!(order.take(&house.bolt.link), Some(Turn::Lock));
+        advance(TICK).await;
         house.bolt.link.report(State::Lock(Bolt::Locked));
         assert_eq!(answer.await.unwrap(), Ok(()));
 
@@ -1011,7 +1075,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_person_is_never_told_that_a_failed_order_worked() {
-        let house = House::new();
+        let mut house = House::new();
         let front = house.hub.front("captain").unwrap();
         let unlock = || {
             let front = front.clone();
@@ -1020,6 +1084,7 @@ mod tests {
 
         let answer = unlock();
         tokio::task::yield_now().await;
+        house.order().unwrap().take(&house.bolt.link);
         advance(TICK).await;
         house.bolt.link.report(State::Lock(Bolt::Jammed));
         assert_eq!(answer.await.unwrap(), Err(SendError::Jammed));
@@ -1056,5 +1121,146 @@ mod tests {
             }
         }
         assert_eq!(bolt, Some(Bolt::Unlocked));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_sleep_of_seconds_is_noticed_and_so_is_a_clock_that_was_set_back() {
+        let (short, back) = (Duration::from_secs(5), Duration::from_secs(3600));
+        for slept in [true, false] {
+            let mut house = House::new();
+            house.quiet_minutes(10).await;
+            let order = house.order().unwrap();
+            // On the wall clock 5 seconds more have passed than on the steady one, or it woke up with
+            // a clock that is an hour behind.
+            if slept {
+                house.hub.core().last.1 -= short;
+            } else {
+                house.hub.core().last.1 += back;
+            }
+            assert_eq!(order.take(&house.bolt.link), None);
+        }
+    }
+
+    // Not with a paused clock: the time has to pass between the report and the look at it.
+    #[tokio::test]
+    async fn the_first_report_after_a_sleep_counts() {
+        let house = House::new();
+        house.hub.core().last.1 -= Duration::from_secs(3600);
+        house.door.report(State::Door(Door::Open));
+        let front = house.hub.front("captain").unwrap();
+        let door = front.device("sea-door").unwrap();
+        assert_eq!(door.state, State::Door(Door::Open));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unlock_isnt_done_by_what_the_lock_said_while_auto_lock_was_locking() {
+        for end in [Bolt::Locked, Bolt::Jammed] {
+            let mut house = House::new();
+            house.quiet_minutes(10).await;
+            let auto_lock = house.order().unwrap();
+            assert_eq!(auto_lock.take(&house.bolt.link), Some(Turn::Lock));
+            // The bolt is moving. Now somebody unlocks.
+            advance(Duration::from_millis(300)).await;
+            let front = house.hub.front("captain").unwrap();
+            let unlock = Command::Turn(Turn::Unlock);
+            let answer = tokio::spawn(async move { front.send("sea-bolt", unlock).await });
+            tokio::task::yield_now().await;
+            // What the lock says until the driver takes that order is about the first one.
+            for state in [Bolt::Unlocked, end] {
+                advance(Duration::from_millis(600)).await;
+                house.bolt.link.report(State::Lock(state));
+            }
+            tokio::task::yield_now().await;
+            assert!(!answer.is_finished());
+            let order = house.order().unwrap();
+            assert_eq!(order.take(&house.bolt.link), Some(Turn::Unlock));
+            advance(Duration::from_millis(1500)).await;
+            house.bolt.link.report(State::Lock(Bolt::Unlocked));
+            assert_eq!(answer.await.unwrap(), Ok(()));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_driver_that_was_busy_gets_only_the_newest_order() {
+        let mut house = House::new();
+        let turns = [Turn::Unlock, Turn::Lock].into_iter().cycle();
+        let mut waiting = Vec::new();
+        // One more than the driver's queue holds.
+        for turn in turns.take(WAITING_ORDERS + 1) {
+            let front = house.hub.front("captain").unwrap();
+            let asked = async move { front.send("sea-bolt", Command::Turn(turn)).await };
+            waiting.push(tokio::spawn(asked));
+            tokio::task::yield_now().await;
+        }
+        let mut taken = Vec::new();
+        while let Some(order) = house.order() {
+            taken.extend(order.take(&house.bolt.link));
+        }
+        assert_eq!(taken, [Turn::Unlock]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_ordinary_order_is_over_after_its_time_or_a_sleep() {
+        const PLUG: &str = r#"
+            listen = "127.0.0.1:0"
+            devices = [{ name = "sea-plug", kind = "plug" }]
+            callers = [{ name = "captain", may = ["read", "control"] }]
+        "#;
+        for (waits, sleeps, counts) in [(9, 0, true), (11, 0, false), (1, 3600, false)] {
+            let (hub, drivers) = Hub::new(Settings::parse(PLUG).unwrap());
+            let mut plug = drivers.into_iter().next().unwrap();
+            let front = hub.front("captain").unwrap();
+            let on = Command::Set(Setting::Plug { on: true });
+            let _waiting = tokio::spawn(async move { front.send("sea-plug", on).await });
+            tokio::task::yield_now().await;
+            advance(Duration::from_secs(waits)).await;
+            hub.core().last.1 -= Duration::from_secs(sleeps);
+            let Ok(Job::Set(job)) = plug.jobs.try_recv() else {
+                panic!("no order")
+            };
+            assert_eq!(job.take(&plug.link).is_some(), counts, "{waits} {sleeps}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn each_lock_follows_its_own_door_and_gets_three_tries() {
+        const TWO: &str = r#"
+            listen = "127.0.0.1:0"
+            devices = [
+                { name = "sea-door", kind = "door", silent_after_minutes = 5 },
+                { name = "sea-bolt", kind = "lock", door = "sea-door", silent_after_minutes = 5 },
+                { name = "hill-door", kind = "door", silent_after_minutes = 5 },
+                { name = "hill-bolt", kind = "lock", door = "hill-door", silent_after_minutes = 5 },
+            ]
+            auto_lock = [
+                { lock = "sea-bolt", delay_minutes = 10 },
+                { lock = "hill-bolt", delay_minutes = 10 },
+            ]
+            callers = [{ name = "captain", may = ["read", "lock"] }]
+        "#;
+        let (hub, drivers) = Hub::new(Settings::parse(TWO).unwrap());
+        let [sea_door, mut sea_bolt, hill_door, mut hill_bolt] = drivers.try_into().ok().unwrap();
+        let mut orders = 0;
+        for second in 0..60 * 60 {
+            if second % 60 == 0 {
+                sea_door.link.report(State::Door(Door::Closed));
+                hill_door.link.report(State::Door(Door::Open));
+                // The lock never does what it is told.
+                sea_bolt.link.report(State::Lock(Bolt::Unlocked));
+                hill_bolt.link.report(State::Lock(Bolt::Unlocked));
+            }
+            advance(TICK).await;
+            hub.tick(NOON);
+            if let Ok(Job::Bolt(order)) = sea_bolt.jobs.try_recv() {
+                assert_eq!(order.take(&sea_bolt.link), Some(Turn::Lock));
+                orders += 1;
+            }
+            assert!(hill_bolt.jobs.try_recv().is_err(), "its door is open");
+        }
+        assert_eq!(orders, 3);
+        let front = hub.front("captain").unwrap();
+        let alert = |name| front.device(name).unwrap().alert;
+        assert_eq!(alert("sea-bolt"), Some(Alert::NotLocking));
+        assert_eq!(alert("hill-bolt"), None);
     }
 }

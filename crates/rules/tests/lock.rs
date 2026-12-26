@@ -64,11 +64,13 @@ enum Step {
     /// A report stamped in the future.
     FutureDoor,
     Person(Turn),
+    /// The driver takes the order on its way.
+    Taken,
     ClockBack(u64),
     Forget,
 }
 
-const STEPS: [Step; 21] = [
+const STEPS: [Step; 23] = [
     Step::Wait(1),
     Step::Door(Door::Closed, 0),
     Step::Bolt(Bolt::Unlocked, 0),
@@ -79,12 +81,14 @@ const STEPS: [Step; 21] = [
     Step::Bolt(Bolt::Unknown, 0),
     Step::Person(Turn::Lock),
     Step::Person(Turn::Unlock),
+    Step::Taken,
     // Rarer: late, odd, and time that jumps.
     Step::Door(Door::Closed, 1),
     Step::Door(Door::Closed, 3),
     Step::Door(Door::Open, 1),
     Step::Bolt(Bolt::Unlocked, 2),
     Step::Bolt(Bolt::Locked, 1),
+    Step::Bolt(Bolt::Jammed, 1),
     Step::FutureDoor,
     Step::Wait(3),
     Step::Stall(1),
@@ -126,6 +130,10 @@ impl<T: Copy + PartialEq> Diary<T> {
             .max_by_key(|heard| heard.at) // the last one, if two are equally new
             .filter(|heard| heard.at <= now && now - heard.at <= self.max_age)
             .map(|heard| heard.value)
+    }
+
+    fn newest(&self) -> u64 {
+        self.heard.iter().map(|heard| heard.at).max().unwrap_or(0)
     }
 
     fn now(&self, now: u64) -> Option<T> {
@@ -170,6 +178,7 @@ struct Order {
     turn: Turn,
     by_rule: bool,
     given: u64,
+    taken: Option<u64>,
 }
 
 #[derive(Clone)]
@@ -183,6 +192,8 @@ struct Witness {
     on_its_way: Option<Order>,
     rule_orders: u8,
     jammed: bool,
+    /// When the bolt was last locked or the door open: a jam from before that is over.
+    good_at: u64,
     touched: u64,
 }
 
@@ -207,6 +218,7 @@ impl Witness {
             on_its_way: None,
             rule_orders: 0,
             jammed: false,
+            good_at: START,
             touched: START,
         }
     }
@@ -214,6 +226,7 @@ impl Witness {
     fn start_over(&mut self) {
         self.door = Diary::new(DOOR_MAX_AGE, self.now);
         self.bolt = Diary::new(BOLT_MAX_AGE, self.now);
+        self.good_at = self.good_at.min(self.now);
     }
 
     /// Does one step with the keeper and checks every promise.
@@ -250,6 +263,7 @@ impl Witness {
             }
             Step::Bolt(value, age) => {
                 self.bolt.hear(self.now, self.now - age, value);
+                self.jammed |= value == Bolt::Jammed && self.now - age >= self.good_at;
                 Event::Bolt(Report {
                     value,
                     at: seconds(self.now - age),
@@ -262,6 +276,7 @@ impl Witness {
                     at: seconds(self.now + 5),
                 })
             }
+            Step::Taken => Event::Taken,
             Step::Person(turn) => {
                 asked = Some(turn);
                 self.touched = self.now;
@@ -280,6 +295,12 @@ impl Witness {
         if bolt == Bolt::Locked || door == Door::Open {
             self.rule_orders = 0;
             self.jammed = false;
+            if bolt == Bolt::Locked {
+                self.good_at = self.good_at.max(self.bolt.newest());
+            }
+            if door == Door::Open {
+                self.good_at = self.good_at.max(self.door.newest());
+            }
         }
         self.jammed |= bolt == Bolt::Jammed;
 
@@ -295,6 +316,7 @@ impl Witness {
                         turn: order.turn(),
                         by_rule,
                         given: self.now,
+                        taken: None,
                     });
                     if by_rule {
                         seen.rule_orders += 1;
@@ -323,6 +345,9 @@ impl Witness {
         if asked.is_some() {
             return Err("a person got no answer".into());
         }
+        if let (Step::Taken, Some(order)) = (step, &mut self.on_its_way) {
+            order.taken.get_or_insert(self.now);
+        }
         // An order that can still move the bolt must be safe now, not only when it was given.
         if let Some(order) = self.on_its_way {
             let answer = self.answer(order);
@@ -342,13 +367,31 @@ impl Witness {
         if self.jammed && keeper.alert() != Some(Alert::Jammed) {
             return Err("a jam without an alert".into());
         }
+        if self.rule_orders >= TRIES && self.on_its_way.is_none() && keeper.alert().is_none() {
+            return Err("the last try is over, and nobody is told".into());
+        }
+        // A false alert is soon ignored, and one about a jam stops auto-lock.
+        let trying = self.on_its_way.is_some_and(|order| order.by_rule);
+        match keeper.alert() {
+            Some(Alert::Jammed) if !self.jammed => return Err("a jam that isn't".into()),
+            Some(Alert::NotLocking) if trying || self.rule_orders < TRIES => {
+                return Err("it gave up too early".into());
+            }
+            _ => {}
+        }
+        // Doing nothing would keep all the other promises.
+        let may_try = self.on_its_way.is_none() && self.rule_orders < TRIES;
+        if may_try && self.check_rule(Turn::Lock).is_ok() {
+            return Err("it should have locked".into());
+        }
         seen.gave_up += u64::from(keeper.alert() == Some(Alert::NotLocking));
         Ok(())
     }
 
     /// What the lock says about this order. What it said before a person's order is no answer.
     fn answer(&self, order: Order) -> Bolt {
-        if order.by_rule || self.bolt.news_since(order.given) {
+        let about_it = |taken| self.bolt.news_since(taken);
+        if order.by_rule || order.taken.is_some_and(about_it) {
             self.bolt.now(self.now).unwrap_or_default()
         } else {
             Bolt::Unknown
@@ -614,6 +657,7 @@ fn every_limit_holds_to_the_millisecond() {
             keeper.step(at(0), Event::Person(lock())),
             [Act::Move(lock())]
         );
+        assert_eq!(keeper.step(at(1), Event::Taken), []);
         let acts = keeper.step(at(ms), bolt(Bolt::Locked, ms));
         assert_eq!(acts, [Act::End(outcome)]);
     }

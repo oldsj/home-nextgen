@@ -45,11 +45,9 @@ type Error = Box<dyn std::error::Error>;
 /// When the code is there already, or a file can't be written.
 pub fn create(apple: &Apple) -> Result<String, Error> {
     let code_file = &apple.setup_code_file;
-    // An empty one is what a full disk or a power cut left of the first try.
-    if fs::symlink_metadata(code_file).is_ok_and(|it| it.is_file() && it.len() == 0) {
-        fs::remove_file(code_file)?;
-    }
-    if code_file.try_exists()? {
+    // What a full disk or a power cut left of the first try.
+    let is_empty = || fs::symlink_metadata(code_file).is_ok_and(|it| it.is_file() && it.len() == 0);
+    if code_file.try_exists()? && !is_empty() {
         return Err(format!("{}: it is there already", code_file.display()).into());
     }
     for file in [&apple.state_file, code_file] {
@@ -66,6 +64,9 @@ pub fn create(apple: &Apple) -> Result<String, Error> {
         Err(error) => return Err(format!("{}: {error}", apple.state_file.display()).into()),
     }
     let code = random_code()?;
+    if is_empty() {
+        fs::remove_file(code_file)?;
+    }
     let mut file = homekit::create_beside(&apple.state_file, code_file)?;
     writeln!(file, "{code}")?;
     file.sync_all()?;

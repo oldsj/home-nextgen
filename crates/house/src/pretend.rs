@@ -161,20 +161,21 @@ impl Thing {
         self.dawdle().await;
         let fails = self.random(100) < u64::from(self.fails_percent);
         match job {
-            Job::Set {
-                setting, answer, ..
-            } => {
+            Job::Set(job) => {
+                let Some(order) = job.take(&self.link) else {
+                    return;
+                };
                 let result = if !self.connected {
                     Err(SendError::Offline)
                 } else if fails {
                     Err(SendError::Failed)
                 } else {
-                    self.set(setting);
+                    self.set(order.setting);
                     self.report();
                     Ok(())
                 };
                 // An error only means that nobody waits any more.
-                let _ = answer.send(result);
+                let _ = order.answer.send(result);
             }
             Job::Bolt(job) if self.connected && !fails => self.turn(job).await,
             // The lock never heard it. The hub notices that nothing happens.

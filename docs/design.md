@@ -61,7 +61,7 @@ Not there yet: the direction of a fan, its breeze mode, separate up and down lig
 
 - An open or unknown door means no order, and stops one on its way. A sensor that is silent for too long is unknown.
 - After a restart nothing is known, and the delay starts again. So it does after a gap in the reports, a clock that jumps, or a person's order.
-- After three orders in a row that didn't lock, or a jam, it stops and raises an alert.
+- After three orders in a row that didn't lock, or a jam, it stops and raises an alert. A restart gives it three new tries.
 - No rule can unlock. Only a caller with that permission can make such an order.
 
 **People.** Someone may lock while the door is unknown, so that a dead sensor battery can't stop them locking up at night. They can't lock while the door is known to be open. Unlocking is never refused because of the door. Apple Home doesn't say whether a person or one of its own automations asked, so it always counts as a person.
@@ -104,8 +104,18 @@ In this order, each with the owner's yes:
 
 What the lock still needs:
 
-- **A proof of the few rules that matter,** not only tests: no rule ever unlocks, no rule locks while the door is open or unknown, and auto-lock stops after three orders that didn't lock. `crates/rules` is small and has no dependencies, so a prover can check it for every case.
-- **Its answers have to belong to the right order.** What it says counts from the moment an order is given, not from the moment its driver takes it. So if one movement jams, the next person's order ends as "jammed" too, without having been tried.
+- **A proof of the few rules that matter,** not only tests. `crates/rules` is small and has no dependencies, so a prover can check it for every case:
+  1. An unlock comes only from a person's order to unlock, and once.
+  2. A rule orders only after the whole delay with the door known to be closed and the bolt known to be unlocked, and no person's order in it.
+  3. A rule's order lives only while the door is known to be closed. A person's order to lock never lives while it is known to be open.
+  4. There is at most one order. Each ends once, before the next one, and at the latest with the first event after its time is up.
+  5. A person hears "done" or "jammed" only because of something the lock said after its driver took that order.
+  6. After three orders of a rule, or a jam from after the bolt was last locked or the door open, there is no other until the bolt is locked or the door open. There is an alert at once for a jam, and for the three as soon as the last is over and no other order is on its way. Otherwise there is none.
+  7. When 2 holds, no late report said otherwise, no other order is on its way and there are tries left, the order does come. Doing nothing would keep all the other promises.
+
+  The rest is the hub's part, and that is tested, not proven: who asked, the time stamps, a sleep, the right door, the number of tries, and that a driver gets a live order once and one that has ended never.
+- **Drivers that keep their side.** What a lock's driver says after it took an order counts as the answer. So it finishes one movement before it takes the next order, and says nothing about the bolt while it moves. Then it always says where the bolt is, even if that is nothing new, with the hub's time and not the lock's own. Otherwise somebody hears "jammed" about an old jam, or "not confirmed" about a door that did open.
+- **Door reports that are new, and come when they are needed.** An old "open" that keeps coming back would hold auto-lock off for good, without an alert. And after a sleep, or a clock that was set, the hub has to be able to ask: until the sensor speaks again, the door is unknown, and a person can lock it while it is open.
 - **Two door reports with the same time.** The last to arrive wins, so "closed" can beat an "open" that is really newer. A driver that passes on a device's own rough times would need "open" to win.
 - **An alert when the bolt goes out while the door opens.** The person who gave the order hears about it, but nobody else does.
 - **A silent door sensor in Apple Home**, and HomeKit apart from the rules. See [homekit.md](homekit.md).
