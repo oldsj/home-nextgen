@@ -19,11 +19,12 @@ hyper-util = { version = "0.1.22", default-features = false, features = ["tokio"
 jiff = { version = "1", default-features = false, features = ["std", "tzdb-bundle-always", "tzdb-zoneinfo"] }
 log = "0.4"
 rules = { version = "0.1.0", path = "../rules" }
+rustix = { version = "1.1.6", default-features = false, features = ["process", "std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = { version = "0.11.3", default-features = false }
 subtle = { version = "2.6.1", default-features = false }
-tokio = { version = "1", default-features = false, features = ["rt", "net", "time", "sync", "macros"] }
+tokio = { version = "1", default-features = false, features = ["rt", "net", "time", "sync", "macros", "process", "io-util"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws-lc-rs", "tls12"] }
 toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
 webpki-roots = "1.0.12"

@@ -2,11 +2,13 @@
 
 use std::io::{self, ErrorKind};
 use std::net::IpAddr;
+use std::time::Duration;
 
 use mdns_sd::{IfKind, ServiceDaemon, ServiceInfo};
+use serde::{Deserialize, Serialize};
 
 /// What the network may know about the bridge.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Announcement {
     /// Unique, for people.
     pub name: String,
@@ -44,41 +46,41 @@ pub trait Announce: Send + Sync + 'static {
 pub struct Mdns(ServiceDaemon);
 
 impl Mdns {
-    /// Only this machine hears it.
-    pub fn loopback() -> Result<Self, mdns_sd::Error> {
-        Self::on(IfKind::LoopbackV4)
-    }
-
     /// Everything on this interface's network hears it, for example on `eth0`. `address` is where the bridge
     /// listens. It fails unless this interface is up and has it right now: otherwise the bridge would be on
     /// another network than the one that was named, or nobody would hear the announcement.
     pub fn interface(name: &str, address: IpAddr) -> io::Result<Self> {
-        check(name, address)?;
-        Self::on(IfKind::Name(name.to_owned())).map_err(io::Error::other)
-    }
-
-    fn on(only: IfKind) -> Result<Self, mdns_sd::Error> {
-        let daemon = ServiceDaemon::new()?;
-        daemon.disable_interface(IfKind::All)?;
-        daemon.enable_interface(only)?;
+        Self::check(name, address)?;
+        let daemon = ServiceDaemon::new().map_err(io::Error::other)?;
+        let only = daemon.disable_interface(IfKind::All);
+        only.and_then(|()| daemon.enable_interface(IfKind::Name(name.to_owned())))
+            .map_err(io::Error::other)?;
         Ok(Self(daemon))
     }
-}
 
-/// Whether an announcement on this interface is heard, and leads to this address. mDNS leaves out an interface
-/// that isn't up when it starts, and those that go to one other computer, such as a VPN.
-fn check(name: &str, address: IpAddr) -> io::Result<()> {
-    let ready = if_addrs::get_if_addrs()?.iter().any(|interface| {
-        interface.name == name
-            && interface.ip() == address
-            && interface.is_oper_up()
-            && !interface.is_p2p()
-    });
-    if ready {
-        return Ok(());
+    /// Whether an announcement on this interface would be heard, and lead to this address. mDNS leaves out an
+    /// interface that isn't up when it starts, and those that go to one other computer, such as a VPN.
+    pub fn check(name: &str, address: IpAddr) -> io::Result<()> {
+        let ready = if_addrs::get_if_addrs()?.iter().any(|interface| {
+            interface.name == name
+                && interface.ip() == address
+                && interface.is_oper_up()
+                && !interface.is_p2p()
+        });
+        if ready {
+            return Ok(());
+        }
+        let why = format!("the network interface {name} isn't up with the address {address}");
+        Err(io::Error::new(ErrorKind::AddrNotAvailable, why))
     }
-    let why = format!("the network interface {name} isn't up with the address {address}");
-    Err(io::Error::new(ErrorKind::AddrNotAvailable, why))
+
+    /// Says goodbye, and waits until that is out, but never long. Without it the network remembers the bridge for
+    /// a while.
+    pub fn end(self) {
+        if let Ok(done) = self.0.shutdown() {
+            let _ = done.recv_timeout(Duration::from_secs(1));
+        }
+    }
 }
 
 impl Announce for Mdns {
@@ -122,9 +124,9 @@ mod tests {
     #[test]
     fn the_named_network_must_have_the_address() {
         // What this computer calls itself: Linux or a Mac.
-        let on = |address: Ipv4Addr| ["lo", "lo0"].map(|name| check(name, address.into()));
+        let on = |address: Ipv4Addr| ["lo", "lo0"].map(|name| Mdns::check(name, address.into()));
         assert!(on(Ipv4Addr::LOCALHOST).iter().any(Result::is_ok));
         assert!(on(Ipv4Addr::new(192, 0, 2, 7)).iter().all(Result::is_err));
-        assert!(check("no-such-network", Ipv4Addr::LOCALHOST.into()).is_err());
+        assert!(Mdns::check("no-such-network", Ipv4Addr::LOCALHOST.into()).is_err());
     }
 }

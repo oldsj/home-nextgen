@@ -2,7 +2,10 @@
 
 #![allow(clippy::panic, clippy::unwrap_used)]
 
+use std::io::Write as _;
 use std::net::SocketAddr;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use house::keys::{KeyHash, new_key};
 use house::{Hub, Settings, http};
@@ -283,4 +286,39 @@ fn others_reach_the_bridge_only_on_purpose_and_never_a_lock() {
     ] {
         assert!(!reach(listen, &[plug, door, lock]), "{listen}");
     }
+}
+
+/// Only this computer hears it.
+#[test]
+fn the_announcer_has_little_memory_and_ends_with_the_service() {
+    let network = if cfg!(target_os = "linux") {
+        "lo"
+    } else {
+        "lo0"
+    };
+    let mut announcer = Command::new(env!("CARGO_BIN_EXE_house"))
+        .args(["announce", network])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let bridge = r#"{"name":"Tide Cottage","address":"127.0.0.1","port":7118,
+        "device_id":"02:00:00:00:00:07","config_number":1,"paired":false}"#;
+    let mut to = announcer.stdin.take().unwrap();
+    writeln!(to, "{}", bridge.replace('\n', "")).unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(announcer.try_wait().unwrap().is_none());
+    if cfg!(target_os = "linux") {
+        let limits = std::fs::read_to_string(format!("/proc/{}/limits", announcer.id())).unwrap();
+        let data = limits
+            .lines()
+            .find(|line| line.starts_with("Max data size"));
+        assert!(data.unwrap().contains(" 33554432 "), "{data:?}");
+    }
+    drop(to);
+    let asked = Instant::now();
+    while announcer.try_wait().unwrap().is_none() {
+        assert!(asked.elapsed() < Duration::from_secs(5), "it doesn't end");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(announcer.wait().unwrap().success());
 }

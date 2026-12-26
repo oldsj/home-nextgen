@@ -9,7 +9,7 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use house::keys::{KeyHash, new_key};
-use house::{Hub, Settings, apple, http, warnings};
+use house::{Hub, Settings, announcer, apple, http, warnings};
 use tokio::net::TcpListener;
 
 fn main() -> ExitCode {
@@ -21,6 +21,8 @@ fn main() -> ExitCode {
         ["new-bridge", path] => new_bridge(path),
         ["forget-controllers", path] => forget_controllers(path),
         ["test-warnings", path] => test_warnings(path),
+        // Only the service itself starts this: see `announcer`.
+        ["announce", network] => announcer::announce(network).map_err(Into::into),
         _ => Err(
             "usage: house run SETTINGS | house new-key | house new-bridge SETTINGS | \
                   house forget-controllers SETTINGS | house test-warnings SETTINGS"

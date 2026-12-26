@@ -29,6 +29,7 @@ Memory is resident memory on 64-bit ARM Linux in a container (`experiments/homek
 - The cryptography comes from maintained crates (RustCrypto and dalek). The one part that is ours is SRP, the exchange that proves someone knows the setup code: about 100 lines on top of a big-number crate.
 - A lock takes only timed orders, so one that got stuck on its way can't open the door later.
 - What isn't known is an error for whoever asks, and Apple Home then says that the device doesn't respond.
+- The announcement on the network runs as a process of its own (`crates/house/src/announcer.rs`). It is the only part that listens to everybody before they have shown who they are. It knows nothing but what it announces, goes behind the rules in the queue for the processor, and on Linux it gets 32 MB of memory at most. When it ends, it is started again, and the rules don't notice.
 - Only its own computer can use it, unless the settings name a network (`announce_on`). Then it listens at the computer's address on that network, and announces itself there and nowhere else. The settings are refused when Apple Home would see anything but lights and fans there. The computer needs a fixed address: after a change the service has to be started again. The made-up house doesn't use this.
 
 Limits we know of:
@@ -53,5 +54,5 @@ Before a real door or lock, all of these:
 4. A way to tell Apple Home that a door sensor or a lock has gone silent.
 5. Pairing that is only open for a few minutes, when the owner asks for it.
 6. A removed controller loses its access at once, even when that can't be saved.
-7. HomeKit apart from the rules, so that trouble in one can't stop the other. When HomeKit can't start, such as with a broken state file or no network, the rules already go on without it. A slow disk can still hold them up.
+7. HomeKit apart from the rules, so that trouble in one can't stop the other. The announcement already is. When HomeKit can't start, such as with a broken state file or no network, the rules already go on without it. A slow disk can still hold them up.
 8. A list of who is paired.

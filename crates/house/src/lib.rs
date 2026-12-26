@@ -16,6 +16,7 @@
 use std::fmt;
 use std::sync::LazyLock;
 
+pub mod announcer;
 pub mod apple;
 mod bond;
 pub mod http;
