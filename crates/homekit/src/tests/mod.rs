@@ -62,6 +62,8 @@ enum Mood {
     Refuses(Refusal),
     Hangs,
     Panics,
+    /// It takes a while, and then it works.
+    Slow(Duration),
 }
 
 /// The pretend devices.
@@ -84,6 +86,10 @@ impl Toys {
             None => Ok(()),
             Some(Mood::Refuses(why)) => Err(why),
             Some(Mood::Hangs) => std::future::pending().await,
+            Some(Mood::Slow(wait)) => {
+                tokio::time::sleep(wait).await;
+                Ok(())
+            }
             Some(Mood::Panics) => panic!("a bug in the caller's code, on purpose"),
         }
     }

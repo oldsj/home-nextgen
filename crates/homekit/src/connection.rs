@@ -468,11 +468,11 @@ async fn write<D: Devices>(
         pid,
     } = serde_json::from_slice(body).ok()?;
     // A timed write counts once, and only in time.
+    let mut until = None;
     let in_time = pid.map(|pid| {
-        session
-            .prepared
-            .take()
-            .is_some_and(|prepared| prepared.pid == pid && Instant::now() <= prepared.until)
+        let prepared = session.prepared.take();
+        until = prepared.as_ref().map(|prepared| prepared.until);
+        prepared.is_some_and(|prepared| prepared.pid == pid && Instant::now() <= prepared.until)
     });
     let mut statuses = Vec::with_capacity(characteristics.len());
     let mut states: BTreeMap<u64, Vec<(usize, Place, State)>> = BTreeMap::new();
@@ -493,12 +493,13 @@ async fn write<D: Devices>(
         statuses.push(status.err().unwrap_or(0));
     }
 
-    for (index, place, state, result) in write_all(shared, states).await {
+    for (index, place, state, result) in write_all(shared, &session.controller, until, states).await
+    {
         if let Some(followed) = session.following.get_mut(&place) {
             followed.told = result.is_ok().then_some(state);
         }
         if let Some(status) = statuses.get_mut(index) {
-            *status = result.err().map_or(0, Refusal::status);
+            *status = result.err().unwrap_or(0);
         }
     }
 
@@ -554,31 +555,43 @@ fn check_write<D: Devices>(
     Ok(state)
 }
 
-/// All accessories at once, but each one's own writes in order.
+/// All accessories at once, but each one's own writes in order. One that had to wait for others isn't begun
+/// any more when that took too long, or when its sender was removed meanwhile: it could move a bolt minutes
+/// later. `until` is when the time of a timed write is up.
 async fn write_all<D: Devices>(
     shared: &Arc<Shared<D>>,
+    by: &Pairing,
+    until: Option<Instant>,
     states: BTreeMap<u64, Vec<(usize, Place, State)>>,
-) -> Vec<(usize, Place, State, Result<(), Refusal>)> {
+) -> Vec<(usize, Place, State, Result<(), i32>)> {
     // Unless they answer. This also covers a bug that ends a task.
-    let silent = Err(Refusal::Unreachable);
+    let silent = Err(Refusal::Unreachable.status());
     let mut results: Vec<_> = states
         .values()
         .flatten()
         .map(|&(at, place, state)| (at, place, state, silent))
         .collect();
     let mut writes = JoinSet::new();
+    let latest = Instant::now() + shared.limits.device;
     for (accessory, states) in states {
-        let shared = Arc::clone(shared);
+        let (shared, by) = (Arc::clone(shared), by.clone());
         writes.spawn(async move {
             let mut done = Vec::new();
             for (index, _, state) in states {
-                let write = shared.devices.write(accessory, state);
-                done.push((
-                    index,
-                    timeout(shared.limits.device, write)
+                let now = Instant::now();
+                let result = if !shared.access.knows(&by) {
+                    Err(NOT_ALLOWED)
+                } else if until.is_some_and(|until| now > until) {
+                    Err(INVALID)
+                } else if now > latest {
+                    Err(Refusal::Busy.status())
+                } else {
+                    timeout(shared.limits.device, shared.devices.write(accessory, state))
                         .await
-                        .unwrap_or(Err(Refusal::TimedOut)),
-                ));
+                        .unwrap_or(Err(Refusal::TimedOut))
+                        .map_err(Refusal::status)
+                };
+                done.push((index, result));
             }
             done
         });
