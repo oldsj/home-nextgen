@@ -17,10 +17,11 @@ use rules::{Setting, State, Turn};
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::time::{Instant, MissedTickBehavior, interval, timeout};
 
+use crate::bond;
 use crate::keys::KeyHash;
 use crate::log;
 use crate::pretend::{self, Pretend};
-use crate::settings::{Known, Role, Settings};
+use crate::settings::{BadSettings, Known, Role, Settings};
 
 /// How often time is looked at.
 const TICK: Duration = Duration::from_secs(1);
@@ -91,7 +92,12 @@ pub(crate) type Answer = oneshot::Sender<Result<(), SendError>>;
 
 /// What a driver gets to do.
 pub(crate) enum Job {
-    Set(Setting, Answer),
+    Set {
+        setting: Setting,
+        /// When nobody waits for the answer any more. An order that hasn't left by then is over.
+        until: Instant,
+        answer: Answer,
+    },
     Bolt(BoltJob),
 }
 
@@ -99,6 +105,17 @@ pub(crate) enum Job {
 pub(crate) struct BoltJob {
     order: BoltOrder,
     withdrawn: Arc<AtomicBool>,
+}
+
+impl Job {
+    fn set(setting: Setting, answer: Answer) -> Self {
+        let until = Instant::now() + ANSWER_WITHIN;
+        Self::Set {
+            setting,
+            until,
+            answer,
+        }
+    }
 }
 
 impl BoltJob {
@@ -144,6 +161,8 @@ impl Link {
 pub(crate) struct Driver {
     pub link: Link,
     pub kind: Kind,
+    /// Only for a light.
+    pub dimmable: bool,
     pub jobs: mpsc::Receiver<Job>,
     pub world: mpsc::Receiver<Pretend>,
 }
@@ -177,6 +196,8 @@ struct Slot {
     jobs: mpsc::Sender<Job>,
     world: mpsc::Sender<Pretend>,
     known: What,
+    /// `false`: a light that can't dim.
+    dimmable: bool,
     /// What the front ends were told last.
     told: Device,
 }
@@ -202,15 +223,36 @@ struct Sent {
 }
 
 impl Hub {
-    /// Starts the house with its pretend devices. Call it inside a Tokio runtime, and then keep
-    /// [`Hub::run`] going.
-    #[must_use]
-    pub fn start(settings: Settings) -> Self {
-        let (hub, drivers) = Self::new(settings);
+    /// Starts the house. A device that no Bond runs is a pretend one. Call it inside a Tokio
+    /// runtime, and then keep [`Hub::run`] going.
+    ///
+    /// # Errors
+    /// When the file with a Bond's token is missing or wrong. Then nothing has started.
+    pub fn start(settings: Settings) -> Result<Self, BadSettings> {
+        Self::start_at(settings, bond::PACE)
+    }
+
+    pub(crate) fn start_at(mut settings: Settings, pace: bond::Pace) -> Result<Self, BadSettings> {
+        let bonds: Vec<_> = std::mem::take(&mut settings.bonds)
+            .into_iter()
+            .map(|bond| Ok((bond::read_token(&bond)?, bond)))
+            .collect::<Result<_, _>>()?;
+        let (hub, mut drivers) = Self::new(settings);
+        for (token, bond) in bonds {
+            let mut take = |name: &Option<Arc<str>>| {
+                let name = name.as_deref()?;
+                let at = drivers
+                    .iter()
+                    .position(|driver| driver.link.name() == name)?;
+                Some(drivers.swap_remove(at))
+            };
+            let (fan, light) = (take(&bond.fan), take(&bond.light));
+            tokio::spawn(bond::run(bond, token, fan, light, pace));
+        }
         for driver in drivers {
             tokio::spawn(pretend::run(driver));
         }
-        hub
+        Ok(hub)
     }
 
     /// The house, and the drivers' ends of its devices.
@@ -221,7 +263,13 @@ impl Hub {
             let (jobs, jobs_end) = mpsc::channel(WAITING_ORDERS);
             let (world, world_end) = mpsc::channel(WAITING_ORDERS);
             let kind = device.role.kind();
-            ends.push((device.name.clone(), kind, jobs_end, world_end));
+            ends.push((
+                device.name.clone(),
+                kind,
+                device.dimmable,
+                jobs_end,
+                world_end,
+            ));
             slots.push(Slot {
                 told: Device {
                     name: device.name.clone(),
@@ -231,6 +279,7 @@ impl Hub {
                 name: device.name,
                 jobs,
                 world,
+                dimmable: device.dimmable,
                 known: match device.role {
                     Role::Ordinary(kind) => What::Ordinary(State::unknown(kind)),
                     Role::Door { max_age } => What::Door(Latest::new(max_age, Duration::ZERO)),
@@ -257,12 +306,13 @@ impl Hub {
         };
         let drivers = ends
             .into_iter()
-            .map(|(name, kind, jobs, world)| Driver {
+            .map(|(name, kind, dimmable, jobs, world)| Driver {
                 link: Link {
                     hub: hub.clone(),
                     name,
                 },
                 kind,
+                dimmable,
                 jobs,
                 world,
             })
@@ -438,7 +488,7 @@ impl Core {
                 on: Some(false),
                 speed: None,
             };
-            let _ = slot.jobs.try_send(Job::Set(setting, answer));
+            let _ = slot.jobs.try_send(Job::set(setting, answer));
             tokio::spawn(async move {
                 if let Err(why) = wait(answered).await {
                     log(format_args!("morning-fans: {name} may still be on: {why}"));
@@ -628,8 +678,12 @@ impl Front {
         let ordinary = self.hub.with(|core, now| {
             let slot = core.slot(name).ok_or(SendError::NoSuchDevice)?;
             match self.caller.allow(slot.told.kind(), command) {
+                Ok(Allowed::Set(Setting::Light {
+                    brightness: Some(_),
+                    ..
+                })) if !slot.dimmable => Err(SendError::WrongKind),
                 Ok(Allowed::Set(setting)) => {
-                    let sent = slot.jobs.try_send(Job::Set(setting, answer));
+                    let sent = slot.jobs.try_send(Job::set(setting, answer));
                     sent.map_err(|_| SendError::Failed)?;
                     Ok(true)
                 }

@@ -3,7 +3,7 @@
 //!
 //! ```no_run
 //! # async fn example(settings: house::Settings) -> Option<()> {
-//! let hub = house::Hub::start(settings);
+//! let hub = house::Hub::start(settings).ok()?;
 //! let front = hub.front("homekit")?;
 //! let mut changes = front.changes();
 //! loop {
@@ -17,6 +17,7 @@ use std::fmt;
 use std::io::Write as _;
 
 pub mod apple;
+mod bond;
 pub mod http;
 mod hub;
 pub mod keys;

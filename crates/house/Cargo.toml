@@ -13,7 +13,7 @@ workspace = true
 getrandom = "0.4.4"
 homekit = { version = "0.1.0", path = "../homekit" }
 http-body-util = "0.1.5"
-hyper = { version = "1", default-features = false, features = ["http1", "server"] }
+hyper = { version = "1", default-features = false, features = ["client", "http1", "server"] }
 hyper-util = { version = "0.1.22", default-features = false, features = ["tokio"] }
 jiff = { version = "1", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
 log = "0.4"

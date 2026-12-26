@@ -2,7 +2,7 @@
 
 A small service that runs the parts of a home that must always work: lights, fans, plugs, a door lock, and the few rules they follow. People use it through Apple Home.
 
-**Today it only knows pretend devices, in a made-up house (`examples/tide-cottage.toml`).** It listens on its own computer and announces nothing.
+**Today it runs a made-up house (`examples/tide-cottage.toml`) with pretend devices.** It listens on its own computer and announces nothing. There is one driver for real devices, for ceiling fans on a Bond, and so far it has only been tried with a pretend Bond.
 
 ## What it must do
 
@@ -31,7 +31,27 @@ Cameras, thermostats, cars, solar panels and calendars should end at one of the 
 
 All reports, orders and ticks go through one place, the hub in `crates/house`, one at a time. The HTTP API and Apple Home both use the hub as a named caller, so neither has a way around the permissions.
 
-Drivers for real devices don't exist yet. They would sit where the pretend ones do.
+A device is a pretend one unless the settings say that a Bond runs it. Both kinds of driver sit in the same place, behind the hub.
+
+## Fans on a Bond
+
+The driver (`crates/house/src/bond.rs`) speaks Bond's [Local API](https://docs-local.appbond.com) to one address from the settings, with nothing in the cloud. It never searches for a Bond. One Bond can be two of our devices, a fan and its light. They share one task that sends one request at a time.
+
+**What is known.** The Bond's own answer to "how are you" is the only source of state.
+
+- We ask every 30 seconds, after every order, and when the Bond pushes a change (over UDP, which Bond calls beta). A push only makes us ask. So a lost one costs at most half a minute, and a forged one can't change what we believe.
+- When a Bond is silent for 4 seconds, can't be reached, or refuses the token, its fan and light are unknown, and we try again every 5 seconds. An answer that makes no sense, such as speed 9 of 6, is unknown too.
+- An order drops a question that is still open, so an answer from before the order can't undo what came of it.
+
+**Orders** go out once and are never repeated by themselves. Whoever asked hears "done" only when the Bond says so and its state agrees. "Not connected" means that nothing was sent, and "not confirmed" that it may have arrived. An order that waited more than 10 seconds behind others isn't sent any more. The morning rule doesn't try again either: if the Bond is silent then, the fan stays on and the log says so.
+
+**Speed and brightness.** A fan has a few speeds and Apple Home has percent. 40% on a fan with 6 speeds is speed 3, and it stays 40 in Apple Home until the fan is at another speed. A Bond can't take a speed without turning the fan on. So for a fan that is off we keep the speed and use it the next time it is turned on from here. The same goes for the brightness of a light. A restart forgets it.
+
+**`trust_state = false`: a Bond may only believe.** For a fan with a one-way remote, the Bond doesn't hear the fan. It reports what it last sent, so if somebody used the wall switch or the old remote, its state is wrong and we can't tell. `trust_state` is a setting in the Bond for such a fan when one button is both on and off. With `false`, the usual value, the Bond sends the button even when it believes there is nothing to do. With `true` it does nothing then. We don't read or change it. A fan with the Bond built in should know its own state, but only a real one can show that.
+
+**The token** opens everything on that Bond, and Bond's API is plain HTTP. Anybody who can read the traffic on the home network can read the token. The settings refuse an address on the internet, redirects aren't followed, and the token is in a file of its own that only its owner may read.
+
+Not there yet: the direction of a fan, its breeze mode, separate up and down lights, a Bond that runs several fans, and a fan with only one speed.
 
 ## The rules
 
@@ -77,7 +97,7 @@ One thing would be worth it: **an alert when the house goes quiet**, because a s
 
 In this order, each with the owner's yes:
 
-1. Fans or lights only, for a few weeks, beside whatever runs them now. Each thing moves only when it has proven itself here, and the old way keeps running until then. Real drivers, a real iPhone and home hub, and the announcement on the network.
+1. Fans or lights only, for a few weeks, beside whatever runs them now. Each thing moves only when it has proven itself here, and the old way keeps running until then. A real Bond, a real iPhone and home hub, and the announcement on the network.
 2. A backup of the HomeKit state file, and a tested restore. Without it the whole home has to be set up again.
 3. The lock last, after an independent review of the pairing code, those weeks without surprises, and the list below.
 

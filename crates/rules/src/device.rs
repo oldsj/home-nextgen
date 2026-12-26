@@ -39,7 +39,8 @@ pub struct Fan {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Light {
     pub on: bool,
-    pub brightness: Level,
+    /// `None`: this light can't dim.
+    pub brightness: Option<Level>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

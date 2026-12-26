@@ -1,4 +1,4 @@
-# Tide Cottage: a house that doesn't exist, with pretend devices.
+# Tide Cottage: a house that doesn't exist. Every device in it is a pretend one, unless a Bond runs it.
 #
 #   cargo run -p house -- new-bridge examples/tide-cottage.toml    once, for Apple Home
 #   cargo run -p house -- run examples/tide-cottage.toml
@@ -14,6 +14,8 @@ listen = "127.0.0.1:7117"
 #
 # Apple Home shows the ones with a `homekit_id`: 2 or more, and never the same number for another
 # device later, because it hangs rooms and scenes on it.
+#
+# A light can dim, unless it has `dimmable = false`. Then Apple Home shows no brightness.
 
 [[devices]]
 name = "gull-fan"
@@ -58,6 +60,25 @@ kind = "lock"
 homekit_id = 9
 door = "driftwood-door"
 silent_after_minutes = 5
+
+# --- Fans on a Bond, over its Local API. Without this, a fan or a light is a pretend one.
+#
+# The Bond app shows the token. It goes into a file of its own that only you can read (chmod 600),
+# never in here. `device` is what the Bond calls the fan: `GET /v2/devices` lists it. Give the Bond a
+# fixed address, because nothing here searches for it. A light on a Bond has to say in its own entry
+# whether it is `dimmable`.
+#
+# To try it, start a pretend Bond with
+#   cargo run -p house --example pretend-bond -- 7130 0123abcd made-up-token
+# and say `address = "127.0.0.1:7130"`. Only a pretend Bond needs a port.
+#
+# [[bonds]]
+# name = "gull-bond"
+# address = "192.0.2.10"
+# device = "0123abcd"
+# token_file = "data/gull-bond-token"
+# fan = "gull-fan"
+# light = "jellyfish-lamp"
 
 # --- Rules.
 

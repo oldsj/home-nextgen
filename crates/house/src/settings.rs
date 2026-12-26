@@ -3,7 +3,7 @@
 
 use std::collections::HashSet;
 use std::fmt;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -23,6 +23,7 @@ const TRIES: u8 = 3;
 pub struct Settings {
     pub listen: SocketAddr,
     pub(crate) devices: Vec<DeviceSettings>,
+    pub(crate) bonds: Vec<Bond>,
     pub(crate) callers: Vec<Known>,
     pub(crate) fans: Option<MorningFans>,
     /// Shows the house in Apple Home. See [`crate::apple`].
@@ -39,7 +40,29 @@ pub struct Apple {
     pub(crate) state_file: PathBuf,
     pub(crate) setup_code_file: PathBuf,
     /// The devices with a `homekit_id`.
-    pub(crate) shown: Vec<(u64, Arc<str>, Kind)>,
+    pub(crate) shown: Vec<Shown>,
+}
+
+/// A device in Apple Home.
+pub(crate) struct Shown {
+    pub id: u64,
+    pub name: Arc<str>,
+    pub kind: Kind,
+    pub dimmable: bool,
+    pub model: &'static str,
+}
+
+/// A Bond that runs a fan, its light or both, over its Local API.
+pub(crate) struct Bond {
+    pub name: Arc<str>,
+    /// Requests go here over TCP, and it pushes over UDP.
+    pub http: SocketAddrV4,
+    pub push: SocketAddrV4,
+    /// What the Bond calls the fan: hexadecimal digits, as they are in the settings.
+    pub device: String,
+    pub token_file: PathBuf,
+    pub fan: Option<Arc<str>>,
+    pub light: Option<Arc<str>>,
 }
 
 impl Apple {
@@ -53,6 +76,8 @@ impl Apple {
 pub(crate) struct DeviceSettings {
     pub name: Arc<str>,
     pub role: Role,
+    /// `false`: a light that can't dim.
+    pub dimmable: bool,
 }
 
 pub(crate) enum Role {
@@ -84,7 +109,7 @@ pub(crate) struct Known {
 
 /// Why the settings are refused.
 #[derive(Debug)]
-pub struct BadSettings(String);
+pub struct BadSettings(pub(crate) String);
 
 impl fmt::Display for BadSettings {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -103,6 +128,8 @@ fn bad<T>(why: impl Into<String>) -> Result<T, BadSettings> {
 struct File {
     listen: SocketAddr,
     devices: Vec<DeviceEntry>,
+    #[serde(default)]
+    bonds: Vec<BondEntry>,
     morning_fans: Option<MorningFansEntry>,
     #[serde(default)]
     auto_lock: Vec<AutoLockEntry>,
@@ -119,6 +146,18 @@ struct DeviceEntry {
     door: Option<String>,
     silent_after_minutes: Option<u64>,
     homekit_id: Option<u64>,
+    dimmable: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BondEntry {
+    name: String,
+    address: String,
+    device: String,
+    token_file: PathBuf,
+    fan: Option<String>,
+    light: Option<String>,
 }
 
 #[derive(Clone, Copy, Deserialize, PartialEq)]
@@ -237,6 +276,7 @@ impl Settings {
             return bad("listen: only an address of this computer, such as 127.0.0.1");
         }
         unique("device", file.devices.iter().map(|device| &device.name))?;
+        unique("bond", file.bonds.iter().map(|bond| &bond.name))?;
         unique("caller", file.callers.iter().map(|caller| &caller.name))?;
         unique(
             "auto_lock for",
@@ -253,6 +293,7 @@ impl Settings {
         let callers = callers(&file.callers)?;
         Ok(Self {
             listen: file.listen,
+            bonds: file.bonds()?,
             fans: file.morning_fans()?,
             apple: file.apple(&devices, &callers)?,
             devices,
@@ -317,10 +358,64 @@ impl File {
                 ));
             }
         };
+        if entry.dimmable.is_some() && entry.kind != KindEntry::Light {
+            return bad(format!("{name}: only a light has `dimmable`"));
+        }
         Ok(DeviceSettings {
             name: name.as_str().into(),
             role,
+            dimmable: entry.dimmable.unwrap_or(true),
         })
+    }
+
+    fn bonds(&self) -> Result<Vec<Bond>, BadSettings> {
+        let (mut addresses, mut run) = (HashSet::new(), HashSet::new());
+        let mut bonds = Vec::new();
+        for entry in &self.bonds {
+            let name = &entry.name;
+            let Some((http, push)) = bond_address(&entry.address) else {
+                return bad(format!(
+                    "{name}: `address` is a home network's IPv4 address, such as \"192.0.2.10\""
+                ));
+            };
+            if !addresses.insert(http) {
+                return bad(format!("{name}: another Bond has this address"));
+            }
+            let device = &entry.device;
+            let digits = device.bytes().all(|byte| byte.is_ascii_hexdigit());
+            if !(1..=16).contains(&device.len()) || !digits {
+                return bad(format!(
+                    "{name}: `device` is the Bond's own ID for the fan, 1 to 16 hexadecimal digits"
+                ));
+            }
+            if entry.fan.is_none() && entry.light.is_none() {
+                return bad(format!("{name}: it needs a `fan`, a `light` or both"));
+            }
+            if let Some(fan) = &entry.fan {
+                self.find(fan, KindEntry::Fan, name)?;
+            }
+            if let Some(light) = &entry.light
+                && self.find(light, KindEntry::Light, name)?.dimmable.is_none()
+            {
+                // Apple Home has to know before the Bond can say so.
+                return bad(format!("{light}: on a Bond, say whether it is `dimmable`"));
+            }
+            for device in entry.fan.iter().chain(&entry.light) {
+                if !run.insert(device) {
+                    return bad(format!("{device}: two Bonds run it"));
+                }
+            }
+            bonds.push(Bond {
+                name: name.as_str().into(),
+                http,
+                push,
+                device: device.clone(),
+                token_file: entry.token_file.clone(),
+                fan: entry.fan.as_deref().map(Arc::from),
+                light: entry.light.as_deref().map(Arc::from),
+            });
+        }
+        Ok(bonds)
     }
 
     fn apple(
@@ -331,7 +426,15 @@ impl File {
         let ids = self.devices.iter().zip(devices);
         let shown: Vec<_> = ids
             .filter_map(|(entry, device)| {
-                Some((entry.homekit_id?, device.name.clone(), device.role.kind()))
+                let mut run = self.bonds.iter().flat_map(|bond| [&bond.fan, &bond.light]);
+                let on_bond = run.any(|run| run.as_ref() == Some(&entry.name));
+                Some(Shown {
+                    id: entry.homekit_id?,
+                    name: device.name.clone(),
+                    kind: device.role.kind(),
+                    dimmable: device.dimmable,
+                    model: if on_bond { "Bond" } else { "Pretend" },
+                })
             })
             .collect();
         let Some(entry) = &self.homekit else {
@@ -349,8 +452,8 @@ impl File {
             Kind::Fan | Kind::Light | Kind::Plug => true,
             Kind::Door | Kind::Lock => false,
         };
-        let not_ready = shown.iter().find(|(_, _, kind)| !ready(*kind));
-        entry.check_reach(not_ready.map(|(_, name, _)| &**name))?;
+        let not_ready = shown.iter().find(|shown| !ready(shown.kind));
+        entry.check_reach(not_ready.map(|shown| &*shown.name))?;
         let caller = callers
             .iter()
             .find(|known| **known.caller.name() == *entry.caller);
@@ -358,7 +461,7 @@ impl File {
             return bad(format!("homekit: there is no caller {}", entry.caller));
         };
         let mut seen = HashSet::new();
-        for (id, name, kind) in &shown {
+        for Shown { id, name, kind, .. } in &shown {
             // 1 is the bridge itself.
             if *id < 2 || !seen.insert(id) {
                 return bad(format!("{name}: `homekit_id` is 2 or more, and used once"));
@@ -439,6 +542,20 @@ fn unique<'a>(what: &str, names: impl IntoIterator<Item = &'a String>) -> Result
         }
     }
     Ok(())
+}
+
+/// Where a Bond takes requests, and from where it pushes. With a port, which only the pretend Bond
+/// needs, that is the port of both.
+///
+/// The token goes there unencrypted, so an address on the internet is refused.
+fn bond_address(text: &str) -> Option<(SocketAddrV4, SocketAddrV4)> {
+    let (http, push) = match text.parse::<Ipv4Addr>() {
+        Ok(ip) => (SocketAddrV4::new(ip, 80), SocketAddrV4::new(ip, 30007)),
+        Err(_) => text.parse().ok().map(|address| (address, address))?,
+    };
+    let ip = http.ip();
+    let at_home = ip.is_private() || ip.is_loopback() || ip.is_documentation();
+    (at_home && http.port() != 0).then_some((http, push))
 }
 
 const fn minutes(minutes: u64) -> Duration {

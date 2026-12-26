@@ -140,7 +140,7 @@ async fn show(apple: &Apple, hub: &Hub) -> Result<Infallible, Error> {
         }
     }
     let code = read_code(code_file).map_err(|error| format!("{}: {error}", code_file.display()))?;
-    let bridge = info(apple.name.clone(), 1);
+    let bridge = info(apple.name.clone(), 1, "Bridge");
     let mut config = Config::new(bridge, code, apple.listen, &apple.state_file);
     if let Some(network) = &apple.announce_on {
         config = config.announce(Mdns::interface(network, apple.listen.ip())?);
@@ -148,10 +148,10 @@ async fn show(apple: &Apple, hub: &Hub) -> Result<Infallible, Error> {
     let accessories: Vec<Accessory> = apple
         .shown
         .iter()
-        .map(|(id, name, kind)| Accessory {
-            id: *id,
-            info: info(title(name), *id),
-            kind: accessory(*kind),
+        .map(|shown| Accessory {
+            id: shown.id,
+            info: info(title(&shown.name), shown.id, shown.model),
+            kind: accessory(shown.kind, shown.dimmable),
         })
         .collect();
 
@@ -172,11 +172,11 @@ async fn show(apple: &Apple, hub: &Hub) -> Result<Infallible, Error> {
     }
 }
 
-fn info(name: String, id: u64) -> Info {
+fn info(name: String, id: u64, model: &str) -> Info {
     Info {
         name,
         manufacturer: "home-nextgen".into(),
-        model: "Pretend".into(),
+        model: model.into(),
         serial: format!("house-{id}"),
         firmware: env!("CARGO_PKG_VERSION").into(),
     }
@@ -191,10 +191,10 @@ fn title(name: &str) -> String {
     title
 }
 
-const fn accessory(kind: Kind) -> homekit::Kind {
+const fn accessory(kind: Kind, dimmable: bool) -> homekit::Kind {
     match kind {
         Kind::Fan => homekit::Kind::Fan,
-        Kind::Light => homekit::Kind::Light { dimmable: true },
+        Kind::Light => homekit::Kind::Light { dimmable },
         Kind::Plug => homekit::Kind::Outlet,
         Kind::Door => homekit::Kind::ContactSensor,
         // An order that got stuck on its way must not open the door later.
@@ -207,10 +207,13 @@ const fn accessory(kind: Kind) -> homekit::Kind {
 fn states(state: State) -> Vec<Shown> {
     match state {
         State::Fan(Some(fan)) => vec![Shown::Active(fan.on), Shown::Speed(fan.speed.percent())],
-        State::Light(Some(light)) => vec![
-            Shown::On(light.on),
-            Shown::Brightness(light.brightness.percent()),
-        ],
+        State::Light(Some(light)) => {
+            let brightness = light.brightness.map(|level| level.percent());
+            let brightness = brightness.map(Shown::Brightness);
+            std::iter::once(Shown::On(light.on))
+                .chain(brightness)
+                .collect()
+        }
         State::Plug(Some(on)) => vec![Shown::On(on)],
         State::Door(Door::Open) => vec![Shown::Contact(Contact::Open)],
         State::Door(Door::Closed) => vec![Shown::Contact(Contact::Closed)],
@@ -318,7 +321,10 @@ impl House {
     /// `None`: no such caller.
     fn new(apple: &Apple, hub: &Hub) -> Option<(Self, mpsc::UnboundedReceiver<u64>)> {
         let (tell, told) = mpsc::unbounded_channel();
-        let names = apple.shown.iter().map(|(id, name, _)| (*id, name.clone()));
+        let names = apple
+            .shown
+            .iter()
+            .map(|shown| (shown.id, shown.name.clone()));
         let house = Self {
             front: hub.front(&apple.caller)?,
             names: names.collect(),
@@ -520,7 +526,7 @@ mod tests {
         ))
         .unwrap();
         let apple = settings.apple.take().unwrap();
-        let hub = Hub::start(settings);
+        let hub = Hub::start(settings).unwrap();
         let captain = hub.front("captain").unwrap();
         captain
             .pretend("sea-bolt", Pretend::FailsPercent(0))
@@ -568,7 +574,7 @@ mod tests {
     #[test]
     fn a_lock_only_takes_an_order_in_time() {
         // Without this, an order that got stuck on its way could open the door later.
-        let lock = accessory(Kind::Lock);
+        let lock = accessory(Kind::Lock, false);
         assert_eq!(lock, homekit::Kind::Lock { timed: true });
     }
 
