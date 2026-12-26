@@ -98,7 +98,8 @@ pub async fn serve(apple: Apple, hub: &Hub) -> Result<(), Error> {
     if !apple.listen.ip().is_loopback() {
         return Err("homekit: only an address of this computer".into());
     }
-    let front = hub.front(&apple.caller).ok_or("homekit: no such caller")?;
+    let (house, mut told) = House::new(&apple, hub).ok_or("homekit: no such caller")?;
+    let house = Arc::new(house);
     let code_file = &apple.setup_code_file;
     for file in [&apple.state_file, code_file] {
         // Only when it isn't there. Nobody should make a new bridge because something else is wrong.
@@ -124,15 +125,7 @@ pub async fn serve(apple: Apple, hub: &Hub) -> Result<(), Error> {
         })
         .collect();
 
-    let mut changes = front.changes();
-    let (tell, mut told) = mpsc::unbounded_channel();
-    let names = apple.shown.iter().map(|(id, name, _)| (*id, name.clone()));
-    let house = Arc::new(House {
-        names: names.collect(),
-        front,
-        wanted: Arc::default(),
-        tell,
-    });
+    let mut changes = house.front.changes();
     let bridge = Bridge::start(config, &accessories, Arc::clone(&house))
         .await
         .map_err(|error| format!("homekit: {error}"))?;
@@ -290,6 +283,20 @@ impl Wanted {
 }
 
 impl House {
+    /// The house as the caller in the settings sees it, and what to tell Apple Home about.
+    /// `None`: no such caller.
+    fn new(apple: &Apple, hub: &Hub) -> Option<(Self, mpsc::UnboundedReceiver<u64>)> {
+        let (tell, told) = mpsc::unbounded_channel();
+        let names = apple.shown.iter().map(|(id, name, _)| (*id, name.clone()));
+        let house = Self {
+            front: hub.front(&apple.caller)?,
+            names: names.collect(),
+            wanted: Arc::default(),
+            tell,
+        };
+        Some((house, told))
+    }
+
     fn device(&self, id: u64) -> Option<Device> {
         self.front.device(self.names.get(&id)?)
     }
@@ -428,8 +435,8 @@ mod tests {
     const HOUSE: &str = r#"
         listen = "127.0.0.1:0"
         devices = [
-            { name = "sea-door", kind = "door", silent_after_minutes = 5 },
-            { name = "sea-bolt", kind = "lock", door = "sea-door", silent_after_minutes = 5 },
+            { name = "sea-door", kind = "door", silent_after_minutes = 5, homekit_id = 2 },
+            { name = "sea-bolt", kind = "lock", door = "sea-door", silent_after_minutes = 5, homekit_id = 3 },
         ]
         callers = [
             { name = "homekit", may = ["read", "lock"] },
@@ -470,25 +477,31 @@ mod tests {
 
     /// Apple Home as this caller, one that listens, and the captain.
     fn house(caller: &str) -> (House, Listener, Front) {
-        let hub = Hub::start(Settings::parse(HOUSE).unwrap());
-        let (captain, front) = (hub.front("captain").unwrap(), hub.front(caller).unwrap());
+        let mut settings = Settings::parse(&format!(
+            r#"{HOUSE}
+            [homekit]
+            caller = "{caller}"
+            name = "Tide Cottage"
+            listen = "127.0.0.1:0"
+            state_file = "bridge.json"
+            setup_code_file = "setup-code"
+            "#
+        ))
+        .unwrap();
+        let apple = settings.apple.take().unwrap();
+        let hub = Hub::start(settings);
+        let captain = hub.front("captain").unwrap();
         captain
             .pretend("sea-bolt", Pretend::FailsPercent(0))
             .unwrap();
-        // Without this, an order that nobody confirms would never end.
-        tokio::spawn(async move { hub.run().await });
-        let (tell, told) = mpsc::unbounded_channel();
+        let (house, told) = House::new(&apple, &hub).unwrap();
         let listener = Listener {
-            changes: front.changes(),
+            changes: house.front.changes(),
             told,
             shows: HashMap::new(),
         };
-        let house = House {
-            front,
-            names: [(DOOR, "sea-door".into()), (BOLT, "sea-bolt".into())].into(),
-            wanted: Arc::default(),
-            tell,
-        };
+        // Without this, an order that nobody confirms would never end.
+        tokio::spawn(async move { hub.run().await });
         (house, listener, captain)
     }
 
