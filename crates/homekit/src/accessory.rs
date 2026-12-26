@@ -50,7 +50,7 @@ pub enum Kind {
     Lock {
         /// Only take a new target when it comes within the time its sender gave, so that a request that got
         /// stuck can't open the door later. Say `true` for a real lock: Apple's own example lock does, and
-        /// Apple's controllers then do it by themselves. Home Assistant's can't, and gets an error.
+        /// Apple's controllers then do it by themselves. Some other controllers can't, and get an error.
         timed: bool,
     },
 }
