@@ -47,6 +47,8 @@ Each caller has its own key and its own list: read, control, lock, unlock. Nothi
 
 We speak HomeKit's own protocol, with our own small server in Rust. [homekit.md](homekit.md) has the comparison, the numbers and what isn't proven yet.
 
+Apple Home has no word for a door that nobody hears from. Whoever asks gets an error, but nothing can be sent to who only listens, so there the last known state stays until it asks again. For the bolt there is a word, and it is sent.
+
 ## The cloud: nothing for now
 
 Lights and the lock never depend on it. If something goes there later, these rules hold:
