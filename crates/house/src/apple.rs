@@ -340,7 +340,14 @@ impl Devices for House {
         let (front, name, tell) = (self.front.clone(), name.clone(), self.tell.clone());
         let Shown::LockTarget(target) = state else {
             // In a task of its own, because Apple Home may stop waiting.
-            let sent = tokio::spawn(async move { front.send(&name, command).await });
+            let sent = tokio::spawn(async move {
+                let result = front.send(&name, command).await;
+                if result.is_err() {
+                    // It may show what somebody asked for.
+                    let _ = tell.send(id);
+                }
+                result
+            });
             return sent
                 .await
                 .unwrap_or(Err(SendError::Failed))
