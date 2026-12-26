@@ -1,0 +1,93 @@
+//! Who may do what, for every possible list of permissions.
+
+use rules::{Allowed, Caller, Command, Denied, Kind, Level, Permission, Setting, Turn};
+
+const PERMISSIONS: [Permission; 5] = [
+    Permission::Read,
+    Permission::Control,
+    Permission::Lock,
+    Permission::Unlock,
+    Permission::Pretend,
+];
+const KINDS: [Kind; 5] = [Kind::Fan, Kind::Light, Kind::Plug, Kind::Door, Kind::Lock];
+
+fn commands() -> [Command; 5] {
+    [
+        Command::Set(Setting::Fan {
+            on: Some(true),
+            speed: Level::new(40),
+        }),
+        Command::Set(Setting::Light {
+            on: None,
+            brightness: Level::new(1),
+        }),
+        Command::Set(Setting::Plug { on: false }),
+        Command::Turn(Turn::Lock),
+        Command::Turn(Turn::Unlock),
+    ]
+}
+
+#[test]
+fn every_list_of_permissions_allows_only_what_it_says() {
+    for bits in 0..1_u8 << PERMISSIONS.len() {
+        let may: Vec<Permission> = PERMISSIONS
+            .into_iter()
+            .enumerate()
+            .filter_map(|(bit, permission)| (bits & (1 << bit) != 0).then_some(permission))
+            .collect();
+        let caller = Caller::new("somebody", &may);
+        let has = |permission| may.contains(&permission);
+
+        for kind in KINDS {
+            let lock = kind == Kind::Lock;
+            assert_eq!(
+                caller.sees(kind),
+                has(Permission::Read) && (!lock || has(Permission::Lock)),
+                "{may:?} sees {kind:?}"
+            );
+            for command in commands() {
+                let answer = caller.allow(kind, command);
+                let context = format!("{may:?}: {command:?} for {kind:?} gave {answer:?}");
+                match &answer {
+                    Ok(Allowed::Set(setting)) => {
+                        assert!(has(Permission::Control) && !lock, "{context}");
+                        assert_eq!(command, Command::Set(*setting), "{context}");
+                        assert_eq!(setting.kind(), kind, "{context}");
+                    }
+                    Ok(Allowed::Bolt(order)) => {
+                        assert!(lock && has(Permission::Lock), "{context}");
+                        assert_eq!(command, Command::Turn(order.turn()), "{context}");
+                        if order.turn() == Turn::Unlock {
+                            assert!(has(Permission::Unlock), "{context}");
+                        }
+                    }
+                    Err(Denied::Unseen) => assert!(!caller.reaches(kind), "{context}"),
+                    // Both of these tell the caller that the device exists.
+                    Err(Denied::Forbidden | Denied::WrongKind) => {
+                        assert!(caller.reaches(kind), "{context}");
+                    }
+                }
+                if lock && !has(Permission::Lock) {
+                    assert_eq!(answer, Err(Denied::Unseen), "{context}");
+                }
+                if may.is_empty() {
+                    assert_eq!(answer, Err(Denied::Unseen), "{context}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn the_right_permissions_are_enough() {
+    let everything = Caller::new("captain", &PERMISSIONS);
+    for (kind, command) in [
+        (Kind::Fan, commands()[0]),
+        (Kind::Light, commands()[1]),
+        (Kind::Plug, commands()[2]),
+        (Kind::Lock, commands()[3]),
+        (Kind::Lock, commands()[4]),
+    ] {
+        assert!(everything.allow(kind, command).is_ok(), "{command:?}");
+    }
+}

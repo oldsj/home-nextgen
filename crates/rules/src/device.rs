@@ -1,0 +1,139 @@
+//! Devices, their state, and what can be asked of them.
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Fan,
+    Light,
+    Plug,
+    /// A sensor that says whether a door is open. It can't be controlled.
+    Door,
+    Lock,
+}
+
+/// A speed or a brightness, from 1 to 100. Zero is not a level: that is `on: false`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Level(u8);
+
+impl Level {
+    #[must_use]
+    pub const fn new(percent: u8) -> Option<Self> {
+        if percent >= 1 && percent <= 100 {
+            Some(Self(percent))
+        } else {
+            None
+        }
+    }
+
+    #[must_use]
+    pub const fn percent(self) -> u8 {
+        self.0
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Fan {
+    pub on: bool,
+    pub speed: Level,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Light {
+    pub on: bool,
+    pub brightness: Level,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Door {
+    Open,
+    Closed,
+    #[default]
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Bolt {
+    Locked,
+    Unlocked,
+    Jammed,
+    #[default]
+    Unknown,
+}
+
+/// What is known about a device. `None` is unknown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum State {
+    Fan(Option<Fan>),
+    Light(Option<Light>),
+    Plug(Option<bool>),
+    Door(Door),
+    Lock(Bolt),
+}
+
+impl State {
+    #[must_use]
+    pub const fn unknown(kind: Kind) -> Self {
+        match kind {
+            Kind::Fan => Self::Fan(None),
+            Kind::Light => Self::Light(None),
+            Kind::Plug => Self::Plug(None),
+            Kind::Door => Self::Door(Door::Unknown),
+            Kind::Lock => Self::Lock(Bolt::Unknown),
+        }
+    }
+
+    #[must_use]
+    pub const fn kind(self) -> Kind {
+        match self {
+            Self::Fan(_) => Kind::Fan,
+            Self::Light(_) => Kind::Light,
+            Self::Plug(_) => Kind::Plug,
+            Self::Door(_) => Kind::Door,
+            Self::Lock(_) => Kind::Lock,
+        }
+    }
+
+    #[must_use]
+    pub fn is_unknown(self) -> bool {
+        self == Self::unknown(self.kind())
+    }
+}
+
+/// A change to an ordinary device. `None` leaves that part as it is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Setting {
+    Fan {
+        on: Option<bool>,
+        speed: Option<Level>,
+    },
+    Light {
+        on: Option<bool>,
+        brightness: Option<Level>,
+    },
+    Plug {
+        on: bool,
+    },
+}
+
+impl Setting {
+    #[must_use]
+    pub const fn kind(self) -> Kind {
+        match self {
+            Self::Fan { .. } => Kind::Fan,
+            Self::Light { .. } => Kind::Light,
+            Self::Plug { .. } => Kind::Plug,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Turn {
+    Lock,
+    Unlock,
+}
+
+/// What a caller asks for. It does nothing by itself: see [`crate::Caller::allow`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Command {
+    Set(Setting),
+    Turn(Turn),
+}
