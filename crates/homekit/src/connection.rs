@@ -70,17 +70,19 @@ struct Session {
     incoming: Direction,
     outgoing: Direction,
     plain: Vec<u8>,
-    following: BTreeMap<Place, Followed>,
+    known: BTreeMap<Place, Known>,
     prepared: Option<Prepared>,
     _seat: OwnedSemaphorePermit,
 }
 
-/// Something the controller wants to hear about.
-struct Followed {
+/// Something the controller has read, or wants to hear about.
+struct Known {
     /// The last change it was told, or that it didn't need to hear.
     seen: u64,
     /// What it thinks the value is. It isn't told its own change.
     told: Option<State>,
+    /// It wants to hear about it. When that comes after a read, a change in between still counts.
+    follows: bool,
 }
 
 /// A timed write that may come.
@@ -118,9 +120,18 @@ impl Session {
             incoming: Direction::from_controller(secret.as_bytes())?,
             outgoing: Direction::to_controller(secret.as_bytes())?,
             plain: Vec::new(),
-            following: BTreeMap::new(),
+            known: BTreeMap::new(),
             prepared: None,
             _seat: seat,
+        })
+    }
+
+    /// `now` is the last change there was, for something it hears of for the first time.
+    fn known(&mut self, place: Place, now: u64) -> &mut Known {
+        self.known.entry(place).or_insert(Known {
+            seen: now,
+            told: None,
+            follows: false,
         })
     }
 }
@@ -159,6 +170,9 @@ impl<D: Devices> Connection<D> {
         let mut chunk = [0; 2048];
         loop {
             while let Some(request) = self.next_request()? {
+                if self.session.is_none() {
+                    self.shared.wait_for_turn().await;
+                }
                 let (response, session) = self.answer(request).await?;
                 self.send(response.encode()).await?;
                 // Not before its answer, which isn't encrypted yet.
@@ -227,12 +241,13 @@ impl<D: Devices> Connection<D> {
         let mut events = Vec::new();
         {
             let latest = self.shared.news.latest();
-            for (place, followed) in &mut session.following {
+            let following = session.known.iter_mut().filter(|(_, known)| known.follows);
+            for (place, known) in following {
                 if let Some((count, state)) = latest.get(place)
-                    && *count > followed.seen
+                    && *count > known.seen
                 {
-                    followed.seen = *count;
-                    if followed.told.replace(*state) != Some(*state) {
+                    known.seen = *count;
+                    if known.told.replace(*state) != Some(*state) {
                         events.push(
                             json!({ "aid": place.0, "iid": place.1, "value": state.to_json() }),
                         );
@@ -311,12 +326,15 @@ impl<D: Devices> Connection<D> {
             return Ok((Response::empty("400 Bad Request"), None));
         };
         let session = verified.map(|verified| {
-            let seat = Arc::clone(&self.shared.seats)
-                .try_acquire_owned()
-                .map_err(|_| {
-                    log::warn!("too many HomeKit sessions");
-                    Refused
-                })?;
+            let seats = &self.shared.seats;
+            // A guest can't take the last quarter: an admin needs a seat to throw the guest out.
+            let kept = self.shared.limits.sessions / 4;
+            let full = !verified.controller.admin && seats.available_permits() <= kept;
+            let seat = Arc::clone(seats).try_acquire_owned().ok();
+            let seat = seat.filter(|_| !full).ok_or_else(|| {
+                log::warn!("too many HomeKit sessions");
+                Refused
+            })?;
             self.shared.no_stranger(self.id);
             Session::new(verified, seat)
         });
@@ -394,7 +412,8 @@ async fn read<D: Devices>(
                 json.insert("type".into(), found.kind().into());
             }
             if wants("ev") {
-                json.insert("ev".into(), session.following.contains_key(place).into());
+                let follows = session.known.get(place).is_some_and(|known| known.follows);
+                json.insert("ev".into(), follows.into());
             }
         }
         list.push(Value::Object(json));
@@ -415,6 +434,7 @@ async fn read_all<D: Devices>(
 ) -> Vec<Result<Value, i32>> {
     let mut results = Vec::with_capacity(places.len());
     let mut reads = JoinSet::new();
+    let now = shared.news.count();
     for (index, place) in places.iter().copied().enumerate() {
         results.push(match shared.database.find(place) {
             None => Err(NOT_FOUND),
@@ -423,6 +443,13 @@ async fn read_all<D: Devices>(
                 Source::Identify => Err(WRITE_ONLY),
                 Source::Fixed(value) => Ok(value.clone()),
                 Source::Live(property) => {
+                    // Unless it answers, the controller shows an error from here on, not what it was told
+                    // before. So it must hear the next change, even back to the same value.
+                    let known = session.known(place, now);
+                    known.told = None;
+                    if !known.follows {
+                        known.seen = now;
+                    }
                     let (shared, property) = (Arc::clone(shared), *property);
                     reads.spawn(async move {
                         let read = shared.devices.read(place.0, property);
@@ -448,8 +475,8 @@ async fn read_all<D: Devices>(
         let Ok((index, place, state)) = done else {
             continue;
         };
-        if let (Ok(state), Some(followed)) = (state, session.following.get_mut(&place)) {
-            followed.told = Some(state);
+        if let (Ok(state), Some(known)) = (state, session.known.get_mut(&place)) {
+            known.told = Some(state);
         }
         if let Some(result) = results.get_mut(index) {
             *result = state.map(State::to_json).map_err(Refusal::status);
@@ -468,11 +495,11 @@ async fn write<D: Devices>(
         pid,
     } = serde_json::from_slice(body).ok()?;
     // A timed write counts once, and only in time.
+    let mut until = None;
     let in_time = pid.map(|pid| {
-        session
-            .prepared
-            .take()
-            .is_some_and(|prepared| prepared.pid == pid && Instant::now() <= prepared.until)
+        let prepared = session.prepared.take();
+        until = prepared.as_ref().map(|prepared| prepared.until);
+        prepared.is_some_and(|prepared| prepared.pid == pid && Instant::now() <= prepared.until)
     });
     let mut statuses = Vec::with_capacity(characteristics.len());
     let mut states: BTreeMap<u64, Vec<(usize, Place, State)>> = BTreeMap::new();
@@ -493,12 +520,12 @@ async fn write<D: Devices>(
         statuses.push(status.err().unwrap_or(0));
     }
 
-    for (index, place, state, result) in write_all(shared, states).await {
-        if let Some(followed) = session.following.get_mut(&place) {
-            followed.told = result.is_ok().then_some(state);
-        }
+    let now = shared.news.count();
+    let results = write_all(shared, &session.controller, until, states).await;
+    for (index, place, state, result) in results {
+        session.known(place, now).told = result.is_ok().then_some(state);
         if let Some(status) = statuses.get_mut(index) {
-            *status = result.err().map_or(0, Refusal::status);
+            *status = result.err().unwrap_or(0);
         }
     }
 
@@ -526,6 +553,8 @@ fn check_write<D: Devices>(
     let place = (wanted.aid, wanted.iid);
     let found = shared.database.find(place).ok_or(NOT_FOUND)?;
     let state = match (&wanted.value, &found.source) {
+        // It asks for nothing, or for null. "Done" would be a lie.
+        (None, _) if wanted.ev.is_none() => return Err(INVALID),
         (None, _) => None,
         (Some(_), _) if !found.may("pw") => return Err(READ_ONLY),
         (Some(_), _) if found.may("tw") && !timed => return Err(INVALID),
@@ -541,44 +570,55 @@ fn check_write<D: Devices>(
     match wanted.ev {
         Some(true) if !found.may("ev") => return Err(NO_EVENTS),
         Some(true) => {
-            session.following.entry(place).or_insert(Followed {
-                seen: shared.news.count(),
-                told: None,
-            });
+            session.known(place, shared.news.count()).follows = true;
         }
         Some(false) => {
-            session.following.remove(&place);
+            if let Some(known) = session.known.get_mut(&place) {
+                known.follows = false;
+            }
         }
         None => {}
     }
     Ok(state)
 }
 
-/// All accessories at once, but each one's own writes in order.
+/// All accessories at once, but each one's own writes in order. One that had to wait for others isn't begun
+/// any more when that took too long, or when its sender was removed meanwhile: it could move a bolt minutes
+/// later. `until` is when the time of a timed write is up.
 async fn write_all<D: Devices>(
     shared: &Arc<Shared<D>>,
+    by: &Pairing,
+    until: Option<Instant>,
     states: BTreeMap<u64, Vec<(usize, Place, State)>>,
-) -> Vec<(usize, Place, State, Result<(), Refusal>)> {
+) -> Vec<(usize, Place, State, Result<(), i32>)> {
     // Unless they answer. This also covers a bug that ends a task.
-    let silent = Err(Refusal::Unreachable);
+    let silent = Err(Refusal::Unreachable.status());
     let mut results: Vec<_> = states
         .values()
         .flatten()
         .map(|&(at, place, state)| (at, place, state, silent))
         .collect();
     let mut writes = JoinSet::new();
+    let latest = Instant::now() + shared.limits.device;
     for (accessory, states) in states {
-        let shared = Arc::clone(shared);
+        let (shared, by) = (Arc::clone(shared), by.clone());
         writes.spawn(async move {
             let mut done = Vec::new();
             for (index, _, state) in states {
-                let write = shared.devices.write(accessory, state);
-                done.push((
-                    index,
-                    timeout(shared.limits.device, write)
+                let now = Instant::now();
+                let result = if !shared.access.knows(&by) {
+                    Err(NOT_ALLOWED)
+                } else if until.is_some_and(|until| now > until) {
+                    Err(INVALID)
+                } else if now > latest {
+                    Err(Refusal::Busy.status())
+                } else {
+                    timeout(shared.limits.device, shared.devices.write(accessory, state))
                         .await
-                        .unwrap_or(Err(Refusal::TimedOut)),
-                ));
+                        .unwrap_or(Err(Refusal::TimedOut))
+                        .map_err(Refusal::status)
+                };
+                done.push((index, result));
             }
             done
         });

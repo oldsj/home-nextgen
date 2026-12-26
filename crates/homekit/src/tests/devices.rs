@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use tokio::time::{sleep, timeout};
 
 use super::{CODE, DOOR, FAN, LIGHT, LOCK, Mood, Rig, controller::Person};
-use crate::{Contact, LockState, LockTarget, Refusal, State};
+use crate::{Contact, LockState, LockTarget, Property, Refusal, State};
 
 const LIGHT_ON: (u64, u64) = (LIGHT, 11);
 const LOCK_TARGET: (u64, u64) = (LOCK, 62);
@@ -164,6 +164,136 @@ async fn a_late_or_repeated_request_doesnt_open_the_lock() {
     );
 }
 
+/// The one that matters most: a lock nobody knows about must never look locked.
+#[test]
+fn every_state_has_its_own_number() {
+    let numbers = [
+        (State::Lock(LockState::Unlocked), 0),
+        (State::Lock(LockState::Locked), 1),
+        (State::Lock(LockState::Jammed), 2),
+        (State::Lock(LockState::Unknown), 3),
+        (State::LockTarget(LockTarget::Unlocked), 0),
+        (State::LockTarget(LockTarget::Locked), 1),
+        (State::Contact(Contact::Closed), 0),
+        (State::Contact(Contact::Open), 1),
+    ];
+    for (state, number) in numbers {
+        assert_eq!(state.to_json(), json!(number), "{state:?}");
+    }
+    for (value, target) in [
+        (json!(0), LockTarget::Unlocked),
+        (json!(1), LockTarget::Locked),
+        (json!(false), LockTarget::Unlocked),
+        (json!(true), LockTarget::Locked),
+    ] {
+        let state = State::from_json(Property::LockTarget, &value);
+        assert_eq!(state, Some(State::LockTarget(target)));
+    }
+}
+
+/// Controllers read everything first and then say what they follow. The door may open in between.
+#[tokio::test]
+async fn a_change_between_reading_and_following_isnt_lost() {
+    let rig = Rig::new().await;
+    let owner = rig.let_in("owner", true);
+    let mut line = rig.session(&owner).await;
+    rig.bridge.changed(LIGHT, State::On(true)).unwrap(); // old news by the time it reads
+    line.get("/accessories").await;
+    let open = State::Contact(Contact::Open);
+    rig.bridge.changed(DOOR, open).unwrap();
+    assert_eq!(line.get("/characteristics?id=3.21").await.0, 200);
+    assert!(line.events.is_empty(), "it doesn't follow anything yet");
+    let follow = json!({ "characteristics": [
+        { "aid": LIGHT, "iid": 11, "ev": true }, { "aid": DOOR, "iid": 51, "ev": true },
+    ] });
+    assert_eq!(line.json("PUT", "/characteristics", &follow).await.0, 204);
+    let door = json!({ "characteristics": [{ "aid": DOOR, "iid": 51, "value": 1 }] });
+    assert_eq!(line.event().await, door);
+
+    // Who never read anything isn't told old news either.
+    let mut other = rig.session(&owner).await;
+    assert_eq!(other.json("PUT", "/characteristics", &follow).await.0, 204);
+    assert_eq!(other.get("/characteristics?id=3.21").await.0, 200);
+    assert!(other.events.is_empty(), "{:?}", other.events);
+
+    // It just heard that the lock doesn't answer. What the lock was before that isn't news.
+    line.get("/characteristics?id=5.61").await;
+    let locked = State::Lock(LockState::Locked);
+    rig.bridge.changed(LOCK, locked).unwrap();
+    let silent = Mood::Refuses(Refusal::Unreachable);
+    rig.toys.moods.lock().unwrap().insert(LOCK, silent);
+    assert_eq!(line.get("/characteristics?id=5.61").await.0, 207);
+    let follow = json!({ "characteristics": [{ "aid": LOCK, "iid": 61, "ev": true }] });
+    assert_eq!(line.json("PUT", "/characteristics", &follow).await.0, 204);
+    for _ in 0..2 {
+        assert_eq!(line.get("/characteristics?id=3.21").await.0, 200);
+    }
+    assert!(line.events.is_empty(), "{:?}", line.events);
+}
+
+/// A controller that was told "no answer" doesn't know the state any more, so it hears it again.
+#[tokio::test]
+async fn a_device_that_answers_again_is_heard_even_if_nothing_changed() {
+    let rig = Rig::new().await;
+    let owner = rig.let_in("owner", true);
+    let mut line = rig.session(&owner).await;
+    let follow = json!({ "characteristics": [{ "aid": LOCK, "iid": 61, "ev": true }] });
+    line.json("PUT", "/characteristics", &follow).await;
+    assert_eq!(line.get("/characteristics?id=5.61").await.0, 200);
+    for mood in [Mood::Refuses(Refusal::Unreachable), Mood::Panics] {
+        rig.toys.moods.lock().unwrap().insert(LOCK, mood);
+        assert_eq!(line.get("/characteristics?id=5.61").await.0, 207);
+        let locked = State::Lock(LockState::Locked);
+        rig.bridge.changed(LOCK, locked).unwrap();
+        assert_eq!(line.event().await["characteristics"][0]["value"], 1);
+    }
+}
+
+/// Writes to one device wait for each other. Those that waited too long, or whose sender was removed, aren't
+/// begun.
+#[tokio::test]
+async fn a_long_list_of_writes_ends_with_its_time_or_its_sender() {
+    let rig = Rig::new().await;
+    let owner = rig.let_in("owner", true);
+    let mut line = rig.session(&owner).await;
+    let slow = |id, millis| {
+        let mood = Mood::Slow(Duration::from_millis(millis));
+        rig.toys.moods.lock().unwrap().insert(id, mood);
+    };
+    let list = |place: (u64, u64)| {
+        let write = |n| json!({ "aid": place.0, "iid": place.1, "value": n % 2 });
+        json!({ "characteristics": (0..20).map(write).collect::<Vec<_>>(), "pid": 1 })
+    };
+    let last = |answer: &Value| answer["characteristics"][19]["status"].clone();
+
+    slow(LOCK, 60);
+    line.json("PUT", "/prepare", &json!({ "ttl": 100, "pid": 1 }))
+        .await;
+    let (_, answer) = line
+        .json("PUT", "/characteristics", &list(LOCK_TARGET))
+        .await;
+    assert_eq!(last(&answer), -70410);
+    let in_time = rig.toys.writes().len();
+    assert!(in_time <= 2, "the lock moved after its time: {in_time}");
+
+    slow(LIGHT, 100); // and a device has 300 ms
+    line.json("PUT", "/prepare", &json!({ "ttl": 9000, "pid": 1 }))
+        .await;
+    let (_, answer) = line.json("PUT", "/characteristics", &list(LIGHT_ON)).await;
+    assert_eq!(last(&answer), -70403);
+    let so_far = rig.toys.writes().len();
+    assert!(so_far < 8, "{so_far}");
+
+    line.json("PUT", "/prepare", &json!({ "ttl": 9000, "pid": 1 }))
+        .await;
+    let body = list(LIGHT_ON).to_string();
+    line.send("PUT", "/characteristics", body.as_bytes()).await;
+    sleep(Duration::from_millis(50)).await;
+    rig.bridge.shared.access.store().remove("owner").unwrap();
+    assert!(line.reply().await.is_some() && line.hung_up().await);
+    assert!(rig.toys.writes().len() < so_far + 3); // the one that had begun
+}
+
 /// Following ends with the connection, and whoever was refused hears what it still is.
 #[tokio::test]
 async fn a_new_connection_follows_nothing_and_a_refusal_can_be_put_right() {
@@ -265,6 +395,8 @@ async fn requests_that_make_no_sense_change_nothing() {
         ((LIGHT, 12), json!(-1), -70410),
         ((LIGHT, 11), json!("on"), -70410),
         ((LIGHT, 11), json!(2), -70410),
+        ((LIGHT, 11), json!(null), -70410),
+        ((LOCK, 62), json!(null), -70410),
         ((LOCK, 61), json!(0), -70404),
         ((DOOR, 51), json!(0), -70404),
         ((LIGHT, 5), json!("a name"), -70404),

@@ -5,7 +5,7 @@
 //! identity means setting up the whole home again.
 
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{self, File, OpenOptions, TryLockError},
     io::{self, ErrorKind, Write},
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
@@ -67,6 +67,24 @@ pub(crate) struct Store {
     state: State,
 }
 
+/// Keeps the state file for one program, for as long as the result lives. Two would undo each other's changes,
+/// and a controller that was removed would come back.
+pub(crate) fn lock(path: &Path) -> Result<File, Error> {
+    let mut beside = path.as_os_str().to_owned();
+    beside.push(".lock");
+    let file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(beside)?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(TryLockError::WouldBlock) => Err(Error::State("a running bridge is using it")),
+        Err(TryLockError::Error(error)) => Err(error.into()),
+    }
+}
+
 impl Store {
     /// Makes a new identity. It refuses when the file exists.
     pub(crate) fn create(path: &Path) -> Result<(), Error> {
@@ -86,7 +104,7 @@ impl Store {
             failed_setups: 0,
             pairings: Vec::new(),
         };
-        Ok(save(path, &state)?)
+        Ok(replace(path, &state)?.sync_all()?)
     }
 
     pub(crate) fn open(path: &Path) -> Result<Self, Error> {
@@ -101,7 +119,8 @@ impl Store {
         })
     }
 
-    /// Changes are saved first. When that fails, nothing has changed.
+    /// Changes are saved first. When that fails, nothing has changed. Only when the disk fails at the very
+    /// last step, it has changed and there is an error too: a power cut could still undo it.
     fn change(&mut self, edit: impl FnOnce(&mut State)) -> io::Result<()> {
         let mut state = self.state.clone();
         edit(&mut state);
@@ -109,10 +128,11 @@ impl Store {
         if !state.pairings.iter().any(|pairing| pairing.admin) {
             state.pairings.clear();
         }
-        save(&self.path, &state)
-            .inspect_err(|error| log::error!("can't save the HomeKit state: {error}"))?;
+        let failed = |error: &io::Error| log::error!("can't save the HomeKit state: {error}");
+        let folder = replace(&self.path, &state).inspect_err(failed)?;
+        // From here on a restart finds the new state, so this one must match it, whatever happens next.
         self.state = state;
-        Ok(())
+        folder.sync_all().inspect_err(failed)
     }
 
     pub(crate) fn device_id(&self) -> &str {
@@ -220,7 +240,13 @@ fn parse(text: &[u8]) -> Result<State, &'static str> {
     Ok(state)
 }
 
-fn save(path: &Path, state: &State) -> io::Result<()> {
+/// Puts a new file in the place of the old one. The caller must still sync the folder it gets.
+fn replace(path: &Path, state: &State) -> io::Result<File> {
+    let folder = path
+        .parent()
+        .filter(|folder| !folder.as_os_str().is_empty());
+    let folder = File::open(folder.unwrap_or(Path::new(".")))?; // before anything has changed
+
     // Roomy enough not to grow, which would leave copies of the key in memory.
     let mut text = Zeroizing::new(Vec::with_capacity(16 * 1024));
     serde_json::to_writer(&mut *text, state)?;
@@ -243,10 +269,7 @@ fn save(path: &Path, state: &State) -> io::Result<()> {
     file.write_all(&text)?;
     file.sync_all()?;
     fs::rename(&beside, path)?;
-    let folder = path
-        .parent()
-        .filter(|folder| !folder.as_os_str().is_empty());
-    File::open(folder.unwrap_or(Path::new(".")))?.sync_all()
+    Ok(folder)
 }
 
 fn checksum(json: &[u8]) -> String {

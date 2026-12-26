@@ -1,9 +1,16 @@
 //! What must stay the same between two runs.
 
-use std::{fs, os::unix::fs::PermissionsExt};
+use std::{fs, os::unix::fs::PermissionsExt, sync::Arc};
 
-use super::{Folder, Rig, accessories, controller::Person, create_state, info};
-use crate::{Error, accessory::Database, store::Store};
+use sha2::{Digest, Sha256};
+
+use super::{CODE, Folder, Rig, accessories, controller::Person, create_state, info};
+use crate::{
+    Bridge, Config, Error, SetupCode,
+    accessory::Database,
+    forget_controllers,
+    store::{Store, hex::encode},
+};
 
 #[test]
 fn a_state_file_that_isnt_right_is_refused_and_left_alone() {
@@ -34,6 +41,16 @@ fn a_state_file_that_isnt_right_is_refused_and_left_alone() {
         assert_eq!(fs::read(&path).unwrap(), bytes);
     }
 
+    // Whole, but from another version, or with something in it that this one doesn't know.
+    let json = str::from_utf8(good.split(|byte| *byte == b'\n').next().unwrap()).unwrap();
+    for (old, new) in [("\"version\":1", "\"version\":2"), ("{", "{\"more\":1,")] {
+        let other = json.replacen(old, new, 1);
+        assert_ne!(other, json);
+        let checksum = encode(&Sha256::digest(&other));
+        fs::write(&path, format!("{other}\n{checksum}\n")).unwrap();
+        assert!(matches!(Store::open(&path), Err(Error::State(_))), "{new}");
+    }
+
     fs::write(&path, &good).unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
     assert!(matches!(Store::open(&path), Err(Error::State(_))));
@@ -51,18 +68,45 @@ async fn what_cant_be_saved_doesnt_happen() {
         key: guest.public(),
         admin: false,
     };
-    folder(0o500);
-    {
-        let mut store = rig.bridge.shared.access.store();
-        assert!(
-            store.add(pairing).is_err()
-                && store.remove("owner").is_err()
-                && store.count_setup().is_err()
-        );
+    // Nothing can be made in it, or it can't be opened to make the change last.
+    for mode in [0o500, 0o300] {
+        let changes: [&dyn Fn(&mut Store) -> bool; 3] = [
+            &|store| store.add(pairing.clone()).is_err(),
+            &|store| store.remove("owner").is_err(),
+            &|store| store.count_setup().is_err(),
+        ];
+        for change in changes {
+            let before = fs::read(rig.folder.state_file()).unwrap();
+            folder(mode);
+            let refused = change(&mut rig.bridge.shared.access.store());
+            folder(0o700);
+            assert!(refused);
+            assert_eq!(rig.ids(), ["owner"]);
+            let after = fs::read(rig.folder.state_file()).unwrap();
+            assert!(after == before, "a refused change was saved");
+        }
     }
-    folder(0o700);
-    assert_eq!(rig.ids(), ["owner"]);
     assert_eq!(rig.restart().await.ids(), ["owner"]);
+}
+
+/// Otherwise the one that saves last brings back whom the other one removed.
+#[tokio::test]
+async fn a_state_file_belongs_to_one_program_at_a_time() {
+    let rig = Rig::new().await;
+    rig.let_in("owner", true);
+    let file = rig.folder.state_file();
+    assert!(matches!(forget_controllers(&file), Err(Error::State(_))));
+    let code = SetupCode::new(CODE).unwrap();
+    let config = Config::new(info("Bridge"), code, ([127, 0, 0, 1], 0).into(), &file);
+    let second = Bridge::start(config, &accessories(), Arc::clone(&rig.toys)).await;
+    assert!(matches!(second, Err(Error::State(_))));
+    assert_eq!(rig.ids(), ["owner"]);
+
+    let super::Rig { bridge, folder, .. } = rig;
+    drop(bridge);
+    forget_controllers(&folder.state_file()).unwrap();
+    let store = Store::open(&folder.state_file()).unwrap();
+    assert!(!store.paired());
 }
 
 /// Apple Home hangs rooms and scenes on these. A number may be added, but never changed.
