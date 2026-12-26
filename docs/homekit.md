@@ -6,8 +6,8 @@ Apple lets anyone build a HomeKit accessory for their own use, but offers no ser
 
 | | Our own, in Rust | HAP-NodeJS in a helper process | Reviving an old Rust library |
 |---|---|---|---|
-| Memory with 8 controllers | **3.2 MB, whole service** | 96 MB, plus the service | 5 MB, plus the service |
-| Start to first answer | 4 ms | 146 ms | 4 ms |
+| Memory with 8 controllers | **3.1 MB, whole service** | 96 MB, plus the service | 5 MB, plus the service |
+| Start to first answer | 15 ms, 10 of them on purpose | 146 ms | 4 ms |
 | An independent controller's 12 steps | All | All | Not usable as it is |
 | Apple's own protocol code | Passes | Passes | Not tried |
 | Who keeps it safe | We do | Two active maintainers, 20 packages, Node's security releases | Nobody |
@@ -30,19 +30,19 @@ Memory is resident memory on 64-bit ARM Linux in a container (`experiments/homek
 Limits we know of:
 
 - Someone on the same network can use up the 100 tries at the setup code before the first pairing. Then nobody can pair until the owner resets it. They can't get in that way.
-- Strangers can keep the processor busy with setup attempts, within a limit.
+- A flood of connections from strangers on the network can't get in or keep anyone out for long, but it does cost some processor time and slows down connecting. All strangers together get at most 100 answers a second, which is what the 10 ms are for.
 - **Apple Home isn't told when a device goes silent, a door sensor included.** It shows the last state, such as "closed", until it asks again. The rules aren't fooled: for them the door is unknown.
 - Restoring an old backup of the state file brings removed controllers back.
 
 ## What is proven, and what isn't
 
-Checked: our own tests, most of which try to break in; `check.py`, with a controller written by others; `apple/`, which runs the protocol code from Apple's own system; and both of them against the whole service with the made-up house.
+Checked: a review by a second AI model instance that didn't write it, which found and fixed faults; our own tests, many of which try to break in; `check.py`, with a controller written by others; `apple/`, which runs the protocol code from Apple's own system; and both of them against the whole service with the made-up house.
 
 **Not checked by anyone yet:** a real iPhone and the Home app, a home hub, the announcement on a real network, the small computer itself, and weeks of running.
 
 Before a real door or lock, all of these:
 
-1. An independent review of the pairing code by a person or tool that had no part in writing it.
+1. A review of the pairing code by a person who knows cryptography.
 2. A test pairing with a real iPhone, with pretend devices only.
 3. A few weeks of lights or fans without surprises.
 4. A way to tell Apple Home that a door sensor has gone silent.
