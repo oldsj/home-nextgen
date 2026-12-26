@@ -36,7 +36,7 @@ case $option in
     ;;
   rust)
     folder=${2:-$here/../..} package=${3:-homekit} example=${4:-pretend}
-    git -C "$folder" ls-files -co --exclude-standard | tar -C "$folder" -cf - -T - 2>/dev/null |
+    git -C "$folder" ls-files -co --exclude-standard | tar --no-xattrs -C "$folder" -cf - -T - |
       docker run -i --rm --name "$client" -v homekit-measure-cargo:/usr/local/cargo/registry \
         -v "homekit-measure-target:/target" -e CARGO_TARGET_DIR=/target -e CARGO_HOME=/usr/local/cargo "$rust_image" \
         sh -c "mkdir /src && tar -C /src -xf - && cd /src && rm -f rust-toolchain.toml &&
