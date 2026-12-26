@@ -1,0 +1,379 @@
+//! What a phone is told and what it never is, and what happens when nobody can be reached.
+
+use std::fs::{self, Permissions};
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use rules::fans::LocalTime;
+use rules::{Bolt, Command, Door, Fan, Leak, Level, State, Turn};
+use tokio::time::{advance, timeout};
+
+use super::*;
+use crate::hub::{Driver, Job};
+use crate::{Front, Settings};
+use pretend_phone::{Mood, PretendPhone};
+
+#[path = "../../examples/pretend-phone.rs"]
+mod pretend_phone;
+
+const HOUSE: &str = r#"
+    listen = "127.0.0.1:0"
+    devices = [
+        { name = "sea-fan", kind = "fan", silent_after_minutes = 60 },
+        { name = "sea-door", kind = "door", silent_after_minutes = 60 },
+        { name = "sea-bolt", kind = "lock", door = "sea-door", silent_after_minutes = 60 },
+        { name = "kelp-sink", kind = "leak", silent_after_minutes = 120 },
+    ]
+    auto_lock = [{ lock = "sea-bolt", delay_minutes = 10 }]
+    morning_fans = { at = "10:30", time_zone = "UTC", fans = ["sea-fan"] }
+    callers = [{ name = "captain", may = ["read", "control", "lock", "unlock"] }]
+"#;
+const MINUTE: Duration = Duration::from_secs(60);
+
+/// The test plays the drivers, and reads what goes to the phone.
+struct House {
+    hub: Hub,
+    front: Front,
+    news: mpsc::Receiver<News>,
+    fan: Driver,
+    door: Driver,
+    bolt: Driver,
+    sink: Driver,
+    second: u32,
+}
+
+impl House {
+    fn new() -> Self {
+        let (hub, drivers) = Hub::new(Settings::parse(HOUSE).unwrap());
+        let [fan, door, bolt, sink] = drivers.try_into().ok().unwrap();
+        Self {
+            front: hub.front("captain").unwrap(),
+            news: hub.warn(),
+            hub,
+            fan,
+            door,
+            bolt,
+            sink,
+            second: 0,
+        }
+    }
+
+    /// Lets time pass, from midnight on.
+    async fn wait(&mut self, time: Duration) {
+        for _ in 0..time.as_secs() {
+            advance(Duration::from_secs(1)).await;
+            self.second += 1;
+            self.hub.tick(LocalTime {
+                day: 1,
+                second: self.second,
+            });
+        }
+    }
+
+    /// The news since the last time, such as `Water kelp-sink`, and `over` for what ended.
+    fn told(&mut self) -> Vec<String> {
+        let news = std::iter::from_fn(|| self.news.try_recv().ok());
+        news.map(|News { what, device, over }| {
+            let over = if over { " over" } else { "" };
+            format!("{what:?} {device}{over}")
+        })
+        .collect()
+    }
+
+    fn all_is_well(&self) {
+        let speed = Level::new(40).unwrap();
+        let fan = Fan { on: false, speed };
+        self.fan.link.report(State::Fan(Some(fan)));
+        self.door.link.report(State::Door(Door::Closed));
+        self.bolt.link.report(State::Lock(Bolt::Locked));
+        self.sink.link.report(State::Leak(Leak::Dry));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn water_is_told_each_time_it_comes() {
+    let mut house = House::new();
+    house.all_is_well();
+    for state in [Leak::Wet, Leak::Wet, Leak::Dry, Leak::Wet] {
+        house.wait(MINUTE).await;
+        house.sink.link.report(State::Leak(state));
+    }
+    assert_eq!(house.told(), ["Water kelp-sink", "Water kelp-sink"]);
+
+    // Wet from the first word on, such as after a restart.
+    let mut house = House::new();
+    house.sink.link.report(State::Leak(Leak::Wet));
+    assert_eq!(house.told(), ["Water kelp-sink"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_leak_sensor_that_says_nothing_is_told_once() {
+    // It never spoke at all.
+    let mut house = House::new();
+    house.wait(120 * MINUTE).await;
+    assert_eq!(house.told(), [""; 0]);
+    house.wait(MINUTE).await;
+    assert_eq!(house.told(), ["QuietSensor kelp-sink"]);
+    house.wait(300 * MINUTE).await;
+    assert_eq!(house.told(), [""; 0]);
+
+    // It is back, and then lost. A connection that breaks isn't told at once: it may come back.
+    house.sink.link.report(State::Leak(Leak::Dry));
+    assert_eq!(house.told(), ["QuietSensor kelp-sink over"]);
+    house.wait(MINUTE).await;
+    house.sink.link.lost();
+    house.wait(119 * MINUTE).await;
+    assert_eq!(house.told(), [""; 0]);
+    house.wait(MINUTE).await;
+    assert_eq!(house.told(), ["QuietSensor kelp-sink"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_jam_and_a_rule_that_gave_up_are_told() {
+    let mut house = House::new();
+    house.all_is_well();
+    house.bolt.link.report(State::Lock(Bolt::Jammed));
+    assert_eq!(house.told(), ["Lock sea-bolt"]);
+    house.bolt.link.report(State::Lock(Bolt::Locked));
+    assert_eq!(house.told(), ["Lock sea-bolt over"]);
+
+    // Auto-lock tries three times, and the lock never answers.
+    house.bolt.link.report(State::Lock(Bolt::Unlocked));
+    for _ in 0..40 {
+        house.wait(MINUTE).await;
+        house.door.link.report(State::Door(Door::Closed));
+        if let Ok(Job::Bolt(job)) = house.bolt.jobs.try_recv() {
+            job.take(&house.bolt.link);
+        }
+    }
+    assert_eq!(house.told(), ["Lock sea-bolt"]);
+
+    // The fan hears the order and stays on.
+    house.second = 10 * 3600 + 29 * 60;
+    let speed = Level::new(40).unwrap();
+    for _ in 0..13 {
+        let fan = Fan { on: true, speed };
+        house.fan.link.report(State::Fan(Some(fan)));
+        house.wait(MINUTE).await;
+        while house.fan.jobs.try_recv().is_ok() {}
+    }
+    assert_eq!(house.told(), ["Fan sea-fan"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn nothing_tells_who_is_home() {
+    let mut house = House::new();
+    house.all_is_well();
+    // Somebody comes home, turns things on, and leaves again.
+    for turn in [Turn::Unlock, Turn::Lock] {
+        let front = house.front.clone();
+        let sent = tokio::spawn(async move { front.send("sea-bolt", Command::Turn(turn)).await });
+        house.wait(Duration::from_secs(1)).await;
+        let Ok(Job::Bolt(job)) = house.bolt.jobs.try_recv() else {
+            panic!("no order");
+        };
+        assert_eq!(job.take(&house.bolt.link), Some(turn));
+        house.wait(Duration::from_secs(1)).await;
+        house.bolt.link.report(State::Lock(match turn {
+            Turn::Lock => Bolt::Locked,
+            Turn::Unlock => Bolt::Unlocked,
+        }));
+        assert_eq!(sent.await.unwrap(), Ok(()));
+        let speed = Level::new(40).unwrap();
+        for (door, on) in [(Door::Open, true), (Door::Closed, false)] {
+            house.door.link.report(State::Door(door));
+            house.fan.link.report(State::Fan(Some(Fan { on, speed })));
+            house.wait(MINUTE).await;
+        }
+    }
+    for driver in [&house.fan, &house.door, &house.bolt] {
+        driver.link.lost();
+    }
+    house.wait(MINUTE).await;
+    assert_eq!(house.told(), [""; 0]);
+
+    // What does go out about the lock is the same, whatever it is that is wrong.
+    let texts =
+        [What::Water, What::Lock, What::QuietSensor, What::Fan].map(|it| it.text("sea-bolt"));
+    let [_, lock, ..] = &texts;
+    assert_eq!(lock, "Sea bolt needs a look.");
+    for text in &texts {
+        assert!(text.len() < 80, "{text}");
+        for word in ["lock", "open", "close", "home", "away", "door"] {
+            assert!(!text.to_lowercase().contains(word), "{text}");
+        }
+    }
+}
+
+fn news(what: What, device: &str, over: bool) -> News {
+    let device = device.into();
+    News { what, device, over }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_text_waits_until_it_is_sent_or_over() {
+    let mut queue = Queue::default();
+    let start = Instant::now();
+    queue.take(start, news(What::Fan, "sea-fan", false));
+    queue.take(start, news(What::Lock, "sea-bolt", false));
+    queue.take(start, news(What::Water, "kelp-sink", false));
+    queue.take(start, news(What::Water, "kelp-sink", false));
+    let names = |queue: &Queue, now| {
+        let due = queue.due(now).into_iter();
+        due.map(|(_, device)| device.to_string())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(names(&queue, start), ["kelp-sink", "sea-bolt", "sea-fan"]);
+
+    // Somebody looked after the lock before the text could go out.
+    queue.take(start, news(What::Lock, "sea-bolt", true));
+    assert_eq!(names(&queue, start), ["kelp-sink", "sea-fan"]);
+    assert!(!queue.is_stuck(start + STUCK_AFTER - MINUTE));
+    assert!(queue.is_stuck(start + STUCK_AFTER));
+
+    // The same again soon after isn't lost, only later.
+    let water = queue.due(start).remove(0);
+    queue.sent(start, water.0, &water.1);
+    queue.take(start + MINUTE, news(What::Water, "kelp-sink", false));
+    assert_eq!(names(&queue, start + MINUTE), ["sea-fan"]);
+    let later = start + AGAIN_AFTER;
+    assert_eq!(names(&queue, later), ["kelp-sink", "sea-fan"]);
+    // Another sensor doesn't wait for it.
+    queue.take(start + MINUTE, news(What::Water, "kelp-tub", false));
+    assert_eq!(names(&queue, start + MINUTE), ["kelp-tub", "sea-fan"]);
+}
+
+const KEY: &str = "made-up-key";
+const FAST: Pace = Pace {
+    still_here: Duration::from_millis(100),
+    try_again: Duration::from_millis(50),
+    answer_within: Duration::from_millis(500),
+};
+
+fn secret(text: &str) -> PathBuf {
+    static COUNT: AtomicU32 = AtomicU32::new(0);
+    let count = COUNT.fetch_add(1, Ordering::Relaxed);
+    let name = format!("house-warnings-{}-{count}", std::process::id());
+    let file = std::env::temp_dir().join(name);
+    fs::write(&file, format!("{text}\n")).unwrap();
+    fs::set_permissions(&file, Permissions::from_mode(0o600)).unwrap();
+    file
+}
+
+/// A house whose warnings go to this phone.
+fn start(phone: &PretendPhone, key: &str) -> (House, tokio::task::JoinHandle<()>) {
+    let mut house = House::new();
+    let settings = settings::Warnings {
+        send_to: Address::parse(&format!("http://{}/tide-cottage", phone.address)).unwrap(),
+        key_file: secret(key),
+        still_here_file: secret(&format!("http://{}/still-here", phone.address)),
+    };
+    let ready = Phone::open_at(&settings, FAST).unwrap();
+    fs::remove_file(settings.key_file).unwrap();
+    fs::remove_file(settings.still_here_file).unwrap();
+    let news = std::mem::replace(&mut house.news, mpsc::channel(1).1);
+    let running = tokio::spawn(run(ready, news, house.hub.clone(), FAST));
+    (house, running)
+}
+
+const NOON: LocalTime = LocalTime {
+    day: 1,
+    second: 12 * 3600,
+};
+
+async fn soon<T>(what: impl Future<Output = T>) -> T {
+    timeout(Duration::from_secs(5), what).await.unwrap()
+}
+
+#[tokio::test]
+async fn a_text_arrives_once_and_even_after_trouble() {
+    let phone = PretendPhone::start(0, KEY).await;
+    let (house, _running) = start(&phone, KEY);
+    house.all_is_well();
+    house.sink.link.report(State::Leak(Leak::Wet));
+    let heard = soon(phone.until(|heard| !heard.texts.is_empty())).await;
+    assert_eq!(heard.texts, ["5 Kelp sink: there is water."]);
+
+    phone.mood(Mood::Busy);
+    house.bolt.link.report(State::Lock(Bolt::Jammed));
+    for mood in [Mood::Busy, Mood::Refuses, Mood::Stuck] {
+        phone.mood(mood);
+        let before = phone.heard();
+        if mood == Mood::Stuck {
+            tokio::time::sleep(FAST.answer_within * 2).await;
+        } else {
+            soon(phone.until(|heard| heard.turned_away >= before.turned_away + 2)).await;
+        }
+        assert_eq!(phone.heard().texts.len(), 1, "{mood:?}");
+    }
+    phone.mood(Mood::Fine);
+    let heard = soon(phone.until(|heard| heard.texts.len() > 1)).await;
+    assert_eq!(heard.texts[1..], ["4 Sea bolt needs a look."]);
+    tokio::time::sleep(FAST.try_again * 4).await;
+    assert_eq!(phone.heard().texts.len(), 2);
+}
+
+#[tokio::test]
+async fn the_watcher_hears_nothing_when_the_rules_stand_still() {
+    let phone = PretendPhone::start(0, KEY).await;
+    let (house, _running) = start(&phone, KEY);
+    // It never ticked.
+    tokio::time::sleep(FAST.still_here * 3).await;
+    assert_eq!(phone.heard().still_here, 0);
+    house.hub.tick(NOON);
+    soon(phone.until(|heard| heard.still_here >= 2)).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn it_is_not_well_when_a_text_is_stuck_or_the_rules_are() {
+    let mut house = House::new();
+    let mut queue = Queue::default();
+    let why = |house: &House, queue: &Queue| not_well(&house.hub, queue).map(|it| it.to_string());
+    assert!(why(&house, &queue).unwrap().contains("rules"));
+    house.wait(MINUTE).await;
+    assert_eq!(why(&house, &queue), None);
+    queue.take(Instant::now(), news(What::Fan, "sea-fan", false));
+    house.wait(STUCK_AFTER - MINUTE).await;
+    assert_eq!(why(&house, &queue), None);
+    house.wait(MINUTE).await;
+    assert!(why(&house, &queue).unwrap().contains("delivered"));
+    let fan = queue.due(Instant::now()).remove(0);
+    queue.sent(Instant::now(), fan.0, &fan.1);
+    assert_eq!(why(&house, &queue), None);
+    advance(Duration::from_secs(11)).await;
+    assert!(why(&house, &queue).unwrap().contains("rules"));
+}
+
+#[test]
+fn a_file_that_others_may_read_is_refused_and_no_error_quotes_it() {
+    let address = secret("https://watcher.example/pearl-7");
+    let open = |key: &PathBuf, still_here: &PathBuf| {
+        let settings = settings::Warnings {
+            send_to: Address::parse("https://phone.example/tide-cottage").unwrap(),
+            key_file: key.clone(),
+            still_here_file: still_here.clone(),
+        };
+        Phone::open(&settings).err().map(|error| error.to_string())
+    };
+    let good = secret(KEY);
+    assert_eq!(open(&good, &address), None);
+    let two = secret("pearl-7 pearl-8");
+    let plain = secret("http://watcher.example/pearl-7");
+    let public = secret(KEY);
+    fs::set_permissions(&public, Permissions::from_mode(0o644)).unwrap();
+    let missing = std::env::temp_dir().join("house-warnings-nothing-here");
+    for (key, still_here) in [
+        (&two, &address),
+        (&public, &address),
+        (&missing, &address),
+        (&good, &plain),
+        (&good, &good),
+    ] {
+        let error = open(key, still_here).unwrap();
+        assert!(!error.contains("pearl") && !error.contains(KEY), "{error}");
+    }
+    for file in [address, good, two, plain, public] {
+        fs::remove_file(file).unwrap();
+    }
+}

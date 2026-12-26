@@ -22,8 +22,11 @@ pub mod http;
 mod hub;
 pub mod keys;
 mod lines;
+mod outside;
 pub mod pretend;
+mod secrets;
 pub mod settings;
+pub mod warnings;
 
 pub use hub::{Changes, Device, Front, Hub, SendError};
 pub use settings::Settings;

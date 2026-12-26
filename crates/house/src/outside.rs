@@ -1,0 +1,274 @@
+//! Calls from the house to somebody outside it: one connection each, and always TLS, unless it stays
+//! on this computer.
+//!
+//! All that comes back is whether it worked. Nothing that they say out there is read, and no redirect
+//! is followed, so an answer can't be an order, and a key goes nowhere else.
+
+use std::fmt;
+use std::net::IpAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use http_body_util::Full;
+use hyper::body::Bytes;
+use hyper::client::conn::http1;
+use hyper::header::{CONNECTION, HOST};
+use hyper::http::request::Builder;
+use hyper::{Request, StatusCode, Uri};
+use hyper_util::rt::TokioIo;
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::net::TcpStream;
+use tokio::time::timeout;
+use tokio_rustls::TlsConnector;
+use tokio_rustls::rustls::pki_types::ServerName;
+use tokio_rustls::rustls::{ClientConfig, RootCertStore, crypto::aws_lc_rs};
+
+const MAX_HEAD: usize = 16 * 1024;
+
+/// Where to call. The path can be a secret, so this can't be printed.
+#[derive(Clone)]
+pub(crate) struct Address {
+    secure: bool,
+    host: String,
+    port: u16,
+    /// The host and the port, as they are written.
+    authority: String,
+    path: String,
+}
+
+impl Address {
+    /// Reads `https://somewhere.example/path`. `None` for anything else, and `http://` only works
+    /// for this computer.
+    pub fn parse(text: &str) -> Option<Self> {
+        let uri: Uri = text.parse().ok()?;
+        let authority = uri.authority()?;
+        let secure = match uri.scheme_str()? {
+            "https" => true,
+            "http" => false,
+            _ => return None,
+        };
+        let host = authority.host().trim_matches(['[', ']']);
+        let here = host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback());
+        // Somebody's name and password in it would go out with the host.
+        if host.is_empty() || authority.as_str().contains('@') || !(secure || here) {
+            return None;
+        }
+        Some(Self {
+            secure,
+            host: host.to_owned(),
+            port: uri.port_u16().unwrap_or(if secure { 443 } else { 80 }),
+            authority: authority.as_str().to_owned(),
+            path: uri.path_and_query()?.as_str().to_owned(),
+        })
+    }
+}
+
+/// Why a call came to nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Problem {
+    NoConnection,
+    /// It isn't who the address says, or can't prove it. Nothing was sent.
+    NotTrusted,
+    /// It may have arrived.
+    NoAnswer,
+    Key,
+    Refused(StatusCode),
+}
+
+impl Problem {
+    /// The next call would only wait for the same thing.
+    pub const fn is_about_the_way(self) -> bool {
+        matches!(
+            self,
+            Self::NoConnection | Self::NotTrusted | Self::NoAnswer | Self::Key
+        )
+    }
+}
+
+impl fmt::Display for Problem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoConnection => f.write_str("it can't be reached"),
+            Self::NotTrusted => f.write_str("its certificate can't be trusted"),
+            Self::NoAnswer => f.write_str("it didn't answer"),
+            Self::Key => f.write_str("it refuses the key"),
+            Self::Refused(status) => write!(f, "it answered {}", status.as_u16()),
+        }
+    }
+}
+
+/// The way out.
+pub(crate) struct Outside {
+    tls: TlsConnector,
+    within: Duration,
+}
+
+impl Outside {
+    /// A call takes at most this long. It trusts whom browsers trust.
+    pub fn new(within: Duration) -> Option<Self> {
+        let roots = webpki_roots::TLS_SERVER_ROOTS.iter().cloned().collect();
+        Self::trusting(roots, within)
+    }
+
+    fn trusting(roots: RootCertStore, within: Duration) -> Option<Self> {
+        let config = ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+            .with_safe_default_protocol_versions()
+            .ok()?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        Some(Self {
+            tls: TlsConnector::from(Arc::new(config)),
+            within,
+        })
+    }
+
+    /// Makes one call. The request has a method, and headers if it needs them.
+    pub async fn call(&self, to: &Address, request: Builder, body: String) -> Result<(), Problem> {
+        let request = request
+            .uri(&to.path)
+            .header(HOST, &to.authority)
+            .header(CONNECTION, "close")
+            .body(Full::new(Bytes::from(body)))
+            // The address was read as one, so only a header could be wrong, and nothing was sent.
+            .map_err(|_| Problem::NoConnection)?;
+        let call = async {
+            let connect = TcpStream::connect((to.host.as_str(), to.port));
+            let stream = timeout(self.within / 2, connect).await;
+            let stream = stream
+                .ok()
+                .and_then(Result::ok)
+                .ok_or(Problem::NoConnection)?;
+            if !to.secure {
+                return exchange(stream, request).await;
+            }
+            let name = ServerName::try_from(to.host.clone()).map_err(|_| Problem::NotTrusted)?;
+            let stream = self.tls.connect(name, stream).await;
+            exchange(stream.map_err(|_| Problem::NotTrusted)?, request).await
+        };
+        timeout(self.within, call)
+            .await
+            .unwrap_or(Err(Problem::NoAnswer))
+    }
+}
+
+async fn exchange<S>(stream: S, request: Request<Full<Bytes>>) -> Result<(), Problem>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (mut sender, connection) = http1::Builder::new()
+        .max_buf_size(MAX_HEAD)
+        .handshake(TokioIo::new(stream))
+        .await
+        .map_err(|_| Problem::NoAnswer)?;
+    let answer = async {
+        let answer = sender.send_request(request).await;
+        match answer.map_err(|_| Problem::NoAnswer)?.status() {
+            status if status.is_success() => Ok(()),
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Err(Problem::Key),
+            status => Err(Problem::Refused(status)),
+        }
+    };
+    tokio::select! {
+        answer = answer => answer,
+        // The connection has to be driven. When it ends, the answer still says how.
+        never = async { let _ = connection.await; std::future::pending().await } => never,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use hyper::Method;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::TcpListener;
+    use tokio::sync::oneshot;
+    use tokio_rustls::TlsAcceptor;
+    use tokio_rustls::rustls::ServerConfig;
+    use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
+
+    use super::*;
+
+    const WITHIN: Duration = Duration::from_secs(5);
+
+    /// Somebody who says to be `localhost`, for one connection. Returns what they got to read.
+    async fn somebody() -> (String, CertificateDer<'static>, oneshot::Receiver<String>) {
+        let made = rcgen::generate_simple_self_signed(["localhost".to_owned()]).unwrap();
+        let certificate = made.cert.der().clone();
+        let key = PrivateKeyDer::Pkcs8(made.signing_key.serialize_der().into());
+        let config = ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![certificate.clone()], key)
+            .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (say, heard) = oneshot::channel();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut read = vec![0; 4096];
+            let mut length = 0;
+            if let Ok(mut stream) = TlsAcceptor::from(Arc::new(config)).accept(stream).await {
+                length = stream.read(&mut read).await.unwrap_or(0);
+                let _ = stream
+                    .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n")
+                    .await;
+            }
+            read.truncate(length);
+            let _ = say.send(String::from_utf8(read).unwrap());
+        });
+        (format!("https://localhost:{port}/tide"), certificate, heard)
+    }
+
+    fn with_key() -> Builder {
+        Request::builder()
+            .method(Method::POST)
+            .header("authorization", "Bearer made-up-key")
+    }
+
+    #[tokio::test]
+    async fn only_somebody_with_a_trusted_certificate_gets_the_key() {
+        let (address, _, heard) = somebody().await;
+        let address = Address::parse(&address).unwrap();
+        let outside = Outside::new(WITHIN).unwrap();
+        let answer = outside.call(&address, with_key(), "hello".into()).await;
+        assert_eq!(answer, Err(Problem::NotTrusted));
+        assert_eq!(heard.await.unwrap(), "");
+
+        // The same with a certificate that it trusts, or the test above would prove nothing.
+        let (address, certificate, heard) = somebody().await;
+        let address = Address::parse(&address).unwrap();
+        let mut roots = RootCertStore::empty();
+        roots.add(certificate).unwrap();
+        let outside = Outside::trusting(roots, WITHIN).unwrap();
+        let answer = outside.call(&address, with_key(), "hello".into()).await;
+        assert_eq!(answer, Ok(()));
+        assert!(heard.await.unwrap().contains("Bearer made-up-key"));
+    }
+
+    #[test]
+    fn nothing_leaves_this_computer_in_the_clear() {
+        for good in [
+            "https://phone.example/tide",
+            "https://phone.example:8443/tide?a=b",
+            "https://192.0.2.7/tide",
+            "http://127.0.0.1:7140/tide",
+            "http://[::1]:7140/tide",
+        ] {
+            assert!(Address::parse(good).is_some(), "{good}");
+        }
+        for bad in [
+            "http://phone.example/tide",
+            "http://192.0.2.7/tide",
+            "http://localhost/tide",
+            "http://127.0.0.1.phone.example/tide",
+            "https://captain:secret@phone.example/tide",
+            "http://127.0.0.1@phone.example/tide",
+            "ftp://phone.example/tide",
+            "phone.example/tide",
+            "/tide",
+            "",
+        ] {
+            assert!(Address::parse(bad).is_none(), "{bad}");
+        }
+    }
+}

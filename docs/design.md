@@ -57,7 +57,7 @@ Not there yet: the direction of a fan, its breeze mode, separate up and down lig
 
 ## The rules
 
-**Morning fans.** At a set time, in the time zone that the settings name, turn off the listed fans that are on. It tries every minute, for ten minutes, until the fan is known to be off. From then on it leaves the fan alone, because someone may want it on. It doesn't start later than that either, and the log says when it gave up. A fan that someone turns on in the first of those minutes is turned off once.
+**Morning fans.** At a set time, in the time zone that the settings name, turn off the listed fans that are on. It tries every minute, for ten minutes, until the fan is known to be off. From then on it leaves the fan alone, because someone may want it on. It doesn't start later than that either, and when it gave up, that is a [warning](#warnings-on-a-phone). A fan that someone turns on in the first of those minutes is turned off once.
 
 **Auto-lock.** Lock the door when, for the whole delay and without a break, the door was known to be closed and the bolt was known to be unlocked. What follows from that:
 
@@ -69,6 +69,27 @@ Not there yet: the direction of a fan, its breeze mode, separate up and down lig
 **People.** Someone may lock while the door is unknown, so that a dead sensor battery can't stop them locking up at night. They can't lock while the door is known to be open. Unlocking is never refused because of the door. Apple Home doesn't say whether a person or one of its own automations asked, so it always counts as a person.
 
 A bolt that is already moving can't be called back. If the door opens in that second, the bolt comes out anyway.
+
+## Warnings on a phone
+
+Four things need a person, wherever they are. Each is one short text, sent through a message service that the settings name, such as an ntfy server.
+
+| What | When | The text |
+|---|---|---|
+| Water | A leak sensor is wet | "Kelp sink: there is water." |
+| The lock | The bolt jammed, or auto-lock gave up | "Barnacle bolt needs a look." |
+| A quiet leak sensor | It has said nothing for as long as the settings allow. With an empty battery it wouldn't warn either | "Kelp sink went quiet. It wouldn't notice water now." |
+| The morning rule | It gave up on a fan | "Gull fan may still be on. The morning rule couldn't stop it." |
+
+**No text says who is home.** So there is none about a door, none that says whether it is locked, and none when something is over, because then somebody was there. When a warning comes can still say a little: a bolt that jams was moving.
+
+**A text stays until it is delivered.** After trouble it tries again every 30 seconds, the most urgent first. One about the lock or a quiet sensor is dropped when that is over before it went out. The same text about the same device comes at most every ten minutes, later and not never. A restart forgets what was waiting: a wet sensor and a jam are noticed again, a fan isn't.
+
+**A silent house can't say so itself.** So every five minutes it says "still here" to a watcher outside, such as healthchecks.io, which warns when it has heard nothing for 15. It says so only while the rules really run, and not while a text has been waiting for a quarter of an hour. So the watcher also notices when the way to the phone is broken. Its own warning has to take another way to the phone than ours. The first "still here" comes after five minutes, or a service that starts again and again would sound healthy.
+
+**Only calls out, always with TLS.** Nothing that they answer is read, apart from whether it worked, and no redirect is followed. The key and the watcher's address are in files of their own. Without `[warnings]` in the settings, warnings reach only the log. `house test-warnings` tries both ways.
+
+Not there yet: a warning when a door sensor or the lock itself goes quiet. It has to come before the lock does.
 
 ## Who may do what
 
@@ -86,14 +107,14 @@ We speak HomeKit's own protocol, with our own small server in Rust. [homekit.md]
 
 Apple Home has no word for a door that nobody hears from. Whoever asks gets an error, but nothing can be sent to who only listens, so there the last known state stays until it asks again. For the bolt there is a word, and it is sent.
 
-## The cloud: nothing for now
+## The cloud: only warnings
 
-Lights and the lock never depend on it. If something goes there later, these rules hold:
+Lights and the lock never depend on it. These rules hold for whatever goes there:
 
 - The house only calls out. Nothing in the cloud can command the house, and no answer from it is ever read as an order.
 - Nothing that shows who is home or when. That includes the state of doors, lights and the lock, and their history.
 
-One thing would be worth it: **an alert when the house goes quiet**, because a service that has stopped can't say so itself. The house would send "still here" every few minutes, and a small Cloudflare Worker would send a message when that stops. A status page or history isn't worth it: it would show when people are home.
+Only [warnings](#warnings-on-a-phone) and "still here" go out, and only when the settings say where. A status page or history isn't worth it: it would show when people are home.
 
 ## Before a real house
 

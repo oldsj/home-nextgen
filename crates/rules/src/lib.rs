@@ -11,4 +11,4 @@ pub mod fans;
 pub mod lock;
 
 pub use access::{Allowed, BoltOrder, Caller, Denied, Permission};
-pub use device::{Bolt, Command, Door, Fan, Kind, Level, Light, Setting, State, Turn};
+pub use device::{Bolt, Command, Door, Fan, Kind, Leak, Level, Light, Setting, State, Turn};

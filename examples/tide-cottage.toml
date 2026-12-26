@@ -19,8 +19,8 @@ listen = "127.0.0.1:7117"
 #
 # A light can dim, unless it has `dimmable = false`. Then Apple Home shows no brightness.
 #
-# A device that says nothing for `silent_after_minutes` is unknown. A door and a lock have to say how
-# long that is. For the others it is 5.
+# A device that says nothing for `silent_after_minutes` is unknown. A door, a lock and a leak sensor
+# have to say how long that is. For the others it is 5. Apple Home doesn't show a leak sensor yet.
 
 [[devices]]
 name = "gull-fan"
@@ -66,6 +66,12 @@ homekit_id = 9
 door = "driftwood-door"
 silent_after_minutes = 5
 
+[[devices]]
+name = "kelp-sink"
+kind = "leak"
+# When it has said nothing for this long, that is a warning too: its battery may be empty.
+silent_after_minutes = 60
+
 # --- Fans on a Bond, over its Local API. Without this, a fan or a light is a pretend one.
 #
 # The Bond app shows the token. It goes into a file of its own that only you can read (chmod 600),
@@ -97,6 +103,23 @@ fans = ["gull-fan", "porthole-fan"]
 [[auto_lock]]
 lock = "barnacle-bolt"
 delay_minutes = 10
+
+# --- Warnings on a phone: water, a lock that needs a look, a fan that the morning rule couldn't turn
+# off, and a leak sensor that went quiet. Without this they only reach the log.
+#
+# `send_to` takes texts and passes them on, such as a topic on an ntfy server. `key_file` holds the
+# key for it. `still_here_file` holds an address outside the house that hears from us every five
+# minutes, such as one from healthchecks.io, and warns by itself when it hasn't for 15. Both files are
+# secrets that only you can read (chmod 600), and stay out of Git. `house test-warnings` tries both.
+#
+# To try it, start a pretend phone with
+#   cargo run -p house --example pretend-phone -- 7140 made-up-key
+# and put the key and http://127.0.0.1:7140/still-here in the two files.
+#
+# [warnings]
+# send_to = "http://127.0.0.1:7140/tide-cottage"
+# key_file = "data/warnings-key"
+# still_here_file = "data/still-here"
 
 # --- Apple Home. `house new-bridge` makes both files. They hold secrets, so they stay out of Git.
 

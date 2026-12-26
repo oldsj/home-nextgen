@@ -20,7 +20,7 @@ use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use rules::lock::Alert;
-use rules::{Bolt, Command, Door, Kind, Level, Setting, State, Turn};
+use rules::{Bolt, Command, Door, Kind, Leak, Level, Setting, State, Turn};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -207,6 +207,14 @@ fn view(device: &Device) -> Value {
                 Door::Unknown => None,
             },
         ),
+        State::Leak(leak) => (
+            "leak",
+            match leak {
+                Leak::Wet => Some(json!("wet")),
+                Leak::Dry => Some(json!("dry")),
+                Leak::Unknown => None,
+            },
+        ),
         State::Lock(bolt) => (
             "lock",
             match bolt {
@@ -288,6 +296,6 @@ fn command(kind: Kind, body: &[u8]) -> Option<Command> {
             LockChange::Locked => Turn::Lock,
             LockChange::Unlocked => Turn::Unlock,
         }),
-        Kind::Door => return None,
+        Kind::Door | Kind::Leak => return None,
     })
 }

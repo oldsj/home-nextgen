@@ -9,7 +9,14 @@ const PERMISSIONS: [Permission; 5] = [
     Permission::Unlock,
     Permission::Pretend,
 ];
-const KINDS: [Kind; 5] = [Kind::Fan, Kind::Light, Kind::Plug, Kind::Door, Kind::Lock];
+const KINDS: [Kind; 6] = [
+    Kind::Fan,
+    Kind::Light,
+    Kind::Plug,
+    Kind::Door,
+    Kind::Leak,
+    Kind::Lock,
+];
 
 fn commands() -> [Command; 5] {
     [
