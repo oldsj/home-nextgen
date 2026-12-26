@@ -64,4 +64,11 @@ In this order, each with the owner's yes:
 
 1. Fans or lights only, for a few weeks, beside whatever runs them now. Real drivers, a real iPhone and home hub, and the announcement on the network.
 2. A backup of the HomeKit state file, and a tested restore. Without it the whole home has to be set up again.
-3. The lock last, after an independent review of the pairing code and those weeks without surprises.
+3. The lock last, after an independent review of the pairing code, those weeks without surprises, and the list below.
+
+What the lock still needs:
+
+- **Its answers have to belong to the right order.** What it says counts from the moment an order is given, not from the moment its driver takes it. So if one movement jams, the next person's order ends as "jammed" too, without having been tried.
+- **Two door reports with the same time.** The last to arrive wins, so "closed" can beat an "open" that is really newer. A driver that passes on a device's own rough times would need "open" to win.
+- **An alert when the bolt goes out while the door opens.** The person who gave the order hears about it, but nobody else does.
+- **A silent door sensor in Apple Home**, and whether a problem with HomeKit may stop the whole service at the start. See [homekit.md](homekit.md).
