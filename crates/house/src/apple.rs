@@ -5,6 +5,7 @@
 //! all of it counts as a person.
 
 use std::collections::HashMap;
+use std::convert::Infallible;
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{ErrorKind, Write as _};
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
@@ -18,7 +19,7 @@ use homekit::{
 };
 use rules::{Bolt, Command, Door, Kind, Level, Setting, State, Turn};
 use tokio::sync::mpsc;
-use tokio::time::timeout;
+use tokio::time::{sleep, timeout};
 
 use crate::hub::{Changes, Device, Front, Hub, SendError};
 use crate::log;
@@ -27,6 +28,8 @@ use crate::settings::Apple;
 /// A bolt takes longer to move than Apple Home likes to wait. When nothing was wrong for this long,
 /// the order counts as accepted, and what came of it follows as a change.
 const ACCEPTED_AFTER: Duration = Duration::from_secs(1);
+/// After it couldn't start.
+const TRY_AGAIN: Duration = Duration::from_secs(10);
 
 type Error = Box<dyn std::error::Error>;
 
@@ -99,15 +102,30 @@ fn read_code(path: &Path) -> Result<SetupCode, Error> {
     Ok(SetupCode::new(fs::read_to_string(path)?.trim())?)
 }
 
-/// Shows the house in Apple Home. It never returns, unless it can't start.
+/// Shows the house in Apple Home, for as long as the house runs.
 ///
-/// # Errors
-/// When a file is missing or wrong, or the address is taken or isn't one of this computer.
-pub async fn serve(apple: Apple, hub: &Hub) -> Result<(), Error> {
-    if apple.announce_on.is_none() && !apple.listen.ip().is_loopback() {
-        return Err("homekit: only an address of this computer".into());
+/// When it can't start, it says why and tries again. A network that isn't up yet, or a missing file,
+/// must not stop the rules.
+pub async fn serve(apple: Apple, hub: &Hub) -> Infallible {
+    let mut said = String::new();
+    loop {
+        let Err(error) = show(&apple, hub).await;
+        let error = error.to_string();
+        if error != said {
+            log(format_args!("homekit: not in Apple Home yet: {error}"));
+            said = error;
+        }
+        sleep(TRY_AGAIN).await;
     }
-    let (house, mut told) = House::new(&apple, hub).ok_or("homekit: no such caller")?;
+}
+
+/// It never returns, unless it can't start: a file is missing or wrong, or the address is taken or
+/// isn't on the network in the settings.
+async fn show(apple: &Apple, hub: &Hub) -> Result<Infallible, Error> {
+    if apple.announce_on.is_none() && !apple.listen.ip().is_loopback() {
+        return Err("only an address of this computer".into());
+    }
+    let (house, mut told) = House::new(apple, hub).ok_or("no such caller")?;
     let house = Arc::new(house);
     let code_file = &apple.setup_code_file;
     for file in [&apple.state_file, code_file] {
@@ -125,9 +143,7 @@ pub async fn serve(apple: Apple, hub: &Hub) -> Result<(), Error> {
     let bridge = info(apple.name.clone(), 1);
     let mut config = Config::new(bridge, code, apple.listen, &apple.state_file);
     if let Some(network) = &apple.announce_on {
-        let mdns = Mdns::interface(network).map_err(|error| format!("{network}: {error}"))?;
-        config = config.announce(mdns);
-        log(format_args!("homekit: everyone on {network} can see it"));
+        config = config.announce(Mdns::interface(network, apple.listen.ip())?);
     }
     let accessories: Vec<Accessory> = apple
         .shown
@@ -140,10 +156,11 @@ pub async fn serve(apple: Apple, hub: &Hub) -> Result<(), Error> {
         .collect();
 
     let mut changes = house.front.changes();
-    let bridge = Bridge::start(config, &accessories, Arc::clone(&house))
-        .await
-        .map_err(|error| format!("homekit: {error}"))?;
+    let bridge = Bridge::start(config, &accessories, Arc::clone(&house)).await?;
     log(format_args!("homekit: listening on {}", bridge.address()));
+    if let Some(network) = &apple.announce_on {
+        log(format_args!("homekit: everyone on {network} can see it"));
+    }
 
     loop {
         let (id, states) = house.news(&mut changes, &mut told).await;

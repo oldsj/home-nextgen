@@ -7,7 +7,7 @@
 use std::{
     fs::{self, File, OpenOptions, TryLockError},
     io::{self, ErrorKind, Write},
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, fchown},
     path::{Path, PathBuf},
 };
 
@@ -78,6 +78,7 @@ pub(crate) fn lock(path: &Path) -> Result<File, Error> {
         .truncate(false)
         .mode(0o600)
         .open(beside)?;
+    keep_owner(&file, path)?;
     match file.try_lock() {
         Ok(()) => Ok(file),
         Err(TryLockError::WouldBlock) => Err(Error::State("a running bridge is using it")),
@@ -266,10 +267,24 @@ fn replace(path: &Path, state: &State) -> io::Result<File> {
         .create_new(true)
         .mode(0o600)
         .open(&beside)?;
+    keep_owner(&file, path)?;
     file.write_all(&text)?;
     file.sync_all()?;
     fs::rename(&beside, path)?;
     Ok(folder)
+}
+
+/// Gives a file to whoever owns the state file, if there is one. Root may do something here for the service, and
+/// the service must still be able to read the result.
+fn keep_owner(file: &File, state_file: &Path) -> io::Result<()> {
+    let owner = match fs::metadata(state_file) {
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        about => about?,
+    };
+    if owner.uid() == file.metadata()?.uid() {
+        return Ok(());
+    }
+    fchown(file, Some(owner.uid()), Some(owner.gid()))
 }
 
 fn checksum(json: &[u8]) -> String {

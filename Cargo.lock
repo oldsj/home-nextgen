@@ -277,6 +277,7 @@ dependencies = [
  "getrandom",
  "hkdf",
  "httparse",
+ "if-addrs",
  "log",
  "mdns-sd",
  "serde",

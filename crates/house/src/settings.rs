@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -40,6 +40,14 @@ pub struct Apple {
     pub(crate) setup_code_file: PathBuf,
     /// The devices with a `homekit_id`.
     pub(crate) shown: Vec<(u64, Arc<str>, Kind)>,
+}
+
+impl Apple {
+    /// Who has what is in this file can pair, as long as nobody is paired.
+    #[must_use]
+    pub fn setup_code_file(&self) -> &Path {
+        &self.setup_code_file
+    }
 }
 
 pub(crate) struct DeviceSettings {
@@ -136,7 +144,8 @@ struct HomekitEntry {
 
 impl HomekitEntry {
     /// Who can reach the bridge is a choice, never an accident: other computers only when the
-    /// settings name the network, and then no lock and no door sensor.
+    /// settings name the network, and then no lock and no door sensor. That the network really has
+    /// this address is checked at the start.
     fn check_reach(&self, lock_or_door: Option<&str>) -> Result<(), BadSettings> {
         let Some(network) = &self.announce_on else {
             return if self.listen.ip().is_loopback() {
@@ -335,10 +344,13 @@ impl File {
         if shown.is_empty() {
             return bad("homekit: no device has a `homekit_id`");
         }
-        let locks_or_doors = shown
-            .iter()
-            .filter(|(_, _, kind)| matches!(kind, Kind::Lock | Kind::Door));
-        entry.check_reach(locks_or_doors.map(|(_, name, _)| &**name).next())?;
+        // docs/homekit.md says what the others still need.
+        let ready = |kind| match kind {
+            Kind::Fan | Kind::Light | Kind::Plug => true,
+            Kind::Door | Kind::Lock => false,
+        };
+        let not_ready = shown.iter().find(|(_, _, kind)| !ready(*kind));
+        entry.check_reach(not_ready.map(|(_, name, _)| &**name))?;
         let caller = callers
             .iter()
             .find(|known| **known.caller.name() == *entry.caller);

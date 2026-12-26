@@ -1,5 +1,6 @@
 //! Telling Apple Home that the bridge is here (mDNS, also known as Bonjour).
 
+use std::io::{self, ErrorKind};
 use std::net::IpAddr;
 
 use mdns_sd::{IfKind, ServiceDaemon, ServiceInfo};
@@ -48,9 +49,18 @@ impl Mdns {
         Self::on(IfKind::LoopbackV4)
     }
 
-    /// Everything on this interface's network hears it, for example on `eth0`.
-    pub fn interface(name: &str) -> Result<Self, mdns_sd::Error> {
-        Self::on(IfKind::Name(name.to_owned()))
+    /// Everything on this interface's network hears it, for example on `eth0`. `address` is where the bridge
+    /// listens. It fails unless this interface has it right now: otherwise the bridge would be on another
+    /// network than the one that was named, and nobody would hear the announcement.
+    pub fn interface(name: &str, address: IpAddr) -> io::Result<Self> {
+        let has_it = if_addrs::get_if_addrs()?
+            .iter()
+            .any(|interface| interface.name == name && interface.ip() == address);
+        if !has_it {
+            let why = format!("the network interface {name} doesn't have the address {address}");
+            return Err(io::Error::new(ErrorKind::AddrNotAvailable, why));
+        }
+        Self::on(IfKind::Name(name.to_owned())).map_err(io::Error::other)
     }
 
     fn on(only: IfKind) -> Result<Self, mdns_sd::Error> {
@@ -90,5 +100,22 @@ impl Drop for Mdns {
     fn drop(&mut self) {
         // It says goodbye on its own thread.
         let _ = self.0.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::Ipv4Addr;
+
+    use super::*;
+
+    #[test]
+    fn the_named_network_must_have_the_address() {
+        // What this computer calls itself: Linux or a Mac.
+        let on =
+            |address: Ipv4Addr| ["lo", "lo0"].map(|name| Mdns::interface(name, address.into()));
+        assert!(on(Ipv4Addr::LOCALHOST).iter().any(Result::is_ok));
+        assert!(on(Ipv4Addr::new(192, 0, 2, 7)).iter().all(Result::is_err));
+        assert!(Mdns::interface("no-such-network", Ipv4Addr::LOCALHOST.into()).is_err());
     }
 }

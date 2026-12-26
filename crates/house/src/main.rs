@@ -56,9 +56,12 @@ fn new_bridge(path: &str) -> Result<(), Box<dyn Error>> {
 fn forget_controllers(path: &str) -> Result<(), Box<dyn Error>> {
     let settings = read(path)?.apple.ok_or("there is no [homekit] in it")?;
     apple::forget_controllers(&settings)?;
+    let code_file = settings.setup_code_file().display();
     println!(
         "Nobody is paired any more. From the next start, whoever has the setup code can pair."
     );
+    println!("If somebody has it who shouldn't, delete {code_file} first, and make a new one with");
+    println!("`house new-bridge`.");
     Ok(())
 }
 
@@ -78,11 +81,11 @@ async fn run(path: &str) -> Result<(), Box<dyn Error>> {
     tokio::select! {
         result = http::serve(listener, hub.clone()) => Ok(result?),
         () = hub.run() => Err("the rules stopped".into()),
-        result = async {
+        never = async {
             match apple {
                 Some(apple) => apple::serve(apple, &hub).await,
                 None => std::future::pending().await,
             }
-        } => result,
+        } => match never {},
     }
 }
