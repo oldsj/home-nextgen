@@ -158,6 +158,9 @@ struct Inner {
     /// The times that the rules get count from here.
     start: Instant,
     changes: broadcast::Sender<Device>,
+    /// The same without the locks, for callers who may not see them. In one channel, a busy lock
+    /// would push out what they may see, and they could tell.
+    changes_without_locks: broadcast::Sender<Device>,
     core: Mutex<Core>,
 }
 
@@ -243,6 +246,7 @@ impl Hub {
             inner: Arc::new(Inner {
                 start: Instant::now(),
                 changes: broadcast::Sender::new(WAITING_CHANGES),
+                changes_without_locks: broadcast::Sender::new(WAITING_CHANGES),
                 core: Mutex::new(Core {
                     devices: slots,
                     callers: settings.callers,
@@ -380,6 +384,9 @@ impl Hub {
                 slot.log_change(&device);
                 // An error only means that nobody listens.
                 let _ = self.inner.changes.send(device.clone());
+                if device.kind() != Kind::Lock {
+                    let _ = self.inner.changes_without_locks.send(device.clone());
+                }
                 slot.told = device;
             }
         }
@@ -670,8 +677,13 @@ impl Front {
     /// First every device as it is now, then each change.
     #[must_use]
     pub fn changes(&self) -> Changes {
+        let changes = if self.caller.sees(Kind::Lock) {
+            &self.hub.inner.changes
+        } else {
+            &self.hub.inner.changes_without_locks
+        };
         // Listen first, then look: nothing falls in between.
-        let listen = self.hub.inner.changes.subscribe();
+        let listen = changes.subscribe();
         Changes {
             first: self.devices().into(),
             listen,
@@ -686,8 +698,8 @@ pub struct Changes {
     front: Front,
     first: VecDeque<Device>,
     listen: broadcast::Receiver<Device>,
-    /// What this reader heard last about each device, so that it never hears the same again. A
-    /// repeat would tell somebody that a device they can't see had a lot to say.
+    /// What this reader heard last about each device, so that it never hears the same again, even
+    /// when it was too slow.
     told: Vec<Device>,
 }
 
@@ -870,10 +882,15 @@ mod tests {
         let house = House::new();
         let mut guest = house.hub.front("guest").unwrap().changes();
         assert_eq!(guest.next().await.state, State::Door(Door::Unknown));
+        house.door.report(State::Door(Door::Open));
+        house.door.report(State::Door(Door::Closed));
         for _ in 0..WAITING_CHANGES {
             house.bolt.link.report(State::Lock(Bolt::Locked));
             house.bolt.link.report(State::Lock(Bolt::Unlocked));
         }
+        // The guest hears every step of the door, as if the lock had said nothing.
+        assert_eq!(guest.next().await.state, State::Door(Door::Open));
+        assert_eq!(guest.next().await.state, State::Door(Door::Closed));
         assert!(timeout(TICK, guest.next()).await.is_err());
     }
 
