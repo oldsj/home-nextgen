@@ -164,6 +164,26 @@ async fn a_late_or_repeated_request_doesnt_open_the_lock() {
     );
 }
 
+/// Controllers read everything first and then say what they follow. The door may open in between.
+#[tokio::test]
+async fn a_change_between_reading_and_following_isnt_lost() {
+    let rig = Rig::new().await;
+    let owner = rig.let_in("owner", true);
+    let mut line = rig.session(&owner).await;
+    rig.bridge.changed(LIGHT, State::On(true)).unwrap(); // old news by the time it reads
+    line.get("/accessories").await;
+    let open = State::Contact(Contact::Open);
+    rig.bridge.changed(DOOR, open).unwrap();
+    assert_eq!(line.get("/characteristics?id=3.21").await.0, 200);
+    assert!(line.events.is_empty(), "it doesn't follow anything yet");
+    let follow = json!({ "characteristics": [
+        { "aid": LIGHT, "iid": 11, "ev": true }, { "aid": DOOR, "iid": 51, "ev": true },
+    ] });
+    assert_eq!(line.json("PUT", "/characteristics", &follow).await.0, 204);
+    let door = json!({ "characteristics": [{ "aid": DOOR, "iid": 51, "value": 1 }] });
+    assert_eq!(line.event().await, door);
+}
+
 /// A controller that was told "no answer" doesn't know the state any more, so it hears it again.
 #[tokio::test]
 async fn a_device_that_answers_again_is_heard_even_if_nothing_changed() {

@@ -70,17 +70,19 @@ struct Session {
     incoming: Direction,
     outgoing: Direction,
     plain: Vec<u8>,
-    following: BTreeMap<Place, Followed>,
+    known: BTreeMap<Place, Known>,
     prepared: Option<Prepared>,
     _seat: OwnedSemaphorePermit,
 }
 
-/// Something the controller wants to hear about.
-struct Followed {
+/// Something the controller has read, or wants to hear about.
+struct Known {
     /// The last change it was told, or that it didn't need to hear.
     seen: u64,
     /// What it thinks the value is. It isn't told its own change.
     told: Option<State>,
+    /// It wants to hear about it. When that comes after a read, a change in between still counts.
+    follows: bool,
 }
 
 /// A timed write that may come.
@@ -118,9 +120,18 @@ impl Session {
             incoming: Direction::from_controller(secret.as_bytes())?,
             outgoing: Direction::to_controller(secret.as_bytes())?,
             plain: Vec::new(),
-            following: BTreeMap::new(),
+            known: BTreeMap::new(),
             prepared: None,
             _seat: seat,
+        })
+    }
+
+    /// `now` is the last change there was, for something it hears of for the first time.
+    fn known(&mut self, place: Place, now: u64) -> &mut Known {
+        self.known.entry(place).or_insert(Known {
+            seen: now,
+            told: None,
+            follows: false,
         })
     }
 }
@@ -227,12 +238,13 @@ impl<D: Devices> Connection<D> {
         let mut events = Vec::new();
         {
             let latest = self.shared.news.latest();
-            for (place, followed) in &mut session.following {
+            let following = session.known.iter_mut().filter(|(_, known)| known.follows);
+            for (place, known) in following {
                 if let Some((count, state)) = latest.get(place)
-                    && *count > followed.seen
+                    && *count > known.seen
                 {
-                    followed.seen = *count;
-                    if followed.told.replace(*state) != Some(*state) {
+                    known.seen = *count;
+                    if known.told.replace(*state) != Some(*state) {
                         events.push(
                             json!({ "aid": place.0, "iid": place.1, "value": state.to_json() }),
                         );
@@ -394,7 +406,8 @@ async fn read<D: Devices>(
                 json.insert("type".into(), found.kind().into());
             }
             if wants("ev") {
-                json.insert("ev".into(), session.following.contains_key(place).into());
+                let follows = session.known.get(place).is_some_and(|known| known.follows);
+                json.insert("ev".into(), follows.into());
             }
         }
         list.push(Value::Object(json));
@@ -415,6 +428,7 @@ async fn read_all<D: Devices>(
 ) -> Vec<Result<Value, i32>> {
     let mut results = Vec::with_capacity(places.len());
     let mut reads = JoinSet::new();
+    let now = shared.news.count();
     for (index, place) in places.iter().copied().enumerate() {
         results.push(match shared.database.find(place) {
             None => Err(NOT_FOUND),
@@ -425,8 +439,10 @@ async fn read_all<D: Devices>(
                 Source::Live(property) => {
                     // Unless it answers, the controller shows an error from here on, not what it was told
                     // before. So it must hear the next change, even back to the same value.
-                    if let Some(followed) = session.following.get_mut(&place) {
-                        followed.told = None;
+                    let known = session.known(place, now);
+                    known.told = None;
+                    if !known.follows {
+                        known.seen = now;
                     }
                     let (shared, property) = (Arc::clone(shared), *property);
                     reads.spawn(async move {
@@ -453,8 +469,8 @@ async fn read_all<D: Devices>(
         let Ok((index, place, state)) = done else {
             continue;
         };
-        if let (Ok(state), Some(followed)) = (state, session.following.get_mut(&place)) {
-            followed.told = Some(state);
+        if let (Ok(state), Some(known)) = (state, session.known.get_mut(&place)) {
+            known.told = Some(state);
         }
         if let Some(result) = results.get_mut(index) {
             *result = state.map(State::to_json).map_err(Refusal::status);
@@ -500,8 +516,8 @@ async fn write<D: Devices>(
 
     for (index, place, state, result) in write_all(shared, &session.controller, until, states).await
     {
-        if let Some(followed) = session.following.get_mut(&place) {
-            followed.told = result.is_ok().then_some(state);
+        if let Some(known) = session.known.get_mut(&place) {
+            known.told = result.is_ok().then_some(state);
         }
         if let Some(status) = statuses.get_mut(index) {
             *status = result.err().unwrap_or(0);
@@ -547,13 +563,12 @@ fn check_write<D: Devices>(
     match wanted.ev {
         Some(true) if !found.may("ev") => return Err(NO_EVENTS),
         Some(true) => {
-            session.following.entry(place).or_insert(Followed {
-                seen: shared.news.count(),
-                told: None,
-            });
+            session.known(place, shared.news.count()).follows = true;
         }
         Some(false) => {
-            session.following.remove(&place);
+            if let Some(known) = session.known.get_mut(&place) {
+                known.follows = false;
+            }
         }
         None => {}
     }

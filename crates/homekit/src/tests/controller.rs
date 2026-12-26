@@ -46,6 +46,8 @@ pub(super) struct Line {
     pub(super) stream: TcpStream,
     pub(super) session: Option<(Direction, Direction)>,
     received: Vec<u8>,
+    /// What came out of the frames and wasn't read yet: an event can come right behind an answer.
+    plain: Vec<u8>,
     pub(super) events: VecDeque<Value>,
 }
 
@@ -62,6 +64,7 @@ impl Line {
             stream,
             session: None,
             received: Vec::new(),
+            plain: Vec::new(),
             events: VecDeque::new(),
         }
     }
@@ -82,12 +85,14 @@ impl Line {
 
     /// The next message, as its status line and body. `None` when the bridge hung up.
     async fn message(&mut self) -> Option<(String, Vec<u8>)> {
-        let mut plain = Vec::new();
         loop {
-            match &mut self.session {
-                Some((_, incoming)) => incoming.open(&mut self.received, &mut plain).unwrap(),
-                None => plain = self.received.clone(),
-            }
+            let plain = match &mut self.session {
+                Some((_, incoming)) => {
+                    incoming.open(&mut self.received, &mut self.plain).unwrap();
+                    &mut self.plain
+                }
+                None => &mut self.received,
+            };
             if let Some(end) = plain.windows(4).position(|four| four == b"\r\n\r\n") {
                 let head = String::from_utf8(plain[..end].to_vec()).unwrap();
                 let size = head
@@ -95,15 +100,10 @@ impl Line {
                     .find_map(|line| line.strip_prefix("Content-Length: "));
                 let size = end + 4 + size.map_or(0, |size| size.parse().unwrap());
                 if plain.len() >= size {
-                    if self.session.is_none() {
-                        self.received.drain(..size);
-                    } else {
-                        // Each message of the bridge starts in a new frame.
-                        assert_eq!(plain.len(), size);
-                    }
+                    let message: Vec<u8> = plain.drain(..size).collect();
                     return Some((
                         head.lines().next().unwrap().to_owned(),
-                        plain[end + 4..size].to_vec(),
+                        message[end + 4..].to_vec(),
                     ));
                 }
             }
