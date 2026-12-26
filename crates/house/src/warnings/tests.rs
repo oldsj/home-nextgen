@@ -11,6 +11,7 @@ use tokio::time::{advance, timeout};
 
 use super::*;
 use crate::hub::{Driver, Job};
+use crate::pretend::{LeakMove, Pretend};
 use crate::{Front, Settings};
 use pretend_phone::{Mood, PretendPhone};
 
@@ -104,6 +105,17 @@ async fn water_is_told_each_time_it_comes() {
     // Wet from the first word on, such as after a restart.
     let mut house = House::new();
     house.sink.link.report(State::Leak(Leak::Wet));
+    assert_eq!(house.told(), ["Water kelp-sink"]);
+
+    // It was cut off, and passes on late what it saw.
+    let mut house = House::new();
+    house.sink.link.report(State::Leak(Leak::Dry));
+    house.wait(MINUTE).await;
+    let earlier = Instant::now();
+    house.wait(MINUTE).await;
+    house.sink.link.lost();
+    let wet = State::Leak(Leak::Wet);
+    house.sink.link.report_at(wet, Some(earlier));
     assert_eq!(house.told(), ["Water kelp-sink"]);
 }
 
@@ -229,8 +241,6 @@ async fn a_text_waits_until_it_is_sent_or_over() {
     // Somebody looked after the lock before the text could go out.
     queue.take(start, news(What::Lock, "sea-bolt", true));
     assert_eq!(names(&queue, start), ["kelp-sink", "sea-fan"]);
-    assert!(!queue.is_stuck(start + STUCK_AFTER - MINUTE));
-    assert!(queue.is_stuck(start + STUCK_AFTER));
 
     // The same again soon after isn't lost, only later.
     let water = queue.due(start).remove(0);
@@ -242,6 +252,27 @@ async fn a_text_waits_until_it_is_sent_or_over() {
     // Another sensor doesn't wait for it.
     queue.take(start + MINUTE, news(What::Water, "kelp-tub", false));
     assert_eq!(names(&queue, start + MINUTE), ["kelp-tub", "sea-fan"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_broken_way_to_the_phone_is_noticed_even_when_each_warning_ends() {
+    let mut queue = Queue::default();
+    let start = Instant::now();
+    for minute in 0..15 {
+        let now = start + minute * MINUTE;
+        queue.take(now, news(What::Lock, "sea-bolt", false));
+        queue.failed(now);
+        queue.take(now, news(What::Lock, "sea-bolt", true));
+        assert!(!queue.is_stuck(now), "{minute}");
+    }
+    let later = start + STUCK_AFTER;
+    queue.failed(later);
+    assert!(queue.is_stuck(later));
+    // Nothing was tried for a while, so nobody knows whether it still is.
+    assert!(!queue.is_stuck(later + STUCK_AFTER));
+    queue.failed(later);
+    queue.sent(later, What::Lock, &"sea-bolt".into());
+    assert!(!queue.is_stuck(later));
 }
 
 const KEY: &str = "made-up-key";
@@ -297,7 +328,7 @@ async fn a_text_arrives_once_and_even_after_trouble() {
 
     phone.mood(Mood::Busy);
     house.bolt.link.report(State::Lock(Bolt::Jammed));
-    for mood in [Mood::Busy, Mood::Refuses, Mood::Stuck] {
+    for mood in [Mood::Busy, Mood::Refuses, Mood::Moved, Mood::Stuck] {
         phone.mood(mood);
         let before = phone.heard();
         if mood == Mood::Stuck {
@@ -323,6 +354,44 @@ async fn the_watcher_hears_nothing_when_the_rules_stand_still() {
     assert_eq!(phone.heard().still_here, 0);
     house.hub.tick(NOON);
     soon(phone.until(|heard| heard.still_here >= 2)).await;
+
+    // Nor right after a start, or one that starts again and again would sound healthy.
+    let phone = PretendPhone::start(0, KEY).await;
+    let before = Instant::now();
+    let (house, _running) = start(&phone, KEY);
+    house.hub.tick(NOON);
+    soon(phone.until(|heard| heard.still_here > 0)).await;
+    assert!(before.elapsed() >= FAST.still_here);
+}
+
+/// The whole way, as the service itself starts it.
+#[tokio::test]
+async fn a_house_with_warnings_in_its_settings_sends_them() {
+    let phone = PretendPhone::start(0, KEY).await;
+    let address = phone.address;
+    let (key, still_here) = (secret(KEY), secret(&format!("http://{address}/still-here")));
+    let settings = format!(
+        r#"{HOUSE}
+        callers = [{{ name = "tester", may = ["read", "pretend"] }}]
+        [warnings]
+        send_to = "http://{address}/tide-cottage"
+        key_file = {key:?}
+        still_here_file = {still_here:?}
+        "#
+    );
+    let callers = HOUSE.lines().find(|line| line.contains("callers")).unwrap();
+    let settings = settings.replacen(callers, "", 1);
+    let hub = Hub::start(Settings::parse(&settings).unwrap()).unwrap();
+    let wet = Pretend::Leak(LeakMove::Wet);
+    hub.front("tester")
+        .unwrap()
+        .pretend("kelp-sink", wet)
+        .unwrap();
+    let heard = soon(phone.until(|heard| !heard.texts.is_empty())).await;
+    assert_eq!(heard.texts, ["5 Kelp sink: there is water."]);
+    for file in [key, still_here] {
+        fs::remove_file(file).unwrap();
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -333,13 +402,13 @@ async fn it_is_not_well_when_a_text_is_stuck_or_the_rules_are() {
     assert!(why(&house, &queue).unwrap().contains("rules"));
     house.wait(MINUTE).await;
     assert_eq!(why(&house, &queue), None);
-    queue.take(Instant::now(), news(What::Fan, "sea-fan", false));
+    queue.failed(Instant::now());
     house.wait(STUCK_AFTER - MINUTE).await;
+    queue.failed(Instant::now());
     assert_eq!(why(&house, &queue), None);
     house.wait(MINUTE).await;
     assert!(why(&house, &queue).unwrap().contains("delivered"));
-    let fan = queue.due(Instant::now()).remove(0);
-    queue.sent(Instant::now(), fan.0, &fan.1);
+    queue.sent(Instant::now(), What::Fan, &"sea-fan".into());
     assert_eq!(why(&house, &queue), None);
     advance(Duration::from_secs(11)).await;
     assert!(why(&house, &queue).unwrap().contains("rules"));

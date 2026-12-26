@@ -5,7 +5,7 @@
 //! cargo run -p house --example pretend-phone -- 7140 made-up-key
 //! ```
 //!
-//! Type `fine`, `refuses`, `busy` or `stuck` to change its mood.
+//! Type `fine`, `refuses`, `busy`, `moved` or `stuck` to change its mood.
 
 #![allow(
     clippy::expect_used,
@@ -36,6 +36,8 @@ pub enum Mood {
     Refuses,
     /// It answers that it has no time.
     Busy,
+    /// It says that it lives somewhere else now.
+    Moved,
     /// It never answers.
     Stuck,
 }
@@ -116,6 +118,7 @@ impl PretendPhone {
                     _ if header("authorization") != Some(key) => StatusCode::FORBIDDEN,
                     Mood::Refuses => StatusCode::FORBIDDEN,
                     Mood::Busy => StatusCode::SERVICE_UNAVAILABLE,
+                    Mood::Moved => StatusCode::TEMPORARY_REDIRECT,
                     Mood::Fine | Mood::Stuck => StatusCode::OK,
                 };
                 let priority = header("priority").unwrap_or("none");
@@ -153,6 +156,7 @@ async fn main() {
                 "fine" => Mood::Fine,
                 "refuses" => Mood::Refuses,
                 "busy" => Mood::Busy,
+                "moved" => Mood::Moved,
                 "stuck" => Mood::Stuck,
                 _ => continue,
             });

@@ -111,6 +111,8 @@ delay_minutes = 10
 # key for it. `still_here_file` holds an address outside the house that hears from us every five
 # minutes, such as one from healthchecks.io, and warns by itself when it hasn't for 15. Both files are
 # secrets that only you can read (chmod 600), and stay out of Git. `house test-warnings` tries both.
+# Of the addresses that healthchecks.io gives, take the one with the check's name in it. To the other
+# kind it always says yes, even when there is no such check, and then nobody would ever warn.
 #
 # To try it, start a pretend phone with
 #   cargo run -p house --example pretend-phone -- 7140 made-up-key

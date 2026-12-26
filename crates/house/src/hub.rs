@@ -493,6 +493,10 @@ impl Hub {
             for slot in &mut core.devices {
                 slot.lock_event(now, Event::Tick, None);
                 if slot.went_quiet(now) {
+                    log(format_args!(
+                        "ALERT {}: it says nothing any more",
+                        slot.name
+                    ));
                     core.warnings.tell(Warning::QuietSensor, &slot.name, false);
                 }
             }
@@ -552,8 +556,17 @@ impl Hub {
                             },
                         );
                     }
-                    if !state.is_unknown() && slot.is_heard(at) {
-                        let name = Arc::clone(&slot.name);
+                    let name = Arc::clone(&slot.name);
+                    // Whatever its time says: a sensor that was cut off can pass it on late, and it
+                    // was wet.
+                    let water = State::Leak(Leak::Wet);
+                    let is_new = state == water && slot.told.state != water;
+                    let is_back = !state.is_unknown() && slot.is_heard(at);
+                    if is_new {
+                        log(format_args!("ALERT {name}: there is water"));
+                        core.warnings.tell(Warning::Water, &name, false);
+                    }
+                    if is_back {
                         core.warnings.tell(Warning::QuietSensor, &name, true);
                     }
                 }
@@ -710,9 +723,6 @@ impl Slot {
 
     /// Never about a door, or about where the bolt is: that would tell who is home.
     fn warn(&self, new: &Device, warnings: &Warnings) {
-        if new.state == State::Leak(Leak::Wet) {
-            warnings.tell(Warning::Water, &self.name, false);
-        }
         match (self.told.alert, new.alert) {
             (None, Some(_)) => warnings.tell(Warning::Lock, &self.name, false),
             (Some(_), None) => warnings.tell(Warning::Lock, &self.name, true),
@@ -727,9 +737,6 @@ impl Slot {
             log(format_args!("{name}: the state isn't known any more"));
         } else if self.told.state.is_unknown() {
             log(format_args!("{name}: the state is known"));
-        }
-        if new.state == State::Leak(Leak::Wet) {
-            log(format_args!("ALERT {name}: there is water"));
         }
         if new.alert != self.told.alert {
             match new.alert {

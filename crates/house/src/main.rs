@@ -71,8 +71,11 @@ fn forget_controllers(path: &str) -> Result<(), Box<dyn Error>> {
 async fn test_warnings(path: &str) -> Result<(), Box<dyn Error>> {
     let settings = read(path)?.warnings.ok_or("there is no [warnings] in it")?;
     warnings::Phone::open(&settings)?.test().await?;
-    println!("Both arrived: the text at the message service, and \"still here\" at the watcher.");
-    println!("Now look at the phone.");
+    println!(
+        "Both were taken. Now look whether they arrived: \"This is only a test.\" on the phone,"
+    );
+    println!("and a visit just now on the watcher's own page. A watcher may say yes to an address");
+    println!("that it doesn't know, and then it never warns.");
     Ok(())
 }
 

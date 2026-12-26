@@ -22,7 +22,7 @@ use crate::outside::{Address, Outside, Problem};
 use crate::settings::{self, BadSettings};
 use crate::{log, secrets};
 
-/// The same warning about the same device comes at most this often.
+/// After a warning was delivered, the same one about the same device waits at least this long.
 const AGAIN_AFTER: Duration = Duration::from_secs(10 * 60);
 /// When a warning can't be delivered for this long, "still here" stops too. Then the watcher outside
 /// is the one who speaks up.
@@ -104,6 +104,9 @@ struct Waiting {
 struct Queue {
     waiting: Vec<Waiting>,
     sent: Vec<(What, Arc<str>, Instant)>,
+    /// The first and the last time that sending failed, since it worked. It isn't about one text: when
+    /// each is over before it goes out, the way to the phone is broken all the same.
+    failing: Option<(Instant, Instant)>,
 }
 
 impl Queue {
@@ -143,11 +146,23 @@ impl Queue {
         self.sent
             .retain(|(it, about, _)| *it != what || about != device);
         self.sent.push((what, Arc::clone(device), now));
+        self.failing = None;
+    }
+
+    /// The way to the phone still doesn't work, as far as anybody tried.
+    fn failing(&self, now: Instant) -> Option<(Instant, Instant)> {
+        self.failing
+            .filter(|(_, last)| now.saturating_duration_since(*last) < STUCK_AFTER)
+    }
+
+    fn failed(&mut self, now: Instant) {
+        let since = self.failing(now).map_or(now, |(since, _)| since);
+        self.failing = Some((since, now));
     }
 
     fn is_stuck(&self, now: Instant) -> bool {
-        let mut waiting = self.waiting.iter();
-        waiting.any(|it| now.saturating_duration_since(it.due) >= STUCK_AFTER)
+        self.failing(now)
+            .is_some_and(|(since, _)| now.saturating_duration_since(since) >= STUCK_AFTER)
     }
 }
 
@@ -260,22 +275,19 @@ pub(crate) async fn run(phone: Phone, mut news: mpsc::Receiver<News>, hub: Hub, 
                 }
             }
             () = until(send_at) => {
-                let mut failed = false;
                 for (what, device) in queue.due(Instant::now()) {
                     let result = phone.send(what.text(&device), what.priority()).await;
                     phone_trouble.say("the phone", result);
-                    failed |= result.is_err();
-                    match result {
-                        Ok(()) => {
-                            log(format_args!("warnings: {device}: sent"));
-                            queue.sent(Instant::now(), what, &device);
-                        }
-                        Err(problem) if problem.is_about_the_way() => break,
-                        Err(_) => {}
-                    }
-                }
-                if failed {
+                    let Err(problem) = result else {
+                        log(format_args!("warnings: {device}: sent"));
+                        queue.sent(Instant::now(), what, &device);
+                        continue;
+                    };
+                    queue.failed(Instant::now());
                     try_at = Instant::now() + pace.try_again;
+                    if problem.is_about_the_way() {
+                        break;
+                    }
                 }
             }
         }

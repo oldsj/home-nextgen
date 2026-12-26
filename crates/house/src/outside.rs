@@ -4,10 +4,10 @@
 //! All that comes back is whether it worked. Nothing that they say out there is read, and no redirect
 //! is followed, so an answer can't be an order, and a key goes nowhere else.
 
-use std::fmt;
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
+use std::{fmt, io};
 
 use http_body_util::Full;
 use hyper::body::Bytes;
@@ -17,13 +17,16 @@ use hyper::http::request::Builder;
 use hyper::{Request, StatusCode, Uri};
 use hyper_util::rt::TokioIo;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::net::TcpStream;
-use tokio::time::timeout;
+use tokio::net::{TcpStream, lookup_host};
+use tokio::task::JoinSet;
+use tokio::time::{sleep, timeout};
 use tokio_rustls::TlsConnector;
 use tokio_rustls::rustls::pki_types::ServerName;
 use tokio_rustls::rustls::{ClientConfig, RootCertStore, crypto::aws_lc_rs};
 
 const MAX_HEAD: usize = 16 * 1024;
+/// How long one of its addresses gets before the next one is tried as well.
+const NEXT_ADDRESS: Duration = Duration::from_millis(300);
 
 /// Where to call. The path can be a secret, so this can't be printed.
 #[derive(Clone)]
@@ -132,12 +135,12 @@ impl Outside {
             // The address was read as one, so only a header could be wrong, and nothing was sent.
             .map_err(|_| Problem::NoConnection)?;
         let call = async {
-            let connect = TcpStream::connect((to.host.as_str(), to.port));
+            let connect = async {
+                let addresses = lookup_host((to.host.as_str(), to.port)).await.ok()?;
+                first(addresses.map(TcpStream::connect)).await
+            };
             let stream = timeout(self.within / 2, connect).await;
-            let stream = stream
-                .ok()
-                .and_then(Result::ok)
-                .ok_or(Problem::NoConnection)?;
+            let stream = stream.ok().flatten().ok_or(Problem::NoConnection)?;
             if !to.secure {
                 return exchange(stream, request).await;
             }
@@ -149,6 +152,26 @@ impl Outside {
             .await
             .unwrap_or(Err(Problem::NoAnswer))
     }
+}
+
+/// The first of these that works. An address that never answers, such as with broken IPv6, doesn't keep
+/// the others waiting.
+async fn first<T: Send + 'static>(
+    tries: impl Iterator<Item = impl Future<Output = io::Result<T>> + Send + 'static>,
+) -> Option<T> {
+    let mut running = JoinSet::new();
+    for (before, one) in (0..).zip(tries) {
+        running.spawn(async move {
+            sleep(NEXT_ADDRESS * before).await;
+            one.await.ok()
+        });
+    }
+    while let Some(done) = running.join_next().await {
+        if let Ok(Some(works)) = done {
+            return Some(works);
+        }
+    }
+    None
 }
 
 async fn exchange<S>(stream: S, request: Request<Full<Bytes>>) -> Result<(), Problem>
@@ -243,6 +266,22 @@ mod tests {
         let answer = outside.call(&address, with_key(), "hello".into()).await;
         assert_eq!(answer, Ok(()));
         assert!(heard.await.unwrap().contains("Bearer made-up-key"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_address_that_never_answers_doesnt_block_the_next() {
+        let address = |works: Option<bool>| async move {
+            match works {
+                Some(true) => Ok(()),
+                Some(false) => Err(io::ErrorKind::ConnectionRefused.into()),
+                None => std::future::pending().await,
+            }
+        };
+        let within =
+            |tries: Vec<Option<bool>>| timeout(WITHIN / 2, first(tries.into_iter().map(address)));
+        let tries = vec![None, None, None, None, Some(false), Some(true)];
+        assert_eq!(within(tries).await, Ok(Some(())));
+        assert_eq!(within(vec![Some(false); 2]).await, Ok(None));
     }
 
     #[test]
