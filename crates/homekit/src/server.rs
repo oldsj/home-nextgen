@@ -33,6 +33,9 @@ pub(crate) struct Limits {
     pub(crate) setup: Duration,
     /// Between two steps of pair-setup, whose arithmetic is heavy for a small computer.
     pub(crate) pace: Duration,
+    /// Before a request of a stranger, and only one of them waits at a time. So all of them together get at most
+    /// 100 answers a second, each of which can cost the arithmetic of pair-verify.
+    pub(crate) turn: Duration,
     /// For a device to answer. Apple Home gives up after about 10 seconds.
     pub(crate) device: Duration,
     /// Connections that didn't pass pair-verify yet. One more pushes out the oldest.
@@ -47,6 +50,7 @@ impl Default for Limits {
             verify: Duration::from_secs(30),
             setup: Duration::from_secs(180),
             pace: Duration::from_millis(500),
+            turn: Duration::from_millis(10),
             device: Duration::from_secs(5),
             strangers: 16,
             sessions: 64,
@@ -64,6 +68,7 @@ pub(crate) struct Shared<D> {
     pub(crate) announcement: Announcement,
     pub(crate) announcer: Option<Box<dyn Announce>>,
     strangers: Mutex<VecDeque<Stranger>>,
+    turn: Semaphore,
 }
 
 /// A connection that didn't pass pair-verify yet.
@@ -96,7 +101,15 @@ impl<D> Shared<D> {
             announcement,
             announcer,
             strangers,
+            turn: Semaphore::new(1),
         }
+    }
+
+    /// Strangers take turns, first come, first served, so a flood of requests costs little and holds up a real
+    /// controller for a fraction of a second.
+    pub(crate) async fn wait_for_turn(&self) {
+        let _turn = self.turn.acquire().await;
+        sleep(self.limits.turn).await;
     }
 
     fn strangers(&self) -> MutexGuard<'_, VecDeque<Stranger>> {

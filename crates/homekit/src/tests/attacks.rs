@@ -2,7 +2,7 @@
 
 use std::{
     sync::{Mutex, Once},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use serde_json::json;
@@ -798,6 +798,38 @@ async fn a_crowd_from_one_address_pushes_out_only_itself() {
     assert_eq!(left(&crowd)[49..], [true]);
     assert_eq!(left(&others), [true; 3]);
     assert!(phone.is_finished() && tablet.is_finished());
+}
+
+/// One pair-verify costs a stranger a hundred bytes, and the bridge a lot of arithmetic.
+#[tokio::test]
+async fn requests_of_strangers_wait_for_each_other() {
+    let rig = Rig::new().await;
+    let owner = rig.let_in("owner", true);
+    let mut session = rig.session(&owner).await;
+    let m1 = tlv::encode(&[(tlv::STATE, &[1]), (tlv::PUBLIC_KEY, &owner.public())]);
+    let ten = request("POST", "/pair-verify", &m1).repeat(10);
+    let flood = async |mut line: Line| {
+        line.send_raw(&ten).await;
+        for _ in 0..10 {
+            assert_eq!(line.reply().await.unwrap().0, 200);
+        }
+    };
+    let began = Instant::now();
+    let floods = async {
+        tokio::join!(
+            flood(rig.line().await),
+            flood(rig.line().await),
+            flood(rig.line().await)
+        );
+        began.elapsed()
+    };
+    let controller = async {
+        assert_eq!(session.get("/characteristics?id=2.11").await.0, 200);
+        began.elapsed()
+    };
+    let (floods, controller) = tokio::join!(floods, controller);
+    assert!(floods >= Duration::from_millis(300), "{floods:?} for 30");
+    assert!(controller < floods); // it has no turn to wait for
 }
 
 #[tokio::test]

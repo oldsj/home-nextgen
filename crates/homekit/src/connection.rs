@@ -170,6 +170,9 @@ impl<D: Devices> Connection<D> {
         let mut chunk = [0; 2048];
         loop {
             while let Some(request) = self.next_request()? {
+                if self.session.is_none() {
+                    self.shared.wait_for_turn().await;
+                }
                 let (response, session) = self.answer(request).await?;
                 self.send(response.encode()).await?;
                 // Not before its answer, which isn't encrypted yet.
