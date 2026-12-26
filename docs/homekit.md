@@ -24,14 +24,14 @@ Memory is resident memory on 64-bit ARM Linux in a container (`experiments/homek
 - Pairing, encrypted sessions, reads, writes, timed writes, events, and adding or removing controllers. No cameras, no Thread, no Bluetooth.
 - The cryptography comes from maintained crates (RustCrypto and dalek). The one part that is ours is SRP, the exchange that proves someone knows the setup code: about 100 lines on top of a big-number crate.
 - A lock takes only timed orders, so one that got stuck on its way can't open the door later.
-- What isn't known is an error, and Apple Home then says that the device doesn't respond. It never shows a guess.
+- What isn't known is an error for whoever asks, and Apple Home then says that the device doesn't respond.
 - The announcement on the network is off. In the made-up house nothing turns it on.
 
 Limits we know of:
 
 - Someone on the same network can use up the 100 tries at the setup code before the first pairing. Then nobody can pair until the owner resets it. They can't get in that way.
 - Strangers can keep the processor busy with setup attempts, within a limit.
-- Apple Home isn't told when a device stops responding. It notices at its next look.
+- **Apple Home isn't told when a device goes silent, a door sensor included.** It shows the last state, such as "closed", until it asks again. The rules aren't fooled: for them the door is unknown.
 - Restoring an old backup of the state file brings removed controllers back.
 
 ## What is proven, and what isn't
@@ -40,8 +40,10 @@ Checked: our own tests, most of which try to break in; `check.py`, with a contro
 
 **Not checked by anyone yet:** a real iPhone and the Home app, a home hub, the announcement on a real network, the small computer itself, and weeks of running.
 
-Before a real lock, all of these:
+Before a real door or lock, all of these:
 
 1. An independent review of the pairing code by a person or tool that had no part in writing it.
 2. A test pairing with a real iPhone, with pretend devices only.
 3. A few weeks of lights or fans without surprises.
+4. A way to tell Apple Home that a door sensor has gone silent.
+5. A decision on whether a broken HomeKit state file may stop the whole service at the start, as it does now, or only Apple Home.
