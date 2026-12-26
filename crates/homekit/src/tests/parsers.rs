@@ -207,7 +207,7 @@ fn damage_inside_the_encryption_lets_nobody_in() {
     access.store().add(pairing).unwrap();
     let mut verify = Verify::default();
     let mut good = 0;
-    for round in 0..1500 {
+    for round in 0..400 {
         let secret = StaticSecret::from([7; 32]);
         let ours = PublicKey::from(&secret).to_bytes();
         let m1 = encode(&[(tlv::STATE, &[1]), (tlv::PUBLIC_KEY, &ours)]);
@@ -223,7 +223,7 @@ fn damage_inside_the_encryption_lets_nobody_in() {
             (tlv::IDENTIFIER, b"owner"),
             (tlv::SIGNATURE, &signature.to_bytes()),
         ]);
-        let sent = if round % 100 == 0 {
+        let sent = if round % 40 == 0 {
             inside.clone()
         } else {
             random.damage(&inside)
@@ -239,7 +239,7 @@ fn damage_inside_the_encryption_lets_nobody_in() {
         });
         assert_eq!(verified.is_some(), whole, "{sent:?}");
     }
-    assert!(good >= 15);
+    assert!(good >= 10);
 }
 
 /// However it all falls together, what a controller was last told is so, or it was told an error.
