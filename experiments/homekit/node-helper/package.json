@@ -1,0 +1,12 @@
+{
+  "name": "homekit-node-helper",
+  "description": "Experiment: HAP-NodeJS beside the Rust service",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "dependencies": {
+    "@homebridge/hap-nodejs": "2.3.1"
+  }
+}
