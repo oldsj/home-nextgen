@@ -19,6 +19,7 @@ use serde_json::{Value, json};
 use tokio::net::TcpStream;
 use tokio::time::{Instant, timeout_at};
 
+use crate::hub::Times;
 use crate::settings::{BadSettings, Bond};
 
 const CONNECT_WITHIN: Duration = Duration::from_secs(2);
@@ -100,7 +101,11 @@ impl Client {
 
     /// Reads something about the device: `""`, `"/state"` or `"/properties"`.
     pub async fn get(&self, what: &str, until: Instant) -> Result<Value, Problem> {
-        let body = self.ask(Method::GET, what, Bytes::new(), until).await?;
+        let times = Times {
+            leave_by: until,
+            until,
+        };
+        let body = self.ask(Method::GET, what, Bytes::new(), times).await?;
         let value: Option<Value> = serde_json::from_slice(&body).ok();
         value.filter(Value::is_object).ok_or(Problem::Odd)
     }
@@ -110,11 +115,11 @@ impl Client {
         &self,
         action: &str,
         argument: Option<u8>,
-        until: Instant,
+        times: Times,
     ) -> Result<(), Problem> {
         let body = argument.map_or(json!({}), |argument| json!({ "argument": argument }));
         let what = format!("/actions/{action}");
-        self.ask(Method::PUT, &what, body.to_string().into(), until)
+        self.ask(Method::PUT, &what, body.to_string().into(), times)
             .await
             .map(drop)
     }
@@ -124,7 +129,7 @@ impl Client {
         method: Method,
         what: &str,
         body: Bytes,
-        until: Instant,
+        times: Times,
     ) -> Result<Bytes, Problem> {
         // Can't fail: the settings only allow digits in the ID.
         let request = Request::builder()
@@ -138,11 +143,12 @@ impl Client {
             .map_err(|_| Problem::Odd)?;
 
         let connect = TcpStream::connect(self.address);
-        let connected = timeout_at(until.min(Instant::now() + CONNECT_WITHIN), connect).await;
+        let connected =
+            timeout_at(times.leave_by.min(Instant::now() + CONNECT_WITHIN), connect).await;
         let Ok(Ok(stream)) = connected else {
             return Err(Problem::NoConnection);
         };
-        timeout_at(until, exchange(stream, request))
+        timeout_at(times.until, exchange(stream, request))
             .await
             .unwrap_or(Err(Problem::NoAnswer))
     }

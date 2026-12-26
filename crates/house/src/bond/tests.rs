@@ -309,6 +309,19 @@ async fn an_order_that_waits_for_the_bond_too_long_never_leaves() {
 }
 
 #[tokio::test]
+async fn a_light_never_comes_on_late() {
+    let house = House::ready(ONLY_PUSH).await;
+    // The brightness arrives, and its answer takes too long.
+    house.bond.mood(Mood::Stuck);
+    let (sent, ()) = tokio::join!(house.light(Some(true), Some(30)), async {
+        sleep(Duration::from_millis(4100)).await;
+        house.bond.mood(Mood::Fine);
+    });
+    assert_eq!(sent, Err(SendError::NotConfirmed));
+    assert_eq!(house.bond.orders(), ["SetBrightness 30"]);
+}
+
+#[tokio::test]
 async fn something_that_is_no_fan_gets_no_order() {
     let house = House::ready(NO_PUSH_NEEDED).await;
     // The next time it is there, it is something else.

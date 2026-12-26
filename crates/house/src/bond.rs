@@ -252,7 +252,11 @@ impl Bond {
             .map(|(action, _)| action)
             .collect();
         }
-        let properties = self.client.get("/properties", until).await?;
+        let properties = match self.client.get("/properties", until).await {
+            // A light works without them.
+            Err(_) if self.fan.is_none() => Value::Null,
+            properties => properties?,
+        };
         let one_button = properties.get("trust_state") == Some(&Value::Bool(false));
         if one_button && !self.one_button {
             let name = &self.name;
@@ -438,12 +442,9 @@ impl Bond {
         }
         let level = brightness.or(self.brightness.waiting());
         let mut lit = false;
-        let mut times = times;
         if let Some(level) = level {
             self.act("SetBrightness", Some(level.percent()), times)
                 .await?;
-            // The first half is done, so the other half goes out too.
-            times.leave_by = times.until;
             self.brightness.done(level);
             // The docs don't say whether this turns the light on. Turning it on twice isn't safe:
             // for some lights that is the same button as off.
@@ -479,7 +480,7 @@ impl Bond {
         if Instant::now() >= times.leave_by {
             return Err(SendError::Offline);
         }
-        let sent = self.client.act(action, argument, times.until).await;
+        let sent = self.client.act(action, argument, times).await;
         sent.map_err(|problem| {
             log(format_args!("{}: {action}: {problem}", self.name));
             if matches!(

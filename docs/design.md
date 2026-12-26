@@ -43,7 +43,7 @@ The driver (`crates/house/src/bond.rs`) speaks Bond's [Local API](https://docs-l
 - When a Bond is silent for 4 seconds, can't be reached, or refuses the token, its fan and light are unknown, and we try again every 5 seconds. An answer that makes no sense, such as speed 9 of 6, is unknown too.
 - An order drops a question that is still open, so an answer from before the order can't undo what came of it.
 
-**Orders** go out once and are never repeated by themselves. Whoever asked hears "done" only when the Bond says so and its state agrees. "Not connected" means that nothing was sent, and "not confirmed" that it may have arrived. An order that hasn't left within 4 seconds isn't sent any more, because Apple Home gives up after 5. An order that left gets 10 seconds for its answer. After one that got none, the fan and its light are unknown until the Bond says how they are.
+**Orders** go out once and are never repeated by themselves. Whoever asked hears "done" only when the Bond says so and its state agrees. "Not connected" means that nothing was sent, and "not confirmed" that it may have arrived. An order that hasn't left within 4 seconds isn't sent any more, because Apple Home gives up after 5. The answer has to come within 10 seconds of the order. After one that got none, the fan and its light are unknown until the Bond says how they are.
 
 **Speed and brightness.** A fan has a few speeds and Apple Home has percent. 40% on a fan with 6 speeds is speed 3, and it stays 40 in Apple Home until the fan is at another speed. A Bond can't take a speed without turning the fan on. So for a fan that is off we keep the speed and use it the next time it is turned on from here. The same goes for the brightness of a light. A restart forgets it.
 
