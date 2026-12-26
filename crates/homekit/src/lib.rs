@@ -52,7 +52,9 @@ mod tests;
 mod tlv;
 
 use std::{
-    fmt, io,
+    fmt,
+    fs::File,
+    io,
     net::SocketAddr,
     path::{Path, PathBuf},
     sync::Arc,
@@ -67,7 +69,7 @@ pub use announce::{Announce, Announcement, Mdns};
 use accessory::Database;
 use pairing::Access;
 use server::{Limits, Shared, accept};
-use store::Store;
+use store::{Store, lock};
 
 /// What the bridge asks of its caller. Several calls may run at the same time.
 pub trait Devices: Send + Sync + 'static {
@@ -202,12 +204,14 @@ impl Config {
 /// Makes the file with the bridge's identity. It never replaces one: with a new identity, everyone has to set
 /// up the whole home again. So do this once, on purpose, and keep a copy of the file somewhere safe.
 pub fn create_state(state_file: &Path) -> Result<(), Error> {
+    let _lock = lock(state_file)?;
     Store::create(state_file)
 }
 
 /// Forgets who may control the bridge, for when nobody who may is left, or when 100 wrong setup codes locked
-/// pair-setup. It keeps the identity. The bridge mustn't be running.
+/// pair-setup. It keeps the identity. It refuses while the bridge is running.
 pub fn forget_controllers(state_file: &Path) -> Result<(), Error> {
+    let _lock = lock(state_file)?;
     Ok(Store::open(state_file)?.reset()?)
 }
 
@@ -216,6 +220,8 @@ pub struct Bridge<D: Devices> {
     shared: Arc<Shared<D>>,
     address: SocketAddr,
     task: JoinHandle<()>,
+    /// Of the state file.
+    _lock: File,
 }
 
 impl<D: Devices> Bridge<D> {
@@ -236,6 +242,7 @@ impl<D: Devices> Bridge<D> {
         let database = Database::new(&info, accessories)?;
         let listener = TcpListener::bind(address).await?;
         let address = listener.local_addr()?;
+        let lock = lock(&state_file)?;
         let mut store = Store::open(&state_file)?;
         let announcement = Announcement {
             name: info.name,
@@ -260,6 +267,7 @@ impl<D: Devices> Bridge<D> {
             shared,
             address,
             task,
+            _lock: lock,
         })
     }
 

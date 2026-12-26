@@ -5,7 +5,7 @@
 //! identity means setting up the whole home again.
 
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{self, File, OpenOptions, TryLockError},
     io::{self, ErrorKind, Write},
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
@@ -65,6 +65,24 @@ pub(crate) enum NotAdded {
 pub(crate) struct Store {
     path: PathBuf,
     state: State,
+}
+
+/// Keeps the state file for one program, for as long as the result lives. Two would undo each other's changes,
+/// and a controller that was removed would come back.
+pub(crate) fn lock(path: &Path) -> Result<File, Error> {
+    let mut beside = path.as_os_str().to_owned();
+    beside.push(".lock");
+    let file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(beside)?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(TryLockError::WouldBlock) => Err(Error::State("a running bridge is using it")),
+        Err(TryLockError::Error(error)) => Err(error.into()),
+    }
 }
 
 impl Store {

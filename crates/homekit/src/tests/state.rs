@@ -1,9 +1,11 @@
 //! What must stay the same between two runs.
 
-use std::{fs, os::unix::fs::PermissionsExt};
+use std::{fs, os::unix::fs::PermissionsExt, sync::Arc};
 
-use super::{Folder, Rig, accessories, controller::Person, create_state, info};
-use crate::{Error, accessory::Database, store::Store};
+use super::{CODE, Folder, Rig, accessories, controller::Person, create_state, info};
+use crate::{
+    Bridge, Config, Error, SetupCode, accessory::Database, forget_controllers, store::Store,
+};
 
 #[test]
 fn a_state_file_that_isnt_right_is_refused_and_left_alone() {
@@ -68,6 +70,26 @@ async fn what_cant_be_saved_doesnt_happen() {
         assert_eq!(saved.pairings().len(), 1, "a refused change was saved");
     }
     assert_eq!(rig.restart().await.ids(), ["owner"]);
+}
+
+/// Otherwise the one that saves last brings back whom the other one removed.
+#[tokio::test]
+async fn a_state_file_belongs_to_one_program_at_a_time() {
+    let rig = Rig::new().await;
+    rig.let_in("owner", true);
+    let file = rig.folder.state_file();
+    assert!(matches!(forget_controllers(&file), Err(Error::State(_))));
+    let code = SetupCode::new(CODE).unwrap();
+    let config = Config::new(info("Bridge"), code, ([127, 0, 0, 1], 0).into(), &file);
+    let second = Bridge::start(config, &accessories(), Arc::clone(&rig.toys)).await;
+    assert!(matches!(second, Err(Error::State(_))));
+    assert_eq!(rig.ids(), ["owner"]);
+
+    let super::Rig { bridge, folder, .. } = rig;
+    drop(bridge);
+    forget_controllers(&folder.state_file()).unwrap();
+    let store = Store::open(&folder.state_file()).unwrap();
+    assert!(!store.paired());
 }
 
 /// Apple Home hangs rooms and scenes on these. A number may be added, but never changed.
