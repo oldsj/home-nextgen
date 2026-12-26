@@ -10,7 +10,16 @@ A small service that runs the parts of a home that must always work: lights, fan
 - Never guess. What isn't known is shown as unknown, and no rule acts on it.
 - Be small enough for a computer with 1 GB of memory, and for one person to look after.
 
-TVs, cameras, thermostats and calendars are out of scope.
+## What it is for
+
+In the end a home should need no other home automation system beside this one. That doesn't mean building everything again. For each thing, the first of these that fits:
+
+1. **Drop it,** if nobody uses it.
+2. **The maker's own app,** or its own support for Apple Home.
+3. **Something that already runs** by itself.
+4. **A small piece here.** That is for lights, fans, plugs, sensors, the lock and their rules, and for telling another service whether a TV is on.
+
+Cameras, thermostats, cars, solar panels and calendars should end at one of the first three. Screens are a project of their own, which uses the API.
 
 ## The parts
 
@@ -43,6 +52,12 @@ A bolt that is already moving can't be called back. If the door opens in that se
 
 Each caller has its own key and its own list: read, control, lock, unlock. Nothing is allowed by default, and unlocking is never part of something else. For a caller without `lock`, the lock doesn't exist. The settings file holds only hashes of keys.
 
+**A dashboard is a caller too,** like Apple Home, from a project of its own that fits closely with this one:
+
+- It has its own key, with `read` and `control`: orders for lights, fans and plugs. Never `unlock`.
+- It hears about a change at once, without asking again and again. Inside the service, front ends already do. The HTTP API can't yet, and gets it before a dashboard needs it.
+- Each keeps working when the other is down. The house never waits for a dashboard, and one that is too slow loses its connection and starts again with the whole state. A dashboard that has lost the house shows that it doesn't know, not the last thing it heard.
+
 ## Apple Home
 
 We speak HomeKit's own protocol, with our own small server in Rust. [homekit.md](homekit.md) has the comparison, the numbers and what isn't proven yet.
@@ -62,7 +77,7 @@ One thing would be worth it: **an alert when the house goes quiet**, because a s
 
 In this order, each with the owner's yes:
 
-1. Fans or lights only, for a few weeks, beside whatever runs them now. Real drivers, a real iPhone and home hub, and the announcement on the network.
+1. Fans or lights only, for a few weeks, beside whatever runs them now. Each thing moves only when it has proven itself here, and the old way keeps running until then. Real drivers, a real iPhone and home hub, and the announcement on the network.
 2. A backup of the HomeKit state file, and a tested restore. Without it the whole home has to be set up again.
 3. The lock last, after an independent review of the pairing code, those weeks without surprises, and the list below.
 
