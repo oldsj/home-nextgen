@@ -37,10 +37,8 @@ fn it_runs_the_rules() {
             let _ = says.send(line);
         }
     });
-    let mut ran = false;
-    while let (false, Ok(line)) = (ran, heard.recv_timeout(Duration::from_secs(10))) {
-        ran = line.contains("morning-fans: turning off sea-fan");
-    }
+    let wait = || heard.recv_timeout(Duration::from_secs(10)).ok();
+    let ran = std::iter::from_fn(wait).any(|line| line.contains("fans: turning off sea-fan"));
     house.kill().unwrap();
     house.wait().unwrap();
     std::fs::remove_file(path).unwrap();

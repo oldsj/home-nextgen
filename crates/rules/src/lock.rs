@@ -152,7 +152,9 @@ pub struct Keeper {
     /// Orders by auto-lock since the bolt was last locked or the door last open.
     tries: u8,
     alert: Option<Alert>,
-    /// When the bolt was last known locked or the door known open. A jam before that is over.
+    /// The newest report that the bolt is locked or the door open. A jam before that is over. One
+    /// from later still alerts, even if the door stayed open after that report: rather too often
+    /// than too rarely.
     good_at: Duration,
 }
 

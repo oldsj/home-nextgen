@@ -108,13 +108,14 @@ What the lock still needs:
   1. An unlock comes only from a person's order to unlock, and once.
   2. A rule orders only after the whole delay with the door known to be closed and the bolt known to be unlocked, and no person's order in it.
   3. A rule's order lives only while the door is known to be closed. A person's order to lock never lives while it is known to be open.
-  4. There is at most one order. Each ends once, before the next one, and in time.
+  4. There is at most one order. Each ends once, before the next one, and at the latest with the first event after its time is up.
   5. A person hears "done" or "jammed" only because of something the lock said after its driver took that order.
-  6. After three orders of a rule, or a jam, there is no other until the bolt is locked or the door open, and there is an alert.
-  7. When 2 holds and there are tries left, the order does come. Doing nothing would keep all the other promises.
+  6. After three orders of a rule, or a jam from after the bolt was last locked or the door open, there is no other until the bolt is locked or the door open. There is an alert at once for a jam, and for the three as soon as the last is over and no other order is on its way. Otherwise there is none.
+  7. When 2 holds, no late report said otherwise, no other order is on its way and there are tries left, the order does come. Doing nothing would keep all the other promises.
 
-  Who asked, the time stamps, a sleep, the right door and the number of tries are the hub's part. That is tested, not proven.
-- **A driver that keeps its side.** It finishes one movement before it takes the next order, because what the lock says after that counts as the answer. And it passes each report on once: an old "open" that keeps coming back would hold auto-lock off for good, without an alert.
+  The rest is the hub's part, and that is tested, not proven: who asked, the time stamps, a sleep, the right door, the number of tries, and that a driver gets a live order once and one that has ended never.
+- **Drivers that keep their side.** What a lock's driver says after it took an order counts as the answer. So it finishes one movement before it takes the next order, and says nothing about the bolt while it moves. Then it always says where the bolt is, even if that is nothing new, with the hub's time and not the lock's own. Otherwise somebody hears "jammed" about an old jam, or "not confirmed" about a door that did open.
+- **Door reports that are new, and come when they are needed.** An old "open" that keeps coming back would hold auto-lock off for good, without an alert. And after a sleep, or a clock that was set, the hub has to be able to ask: until the sensor speaks again, the door is unknown, and a person can lock it while it is open.
 - **Two door reports with the same time.** The last to arrive wins, so "closed" can beat an "open" that is really newer. A driver that passes on a device's own rough times would need "open" to win.
 - **An alert when the bolt goes out while the door opens.** The person who gave the order hears about it, but nobody else does.
 - **A silent door sensor in Apple Home**, and HomeKit apart from the rules. See [homekit.md](homekit.md).

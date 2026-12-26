@@ -140,6 +140,10 @@ impl BoltJob {
     /// Which way to turn, or `None` when the order is over, such as because the door opened.
     /// There is no other way to find out, so a driver can't forget to ask. Call it last, right
     /// before the bolt moves: a bolt that is moving can't be called back.
+    ///
+    /// From here on, what the driver says about the bolt is the answer. So it says nothing until
+    /// the movement is over, and then always where the bolt is, even if that is nothing new, with
+    /// [`Link::report`] and not with the lock's own time.
     pub fn take(self, link: &Link) -> Option<Turn> {
         link.hub.take(&link.name)
     }
@@ -486,7 +490,9 @@ impl Hub {
 
 impl Core {
     /// The steady clock stops while the computer sleeps, so old reports look new. The wall clock
-    /// doesn't stop. Setting it looks the same, forward or back, and costs little.
+    /// doesn't stop. Setting it by more than [`SLEPT`] looks the same, forward or back. Then a door
+    /// that was known to be open is unknown until its next report, and a person's order to lock
+    /// isn't refused.
     fn forget_after_sleep(&mut self, start: Instant, now: Duration) {
         let (steady, wall) = (self.last.0.elapsed(), wall_clock(start));
         let apart = match wall.duration_since(self.last.1) {
@@ -663,7 +669,7 @@ async fn wait(answered: oneshot::Receiver<Result<(), SendError>>) -> Result<(), 
 }
 
 /// In tests it follows the pretend steady clock. Otherwise every step of that would look like a
-/// wall clock that was set back.
+/// wall clock that was set back. So no test notices if the service stops asking the real one.
 fn wall_clock(start: Instant) -> SystemTime {
     if cfg!(test) {
         SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000) + start.elapsed()
@@ -1118,7 +1124,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_sleep_is_noticed_however_short_and_whatever_the_wall_clock_says() {
+    async fn a_sleep_of_seconds_is_noticed_and_so_is_a_clock_that_was_set_back() {
         let (short, back) = (Duration::from_secs(5), Duration::from_secs(3600));
         for slept in [true, false] {
             let mut house = House::new();

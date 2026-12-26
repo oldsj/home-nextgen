@@ -370,6 +370,20 @@ impl Witness {
         if self.rule_orders >= TRIES && self.on_its_way.is_none() && keeper.alert().is_none() {
             return Err("the last try is over, and nobody is told".into());
         }
+        // A false alert is soon ignored, and one about a jam stops auto-lock.
+        let trying = self.on_its_way.is_some_and(|order| order.by_rule);
+        match keeper.alert() {
+            Some(Alert::Jammed) if !self.jammed => return Err("a jam that isn't".into()),
+            Some(Alert::NotLocking) if trying || self.rule_orders < TRIES => {
+                return Err("it gave up too early".into());
+            }
+            _ => {}
+        }
+        // Doing nothing would keep all the other promises.
+        let may_try = self.on_its_way.is_none() && self.rule_orders < TRIES;
+        if may_try && self.check_rule(Turn::Lock).is_ok() {
+            return Err("it should have locked".into());
+        }
         seen.gave_up += u64::from(keeper.alert() == Some(Alert::NotLocking));
         Ok(())
     }
