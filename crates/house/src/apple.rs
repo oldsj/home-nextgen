@@ -244,6 +244,13 @@ fn states(state: State) -> Vec<Shown> {
 
 /// What a write in Apple Home asks for. `None`: nothing that a device can do.
 fn command(kind: Kind, states: &[Shown]) -> Option<Command> {
+    // A lock has nothing else to write, so nothing can be mixed into its order.
+    if let &[Shown::LockTarget(target)] = states {
+        return Some(Command::Turn(match target {
+            LockTarget::Locked => Turn::Lock,
+            LockTarget::Unlocked => Turn::Unlock,
+        }));
+    }
     let (mut on, mut level) = (None, None);
     for state in states {
         match *state {
@@ -253,13 +260,7 @@ fn command(kind: Kind, states: &[Shown]) -> Option<Command> {
                 Some(wanted) => level = Some(wanted),
                 None => on = Some(false),
             },
-            Shown::LockTarget(target) => {
-                return Some(Command::Turn(match target {
-                    LockTarget::Locked => Turn::Lock,
-                    LockTarget::Unlocked => Turn::Unlock,
-                }));
-            }
-            Shown::Contact(_) | Shown::Lock(_) => return None,
+            Shown::LockTarget(_) | Shown::Contact(_) | Shown::Lock(_) => return None,
         }
     }
     Some(Command::Set(match kind {
@@ -477,6 +478,7 @@ mod tests {
 
     use super::*;
     use crate::Settings;
+    use crate::hub::Job;
     use crate::pretend::{BoltMove, DoorMove, Pretend};
 
     const HOUSE: &str = r#"
@@ -707,6 +709,42 @@ mod tests {
         ] {
             assert_eq!(fan(&states), wanted, "{states:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn off_and_zero_reach_a_fan_as_one_order_and_apple_home_looks_again() {
+        const FAN: u64 = 2;
+        let mut settings = Settings::parse(
+            r#"
+            listen = "127.0.0.1:0"
+            devices = [{ name = "sea-fan", kind = "fan", homekit_id = 2 }]
+            callers = [{ name = "homekit", may = ["read", "control"] }]
+            [homekit]
+            caller = "homekit"
+            name = "Tide Cottage"
+            listen = "127.0.0.1:0"
+            state_file = "bridge.json"
+            setup_code_file = "setup-code"
+            "#,
+        )
+        .unwrap();
+        let apple = settings.apple.take().unwrap();
+        let (hub, drivers) = Hub::new(settings);
+        let mut fan = drivers.into_iter().next().unwrap();
+        let (house, mut told) = House::new(&apple, &hub).unwrap();
+        let both = [Shown::Active(false), Shown::Speed(0)];
+        let (written, ()) = tokio::join!(house.write_together(FAN, &both), async {
+            let Some(Job::Set(job)) = fan.jobs.recv().await else {
+                panic!("no order")
+            };
+            let order = job.take(&fan.link).unwrap();
+            let (on, speed) = (Some(false), None);
+            assert_eq!(order.setting, Setting::Fan { on, speed });
+            order.answer.send(Ok(())).unwrap();
+        });
+        assert_eq!(written, Ok(()));
+        assert!(fan.jobs.try_recv().is_err(), "a second order");
+        assert_eq!(told.try_recv(), Ok(FAN));
     }
 
     #[test]

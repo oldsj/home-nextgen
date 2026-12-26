@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use jiff::tz::TimeZone;
-use rules::fans::MorningFans;
+use rules::fans::{MorningFans, WINDOW_SECONDS};
 use rules::lock::Limits;
 use rules::{Caller, Kind, Permission};
 use serde::Deserialize;
@@ -514,6 +514,11 @@ impl File {
         let Some(at) = second_of_day(&rule.at) else {
             return bad("morning_fans: `at` is a time such as \"10:30\"");
         };
+        if at + WINDOW_SECONDS > 24 * 3600 {
+            return bad(
+                "morning_fans: `at` is 23:50 or earlier, because the rule needs ten minutes",
+            );
+        }
         // Said here, not taken from the computer: one that was never told would quietly use UTC.
         let Ok(zone) = TimeZone::get(&rule.time_zone) else {
             return bad("morning_fans: `time_zone` is a name such as \"Atlantic/Azores\"");

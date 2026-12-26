@@ -12,7 +12,7 @@ pub struct LocalTime {
 }
 
 /// How long after the set time the rule may still act.
-const WINDOW_SECONDS: u32 = 10 * 60;
+pub const WINDOW_SECONDS: u32 = 10 * 60;
 /// How long to wait before the next try, and before believing that a fan was off all along.
 const MINUTE: u32 = 60;
 
@@ -38,12 +38,12 @@ pub struct MorningFans {
 #[derive(Clone, Debug)]
 struct Watched {
     fan: Arc<str>,
-    /// The date it was last seen to be off.
+    /// The date it was last seen to be off, or given up on.
     done: Option<i64>,
     /// When it was last told to turn off.
     asked: Option<LocalTime>,
-    /// The time isn't up, and it wasn't seen to be off yet.
-    open: bool,
+    /// The date on which it began, while it wasn't seen to be off yet.
+    open: Option<i64>,
 }
 
 /// What there is to do for the fans.
@@ -56,6 +56,7 @@ pub struct Morning {
 }
 
 impl MorningFans {
+    /// The ten minutes have to end on the same date.
     #[must_use]
     pub fn new(at_second: u32, fans: impl IntoIterator<Item = Arc<str>>) -> Self {
         Self {
@@ -66,7 +67,7 @@ impl MorningFans {
                     fan,
                     done: None,
                     asked: None,
-                    open: false,
+                    open: None,
                 })
                 .collect(),
         }
@@ -75,7 +76,8 @@ impl MorningFans {
     /// `is_on` is `None` for a fan whose state isn't known.
     pub fn tick(&mut self, now: LocalTime, is_on: impl Fn(&str) -> Option<bool>) -> Morning {
         let mut morning = Morning::default();
-        let in_time = now.second >= self.at && now.second - self.at < WINDOW_SECONDS;
+        let late = now.second.saturating_sub(self.at) >= WINDOW_SECONDS;
+        let in_time = now.second >= self.at && !late;
         for Watched {
             fan,
             done,
@@ -83,16 +85,15 @@ impl MorningFans {
             open,
         } in &mut self.fans
         {
-            if !in_time {
-                if std::mem::take(open) {
-                    morning.missed.push(Arc::clone(fan));
-                }
+            // A clock that went back a little, to before the time, ends nothing.
+            if let Some(day) = open.take_if(|day| *day != now.day || late) {
+                *done = Some(day);
+                morning.missed.push(Arc::clone(fan));
+            }
+            if !in_time || *done == Some(now.day) {
                 continue;
             }
-            if *done == Some(now.day) {
-                continue;
-            }
-            *open = true;
+            *open = Some(now.day);
             let before = asked.filter(|before| before.day == now.day);
             let waited = |since: u32| now.second.saturating_sub(since) >= MINUTE;
             match is_on(fan) {
@@ -103,7 +104,7 @@ impl MorningFans {
                 // Before the first order, "off" can be up to half a minute old.
                 Some(false) if before.is_some() || waited(self.at) => {
                     *done = Some(now.day);
-                    *open = false;
+                    *open = None;
                 }
                 _ => {}
             }

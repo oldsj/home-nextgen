@@ -77,3 +77,17 @@ fn waits_for_news_but_not_for_long() {
     assert_eq!(morning(300), (vec![300], false));
     assert_eq!(morning(600), (vec![], true));
 }
+
+#[test]
+fn a_clock_that_goes_back_changes_nothing() {
+    // It gave up, and then the same hour comes again.
+    let mut again = rule();
+    assert_eq!(morning(&mut again, 1, |_, _| None), (vec![], true));
+    assert_eq!(morning(&mut again, 1, |_, _| Some(true)), (vec![], false));
+    // One second back, to before the time.
+    let mut rule = rule();
+    rule.tick(at(1, AT), |_| None);
+    assert_eq!(rule.tick(at(1, AT - 1), |_| None), Morning::default());
+    // The computer slept until the next day.
+    assert_eq!(rule.tick(at(2, 0), |_| None).missed.len(), 2);
+}

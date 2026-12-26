@@ -280,6 +280,35 @@ async fn a_refused_level_is_forgotten() {
 }
 
 #[tokio::test]
+async fn a_brightness_that_never_came_isnt_done() {
+    let house = House::ready(ONLY_PUSH).await;
+    house.bond.mood(Mood::NoDim);
+    let sent = house.light(Some(true), Some(30)).await;
+    assert_eq!(sent, Err(SendError::NotConfirmed));
+    let brightness = Level::new(80);
+    let real = Light {
+        on: true,
+        brightness,
+    };
+    assert_eq!(house.state("sea-lamp"), State::Light(Some(real)));
+}
+
+#[tokio::test]
+async fn an_order_that_waits_for_the_bond_too_long_never_leaves() {
+    let house = House::ready(ONLY_PUSH).await;
+    house.bond.change("power", 1);
+    house.fan_is(Some((true, 50))).await;
+    // Before a speed alone it asks whether the fan is on, and gets no answer for a while.
+    house.bond.mood(Mood::Stuck);
+    let (sent, ()) = tokio::join!(house.fan(None, Some(100)), async {
+        sleep(Duration::from_millis(4100)).await;
+        house.bond.mood(Mood::Fine);
+    });
+    assert_eq!(sent, Err(SendError::Offline));
+    assert!(house.bond.orders().is_empty());
+}
+
+#[tokio::test]
 async fn something_that_is_no_fan_gets_no_order() {
     let house = House::ready(NO_PUSH_NEEDED).await;
     // The next time it is there, it is something else.

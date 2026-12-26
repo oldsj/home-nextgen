@@ -17,7 +17,7 @@ use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio::time::{Instant, sleep, sleep_until};
 
-use crate::hub::{Driver, Job, Link, Order, SendError};
+use crate::hub::{Driver, Job, Link, Order, SendError, Times};
 use crate::log;
 use crate::settings;
 pub(crate) use client::read_token;
@@ -67,6 +67,7 @@ pub(crate) async fn run(
         dimmable,
         described: false,
         max_speed: None,
+        one_button: false,
         missing: Vec::new(),
         speed: Asked::default(),
         brightness: Asked::default(),
@@ -108,6 +109,8 @@ struct Bond {
     described: bool,
     /// How many speeds the fan has.
     max_speed: Option<u8>,
+    /// The Bond says that it can't know whether the device is on.
+    one_button: bool,
     /// What the settings need and the Bond doesn't have.
     missing: Vec<&'static str>,
     speed: Asked,
@@ -249,8 +252,16 @@ impl Bond {
             .map(|(action, _)| action)
             .collect();
         }
+        let properties = self.client.get("/properties", until).await?;
+        let one_button = properties.get("trust_state") == Some(&Value::Bool(false));
+        if one_button && !self.one_button {
+            let name = &self.name;
+            log(format_args!(
+                "{name}: trust_state is false, so one button may be both on and off. Asking twice for the same can undo it"
+            ));
+        }
+        self.one_button = one_button;
         if self.fan.is_some() {
-            let properties = self.client.get("/properties", until).await?;
             self.max_speed = number(&properties, "max_speed").filter(|max| (1..=100).contains(max));
             if self.max_speed.is_none() {
                 missing.push("max_speed");
@@ -330,15 +341,15 @@ impl Bond {
         };
         let Some(Order {
             setting,
-            until,
+            times,
             answer,
         }) = job.take(link)
         else {
             return;
         };
         let result = match setting {
-            Setting::Fan { on, speed } => self.set_fan(on, speed, until).await,
-            Setting::Light { on, brightness } => self.set_light(on, brightness, until).await,
+            Setting::Fan { on, speed } => self.set_fan(on, speed, times).await,
+            Setting::Light { on, brightness } => self.set_light(on, brightness, times).await,
             Setting::Plug { .. } => Err(SendError::WrongKind),
         };
         if result.is_err() {
@@ -353,13 +364,18 @@ impl Bond {
         &mut self,
         on: Option<bool>,
         speed: Option<Level>,
-        until: Instant,
+        times: Times,
     ) -> Result<(), SendError> {
+        if !self.described {
+            self.describe(times.until).await.map_err(nothing_sent)?;
+        }
+        // Only a fan has speeds. A wrong ID in the settings could be a fireplace.
+        let max_speed = self.max_speed.ok_or(SendError::Failed)?;
         let on = match (on, speed) {
             (Some(on), _) => on,
             (None, Some(_)) => {
-                // Asked now: a speed would turn on a fan that somebody just turned off.
-                let state = self.state(until).await.map_err(nothing_sent)?;
+                // Asked last: a speed would turn on a fan that somebody just turned off.
+                let state = self.state(times.until).await.map_err(nothing_sent)?;
                 let on = switch(&state, "power").ok_or(SendError::Failed)?;
                 if !on {
                     self.speed.wait(speed);
@@ -370,29 +386,24 @@ impl Bond {
             }
             (None, None) => return Ok(()),
         };
-        if !self.described {
-            self.describe(until).await.map_err(nothing_sent)?;
-        }
-        // Only a fan has speeds. A wrong ID in the settings could be a fireplace.
-        let max_speed = self.max_speed.ok_or(SendError::Failed)?;
         if !on {
-            self.act("TurnOff", None, until).await?;
+            self.act("TurnOff", None, times).await?;
             self.speed.wait(speed);
             return self
-                .confirm(until, |state| switch(state, "power") == Some(false))
+                .confirm(times.until, |state| switch(state, "power") == Some(false))
                 .await;
         }
         let Some(level) = speed.or(self.speed.waiting()) else {
-            self.act("TurnOn", None, until).await?;
+            self.act("TurnOn", None, times).await?;
             return self
-                .confirm(until, |state| switch(state, "power") == Some(true))
+                .confirm(times.until, |state| switch(state, "power") == Some(true))
                 .await;
         };
         let speed = to_speed(level, max_speed);
         // This turns the fan on, too.
-        self.act("SetSpeed", Some(speed), until).await?;
+        self.act("SetSpeed", Some(speed), times).await?;
         self.speed.done(level);
-        self.confirm(until, |state| {
+        self.confirm(times.until, |state| {
             switch(state, "power") == Some(true) && number(state, "speed") == Some(speed)
         })
         .await
@@ -402,12 +413,12 @@ impl Bond {
         &mut self,
         on: Option<bool>,
         brightness: Option<Level>,
-        until: Instant,
+        times: Times,
     ) -> Result<(), SendError> {
         let on = match (on, brightness) {
             (Some(on), _) => on,
             (None, Some(_)) => {
-                let state = self.state(until).await.map_err(nothing_sent)?;
+                let state = self.state(times.until).await.map_err(nothing_sent)?;
                 let on = switch(&state, "light").ok_or(SendError::Failed)?;
                 if !on {
                     self.brightness.wait(brightness);
@@ -419,29 +430,43 @@ impl Bond {
             (None, None) => return Ok(()),
         };
         if !on {
-            self.act("TurnLightOff", None, until).await?;
+            self.act("TurnLightOff", None, times).await?;
             self.brightness.wait(brightness);
             return self
-                .confirm(until, |state| switch(state, "light") == Some(false))
+                .confirm(times.until, |state| switch(state, "light") == Some(false))
                 .await;
         }
+        let level = brightness.or(self.brightness.waiting());
         let mut lit = false;
-        if let Some(level) = brightness.or(self.brightness.waiting()) {
-            self.act("SetBrightness", Some(level.percent()), until)
+        let mut times = times;
+        if let Some(level) = level {
+            self.act("SetBrightness", Some(level.percent()), times)
                 .await?;
+            // The first half is done, so the other half goes out too.
+            times.leave_by = times.until;
             self.brightness.done(level);
             // The docs don't say whether this turns the light on. Turning it on twice isn't safe:
             // for some lights that is the same button as off.
-            let state = self.state(until).await;
+            let state = self.state(times.until).await;
             let state = state.map_err(|_| SendError::NotConfirmed)?;
             lit = switch(&state, "light").ok_or(SendError::NotConfirmed)?;
         }
         if !lit {
-            self.act("TurnLightOn", None, until).await?;
+            let sent = self.act("TurnLightOn", None, times).await;
+            sent.map_err(|why| match why {
+                // The brightness did go out.
+                SendError::Offline if level.is_some() => SendError::NotConfirmed,
+                _ => why,
+            })?;
         }
-        // Not the brightness: a Bond may round it, and what it says is shown anyway.
-        self.confirm(until, |state| switch(state, "light") == Some(true))
-            .await
+        self.confirm(times.until, |state| {
+            // A Bond may round it.
+            let near = |level: Level| {
+                number(state, "brightness").is_some_and(|now| now.abs_diff(level.percent()) <= 5)
+            };
+            switch(state, "light") == Some(true) && level.is_none_or(near)
+        })
+        .await
     }
 
     /// Sends one order, once. After an error nobody repeats it: it may have arrived.
@@ -449,13 +474,12 @@ impl Bond {
         &mut self,
         action: &str,
         argument: Option<u8>,
-        until: Instant,
+        times: Times,
     ) -> Result<(), SendError> {
-        // It waited behind others for too long, and whoever asked was told so. Too late now.
-        if Instant::now() >= until {
-            return Err(SendError::NotConfirmed);
+        if Instant::now() >= times.leave_by {
+            return Err(SendError::Offline);
         }
-        let sent = self.client.act(action, argument, until).await;
+        let sent = self.client.act(action, argument, times.until).await;
         sent.map_err(|problem| {
             log(format_args!("{}: {action}: {problem}", self.name));
             if matches!(

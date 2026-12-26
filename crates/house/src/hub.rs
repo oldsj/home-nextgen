@@ -103,7 +103,6 @@ pub(crate) enum Job {
 /// An order for an ordinary device. It is only worth something for as long as somebody waits.
 pub(crate) struct SetJob {
     order: Order,
-    leave_by: Instant,
     /// How often the computer had slept when it was given.
     sleeps: u64,
 }
@@ -111,9 +110,16 @@ pub(crate) struct SetJob {
 /// What a driver gets when it takes a [`SetJob`].
 pub(crate) struct Order {
     pub setting: Setting,
-    /// When nobody waits for the answer any more. A request that hasn't left by then stays.
-    pub until: Instant,
+    pub times: Times,
     pub answer: Answer,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Times {
+    /// What hasn't left by then doesn't go out: whoever asked may have heard that it failed.
+    pub leave_by: Instant,
+    /// When nobody waits for the answer any more.
+    pub until: Instant,
 }
 
 impl SetJob {
@@ -121,23 +127,22 @@ impl SetJob {
         let now = Instant::now();
         let order = Order {
             setting,
-            until: now + ANSWER_WITHIN,
+            times: Times {
+                leave_by: now + LEAVE_WITHIN,
+                until: now + ANSWER_WITHIN,
+            },
             answer,
         };
-        Self {
-            order,
-            leave_by: now + LEAVE_WITHIN,
-            sleeps,
-        }
+        Self { order, sleeps }
     }
 
     /// What to do, or `None` when it is too late, and then whoever asked hears that nothing was
-    /// sent. Call it right before the device acts. The Bond driver still asks the Bond something
-    /// after this, and doesn't notice a sleep in between: that is good enough for a fan or a light.
+    /// sent. Call it right before the device acts. A driver that still has to ask something first
+    /// checks `leave_by` again. It doesn't notice a sleep then: good enough for a fan or a light.
     pub fn take(self, link: &Link) -> Option<Order> {
         // Through the hub, which notices that the computer slept: the steady clock stood still.
         let sleeps = link.hub.with(|core, _| core.sleeps);
-        if sleeps == self.sleeps && Instant::now() < self.leave_by {
+        if sleeps == self.sleeps && Instant::now() < self.order.times.leave_by {
             return Some(self.order);
         }
         let _ = self.order.answer.send(Err(SendError::Offline));
