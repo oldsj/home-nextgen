@@ -326,12 +326,15 @@ impl<D: Devices> Connection<D> {
             return Ok((Response::empty("400 Bad Request"), None));
         };
         let session = verified.map(|verified| {
-            let seat = Arc::clone(&self.shared.seats)
-                .try_acquire_owned()
-                .map_err(|_| {
-                    log::warn!("too many HomeKit sessions");
-                    Refused
-                })?;
+            let seats = &self.shared.seats;
+            // A guest can't take the last quarter: an admin needs a seat to throw the guest out.
+            let kept = self.shared.limits.sessions / 4;
+            let full = !verified.controller.admin && seats.available_permits() <= kept;
+            let seat = Arc::clone(seats).try_acquire_owned().ok();
+            let seat = seat.filter(|_| !full).ok_or_else(|| {
+                log::warn!("too many HomeKit sessions");
+                Refused
+            })?;
             self.shared.no_stranger(self.id);
             Session::new(verified, seat)
         });

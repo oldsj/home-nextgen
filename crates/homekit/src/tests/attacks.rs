@@ -832,6 +832,26 @@ async fn requests_of_strangers_wait_for_each_other() {
     assert!(controller < floods); // it has no turn to wait for
 }
 
+/// Or the owner couldn't throw the guest out.
+#[tokio::test]
+async fn a_guest_cant_take_every_session() {
+    let rig = Rig::with(Limits {
+        sessions: 8,
+        ..limits()
+    })
+    .await;
+    let (owner, guest) = (rig.let_in("owner", true), rig.let_in("guest", false));
+    let mut guests = Vec::new();
+    for _ in 0..6 {
+        guests.push(rig.session(&guest).await);
+    }
+    assert!(rig.line().await.verify(&guest).await.is_err());
+    let _first = rig.session(&owner).await;
+    let _second = rig.session(&owner).await;
+    let mut one = guests.remove(0);
+    assert_eq!(one.get("/characteristics?id=2.11").await.0, 200);
+}
+
 #[tokio::test]
 async fn a_controller_that_doesnt_listen_is_cut_off() {
     let rig = Rig::new().await;
