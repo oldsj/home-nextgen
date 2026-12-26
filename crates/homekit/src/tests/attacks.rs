@@ -996,7 +996,7 @@ async fn secrets_are_not_logged_or_printed() {
 
 #[test]
 fn a_planted_link_is_never_followed_to_a_new_file() {
-    // Root may run this in a folder that the service can write to, and gives new files to the service.
+    // Root may run this in a folder that the service can write to.
     let folder = Folder::new();
     create_state(&folder.state_file()).unwrap();
     let elsewhere = folder.state_file().with_file_name("elsewhere");

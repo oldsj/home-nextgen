@@ -70,7 +70,7 @@ pub use announce::{Announce, Announcement, Mdns};
 use accessory::Database;
 use pairing::Access;
 use server::{Limits, Shared, accept};
-use store::{Store, keep_owner, lock};
+use store::{Store, check_owner, lock};
 
 /// What the bridge asks of its caller. Several calls may run at the same time.
 pub trait Devices: Send + Sync + 'static {
@@ -219,15 +219,15 @@ pub fn forget_controllers(state_file: &Path) -> Result<(), Error> {
     Ok(Store::open(state_file)?.reset()?)
 }
 
-/// Makes a new file that only the state file's owner can read, such as for the setup code. It never replaces one,
-/// and never follows a link.
+/// Makes a new file that only its owner can read, such as for the setup code. It never replaces one, and it refuses
+/// when somebody else owns the state file.
 pub fn create_beside(state_file: &Path, new: &Path) -> Result<File, Error> {
     let file = OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .open(new)?;
-    keep_owner(&file, state_file)?;
+    check_owner(&file, new, state_file)?;
     Ok(file)
 }
 

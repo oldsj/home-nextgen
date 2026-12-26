@@ -32,7 +32,7 @@ Memory is resident memory on 64-bit ARM Linux in a container (`experiments/homek
 Limits we know of:
 
 - **Apple Home isn't told when a device goes silent, a door sensor included.** It shows the last state, such as "closed", until it asks again. The rules aren't fooled: for them the door is unknown.
-- **Before the first pairing**, someone on the same network can keep the owner waiting, or use up the 100 tries at the setup code. Then nobody can pair until the owner resets it at the computer (`house forget-controllers`). They can't get in that way.
+- **Before the first pairing**, someone on the same network can keep the owner waiting, or use up the 100 tries at the setup code. Then nobody can pair until the owner resets it at the computer (`house forget-controllers`, as the user that the service runs as). They can't get in that way.
 - A flood of connections from one computer can't keep a paired owner out. It costs some processor time and slows down connecting. All strangers together get at most 100 answers a second, which is what the 10 ms are for.
 - When the disk is full, removing a controller fails, with an error, and that controller keeps its access.
 - Restoring an old copy of the state file brings removed controllers back, and nothing lists them yet.

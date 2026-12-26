@@ -7,7 +7,7 @@
 use std::{
     fs::{self, File, OpenOptions, TryLockError},
     io::{self, ErrorKind, Write},
-    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, fchown},
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
 };
 
@@ -72,8 +72,6 @@ pub(crate) struct Store {
 pub(crate) fn lock(path: &Path) -> Result<File, Error> {
     let mut beside = path.as_os_str().to_owned();
     beside.push(".lock");
-    // Only a file that is new here gets another owner. The name could be a link to somebody else's file, made by
-    // whoever may write to this folder, and root would give that file away.
     let new = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -81,7 +79,7 @@ pub(crate) fn lock(path: &Path) -> Result<File, Error> {
         .open(&beside);
     let file = match new {
         Ok(file) => {
-            keep_owner(&file, path)?;
+            check_owner(&file, Path::new(&beside), path)?;
             file
         }
         Err(error) if error.kind() == ErrorKind::AlreadyExists => {
@@ -277,24 +275,27 @@ fn replace(path: &Path, state: &State) -> io::Result<File> {
         .create_new(true)
         .mode(0o600)
         .open(&beside)?;
-    keep_owner(&file, path)?;
+    check_owner(&file, Path::new(&beside), path)?;
     file.write_all(&text)?;
     file.sync_all()?;
     fs::rename(&beside, path)?;
     Ok(folder)
 }
 
-/// Gives a file to whoever owns the state file, if there is one. Root may do something here for the service, and
-/// the service must still be able to read the result. Only for a file that `create_new` just made.
-pub(crate) fn keep_owner(file: &File, state_file: &Path) -> io::Result<()> {
+/// Refuses a file that was just made when somebody else owns the state file, and removes it again. The service
+/// couldn't read it. Giving it away isn't safe: when root runs this in a folder that the service can write to, a
+/// link there can lead anywhere.
+pub(crate) fn check_owner(new: &File, name: &Path, state_file: &Path) -> io::Result<()> {
     let owner = match fs::metadata(state_file) {
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
-        about => about?,
+        about => about?.uid(),
     };
-    if owner.uid() == file.metadata()?.uid() {
+    if owner == new.metadata()?.uid() {
         return Ok(());
     }
-    fchown(file, Some(owner.uid()), Some(owner.gid()))
+    fs::remove_file(name)?;
+    let why = "another user owns the state file: run this as that user";
+    Err(io::Error::new(ErrorKind::PermissionDenied, why))
 }
 
 fn checksum(json: &[u8]) -> String {
