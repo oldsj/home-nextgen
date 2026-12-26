@@ -752,6 +752,7 @@ mod tests {
         callers = [
             { name = "captain", may = ["read", "lock", "unlock"] },
             { name = "guest", may = ["read", "control"] },
+            { name = "button", may = ["control", "lock"] },
         ]
     "#;
     const NOON: LocalTime = LocalTime {
@@ -893,6 +894,22 @@ mod tests {
         assert_eq!(guest.next().await.state, State::Door(Door::Open));
         assert_eq!(guest.next().await.state, State::Door(Door::Closed));
         assert!(timeout(TICK, guest.next()).await.is_err());
+
+        // Too slow for the door itself: still no repeat.
+        for _ in 0..WAITING_CHANGES {
+            house.door.report(State::Door(Door::Open));
+            house.door.report(State::Door(Door::Closed));
+        }
+        assert!(timeout(TICK, guest.next()).await.is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn who_may_not_read_hears_of_no_change() {
+        let house = House::new();
+        let mut button = house.hub.front("button").unwrap().changes();
+        house.door.report(State::Door(Door::Closed));
+        house.bolt.link.report(State::Lock(Bolt::Locked));
+        assert!(timeout(TICK, button.next()).await.is_err());
     }
 
     #[tokio::test(start_paused = true)]
