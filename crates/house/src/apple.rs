@@ -14,16 +14,16 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use homekit::{
-    Accessory, Bridge, Config, Contact, Devices, Info, LockState, LockTarget, Mdns, Property,
-    Refusal, SetupCode, State as Shown,
+    Accessory, Bridge, Config, Contact, Devices, Info, LockState, LockTarget, Property, Refusal,
+    SetupCode, State as Shown,
 };
 use rules::{Bolt, Command, Door, Kind, Level, Setting, State, Turn};
 use tokio::sync::mpsc;
 use tokio::time::{Instant, sleep, timeout};
 
 use crate::hub::{Changes, Device, Front, Hub, SendError};
-use crate::log;
 use crate::settings::Apple;
+use crate::{announcer, log};
 
 /// A bolt takes longer to move than Apple Home likes to wait. When nothing was wrong for this long,
 /// the order counts as accepted, and what came of it follows as a change.
@@ -148,7 +148,7 @@ async fn show(apple: &Apple, hub: &Hub) -> Result<Infallible, Error> {
     let bridge = info(apple.name.clone(), 1, "Bridge");
     let mut config = Config::new(bridge, code, apple.listen, &apple.state_file);
     if let Some(network) = &apple.announce_on {
-        config = config.announce(Mdns::interface(network, apple.listen.ip())?);
+        config = config.announce(announcer::start(network, apple.listen.ip())?);
     }
     let accessories: Vec<Accessory> = apple
         .shown

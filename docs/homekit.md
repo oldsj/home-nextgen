@@ -10,18 +10,18 @@ Apple lets anyone build a HomeKit accessory for their own use, but offers no ser
 
 | | Our own, in Rust | HAP-NodeJS in a helper process | Reviving an old Rust library |
 |---|---|---|---|
-| Memory with 8 controllers | **3.1 MB, whole service** | 96 MB, plus the service | 5 MB, plus the service |
+| Memory with 8 controllers | **4.3 MB, whole service**, and 3.7 MB to announce it on a network | 96 MB, plus the service | 5 MB, plus the service |
 | Start to first answer | 15 ms, 10 of them on purpose | 146 ms | 4 ms |
 | An independent controller's 12 steps | All | All | Not usable as it is |
 | Apple's own protocol code | Passes | Passes | Not tried |
 | Who keeps it safe | We do | Two active maintainers, 20 packages, Node's security releases | Nobody |
-| Processes to look after | 1 | 2 | 1 |
+| Processes to look after | 1, and it looks after the announcer itself | 2 | 1 |
 
 Memory is resident memory on 64-bit ARM Linux in a container (`experiments/homekit/measure.sh`), not on the small computer it is meant for.
 
 **The old library is out.** Nobody maintains it, so reviving it would make it ours to look after anyway.
 
-**The Node helper isn't built, but it is the way back.** It has years of real use, which ours doesn't. But it needs about 30 times the memory and a second process to supervise. When told to use one network address, it still listens on all of them, on purpose, and we would have to keep others out ourselves. Changing over later is real work: our front end is one file (`crates/house/src/apple.rs`), but the service can't talk to a helper yet, and everyone would have to pair again.
+**The Node helper isn't built, but it is the way back.** It has years of real use, which ours doesn't. But it needs about 12 times the memory, and Node to look after. When told to use one network address, it still listens on all of them, on purpose, and we would have to keep others out ourselves. Changing over later is real work: our front end is one file (`crates/house/src/apple.rs`), but the service can't talk to a helper yet, and everyone would have to pair again.
 
 ## What ours does and doesn't do
 
@@ -29,6 +29,7 @@ Memory is resident memory on 64-bit ARM Linux in a container (`experiments/homek
 - The cryptography comes from maintained crates (RustCrypto and dalek). The one part that is ours is SRP, the exchange that proves someone knows the setup code: about 100 lines on top of a big-number crate.
 - A lock takes only timed orders, so one that got stuck on its way can't open the door later.
 - What isn't known is an error for whoever asks, and Apple Home then says that the device doesn't respond.
+- The announcement on the network runs as a process of its own (`crates/house/src/announcer.rs`). It is the only part that listens to everybody before they have shown who they are. It knows nothing but what it announces, goes behind the rules in the queue for the processor, and on Linux it gets 32 MB of memory at most. When it ends, it is started again, and the rules don't notice.
 - Only its own computer can use it, unless the settings name a network (`announce_on`). Then it listens at the computer's address on that network, and announces itself there and nowhere else. The settings are refused when Apple Home would see anything but lights and fans there. The computer needs a fixed address: after a change the service has to be started again. The made-up house doesn't use this.
 
 Limits we know of:
@@ -53,5 +54,5 @@ Before a real door or lock, all of these:
 4. A way to tell Apple Home that a door sensor or a lock has gone silent.
 5. Pairing that is only open for a few minutes, when the owner asks for it.
 6. A removed controller loses its access at once, even when that can't be saved.
-7. HomeKit apart from the rules, so that trouble in one can't stop the other. When HomeKit can't start, such as with a broken state file or no network, the rules already go on without it. A slow disk can still hold them up.
+7. HomeKit apart from the rules, so that trouble in one can't stop the other. The announcement already is. When HomeKit can't start, such as with a broken state file or no network, the rules already go on without it. A slow disk can still hold them up.
 8. A list of who is paired.
