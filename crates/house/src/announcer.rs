@@ -17,13 +17,17 @@ use rustix::process::{Resource, Rlimit, nice, setrlimit};
 use tokio::io::AsyncWriteExt as _;
 use tokio::process::{Child, Command};
 use tokio::sync::watch;
-use tokio::time::{sleep, timeout};
+use tokio::time::{Instant, sleep, timeout};
 
-use crate::log;
+use crate::{apple, log};
 
 /// It needs a tenth of this.
 const MEMORY: u64 = 32 * 1024 * 1024;
+/// After it ended. Each time that it ends soon again, the wait is twice as long, up to the longest.
 const START_AGAIN: Duration = Duration::from_secs(10);
+const LONGEST_WAIT: Duration = Duration::from_secs(5 * 60);
+/// It ran well for this long, so the next wait is a short one again.
+const RAN_WELL: Duration = Duration::from_secs(60);
 const GOODBYE: Duration = Duration::from_secs(3);
 
 /// The service's end. It says goodbye when this is dropped.
@@ -42,6 +46,8 @@ pub(crate) fn start(network: &str, address: IpAddr) -> io::Result<Announcer> {
     let command = move || {
         let mut command = Command::new(&program);
         command.args(["announce", &network]);
+        // Ctrl-C in a terminal is for the service. This one ends after it, with a goodbye.
+        command.process_group(0);
         command
     };
     let (to, latest) = watch::channel(None);
@@ -55,8 +61,10 @@ async fn keep(
     mut latest: watch::Receiver<Option<Announcement>>,
     start_again: Duration,
 ) {
+    let mut wait = start_again;
     loop {
-        let child = command().stdin(Stdio::piped()).kill_on_drop(true).spawn();
+        let started = Instant::now();
+        let child = command().stdin(Stdio::piped()).spawn();
         let why = match child {
             Ok(child) => match feed(child, &mut latest).await {
                 Some(why) => why,
@@ -65,10 +73,14 @@ async fn keep(
             Err(error) => error.to_string(),
         };
         log(format_args!("homekit: the announcer ended: {why}"));
+        if started.elapsed() > RAN_WELL {
+            wait = start_again;
+        }
         tokio::select! {
-            () = sleep(start_again) => {}
+            () = sleep(wait) => {}
             () = gone(&mut latest) => return,
         }
+        wait = (wait * 2).min(LONGEST_WAIT);
     }
 }
 
@@ -87,7 +99,9 @@ async fn feed(
             changed = latest.changed() => {
                 if changed.is_err() {
                     drop(to);
-                    let _ = timeout(GOODBYE, child.wait()).await;
+                    if timeout(GOODBYE, child.wait()).await.is_err() {
+                        let _ = child.start_kill();
+                    }
                     return None;
                 }
                 let now = latest.borrow_and_update().clone();
@@ -104,15 +118,29 @@ async fn gone(latest: &mut watch::Receiver<Option<Announcement>>) {
     while latest.changed().await.is_ok() {}
 }
 
+fn set_limit(what: Resource, most: u64) -> io::Result<()> {
+    let (current, maximum) = (Some(most), Some(most));
+    Ok(setrlimit(what, Rlimit { current, maximum })?)
+}
+
 /// The other process: announces what it reads, until there is no more to read.
 ///
 /// # Errors
 /// When the network isn't there, or what it reads isn't an announcement.
 pub fn announce(network: &str) -> io::Result<()> {
+    apple::log_too();
+    // The announcing itself is on another thread. Without that one this would go on in silence, and
+    // nobody would start a new one.
+    let say = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        say(info);
+        std::process::exit(1);
+    }));
+    // When it reaches its limit, it shouldn't fill the disk either.
+    set_limit(Resource::Core, 0)?;
     // A Mac, which only runs this for a try, doesn't take such a limit.
     if cfg!(target_os = "linux") {
-        let (current, maximum) = (Some(MEMORY), Some(MEMORY));
-        setrlimit(Resource::Data, Rlimit { current, maximum })?;
+        set_limit(Resource::Data, MEMORY)?;
     }
     nice(10)?; // the rules go first
     let mut announcer = None;

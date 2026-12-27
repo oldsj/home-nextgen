@@ -10,18 +10,18 @@ Apple lets anyone build a HomeKit accessory for their own use, but offers no ser
 
 | | Our own, in Rust | HAP-NodeJS in a helper process | Reviving an old Rust library |
 |---|---|---|---|
-| Memory with 8 controllers | **3.1 MB, whole service** | 96 MB, plus the service | 5 MB, plus the service |
+| Memory with 8 controllers | **4.3 MB, whole service**, and 3.7 MB to announce it on a network | 96 MB, plus the service | 5 MB, plus the service |
 | Start to first answer | 15 ms, 10 of them on purpose | 146 ms | 4 ms |
 | An independent controller's 12 steps | All | All | Not usable as it is |
 | Apple's own protocol code | Passes | Passes | Not tried |
 | Who keeps it safe | We do | Two active maintainers, 20 packages, Node's security releases | Nobody |
-| Processes to look after | 1 | 2 | 1 |
+| Processes to look after | 1, and it looks after the announcer itself | 2 | 1 |
 
 Memory is resident memory on 64-bit ARM Linux in a container (`experiments/homekit/measure.sh`), not on the small computer it is meant for.
 
 **The old library is out.** Nobody maintains it, so reviving it would make it ours to look after anyway.
 
-**The Node helper isn't built, but it is the way back.** It has years of real use, which ours doesn't. But it needs about 30 times the memory and a second process to supervise. When told to use one network address, it still listens on all of them, on purpose, and we would have to keep others out ourselves. Changing over later is real work: our front end is one file (`crates/house/src/apple.rs`), but the service can't talk to a helper yet, and everyone would have to pair again.
+**The Node helper isn't built, but it is the way back.** It has years of real use, which ours doesn't. But it needs about 12 times the memory, and Node to look after. When told to use one network address, it still listens on all of them, on purpose, and we would have to keep others out ourselves. Changing over later is real work: our front end is one file (`crates/house/src/apple.rs`), but the service can't talk to a helper yet, and everyone would have to pair again.
 
 ## What ours does and doesn't do
 
