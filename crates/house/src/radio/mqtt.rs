@@ -89,6 +89,8 @@ pub(super) enum Event {
     Message(Message),
     /// From now on every message about our topics comes.
     Listening,
+    /// The answer to a ping. [`Client::give_up`] is later now.
+    Pong,
 }
 
 /// One connection. When it is dropped, so is everything that hasn't left yet.
@@ -186,19 +188,14 @@ impl Client {
 
     /// What comes next. Dropping this loses nothing.
     pub async fn next(&mut self) -> Result<Event, Problem> {
-        loop {
-            match self.packet().await? {
-                Packet::Message(message) => return Ok(Event::Message(message)),
-                Packet::Listening => {
-                    self.open.pop_front();
-                    return Ok(Event::Listening);
-                }
-                Packet::Pong => {
-                    self.open.pop_front();
-                }
-                Packet::Welcome(_) => return Err(Problem::Odd),
-            }
-        }
+        let event = match self.packet().await? {
+            Packet::Message(message) => return Ok(Event::Message(message)),
+            Packet::Listening => Event::Listening,
+            Packet::Pong => Event::Pong,
+            Packet::Welcome(_) => return Err(Problem::Odd),
+        };
+        self.open.pop_front();
+        Ok(event)
     }
 
     async fn packet(&mut self) -> Result<Packet, Problem> {

@@ -369,24 +369,24 @@ async fn an_order_to_a_broker_that_hangs_isnt_done_and_isnt_sent_again() {
     assert!(house.radio.orders().len() <= 1);
 }
 
-#[tokio::test]
-async fn an_order_from_before_a_reconnect_or_too_late_doesnt_leave() {
-    let broker = PretendRadio::start(0, "sea", "made-up").await;
+/// A connection without a house around it.
+fn alone(broker: &PretendRadio, pace: Pace) -> (Radio, mpsc::Sender<Outgoing>) {
     let SocketAddr::V4(address) = broker.address else {
         panic!("not IPv4")
     };
-    let (_out, outgoing) = mpsc::channel(1);
-    let mut radio = Radio {
-        settings: settings::Mqtt {
-            address,
-            user: "sea".into(),
-            password_file: "/nowhere".into(),
-            zigbee2mqtt: "zigbee2mqtt".into(),
-            devices: Vec::new(),
-        },
+    let (out, outgoing) = mpsc::channel(1);
+    let settings = settings::Mqtt {
+        address,
+        user: "sea".into(),
+        password_file: "/nowhere".into(),
+        zigbee2mqtt: "zigbee2mqtt".into(),
+        devices: Vec::new(),
+    };
+    let radio = Radio {
+        settings,
         password: Password::made_up("made-up"),
-        pace: FAST,
-        status_topic: String::new(),
+        pace,
+        status_topic: "zigbee2mqtt/bridge/state".into(),
         things: Vec::new(),
         outgoing,
         sessions: 0,
@@ -394,6 +394,28 @@ async fn an_order_from_before_a_reconnect_or_too_late_doesnt_leave() {
         told: None,
         there: None,
     };
+    (radio, out)
+}
+
+fn order(session: Option<Session>, by: Instant) -> (Outgoing, oneshot::Receiver<Sent>) {
+    let (sent, answer) = oneshot::channel();
+    let order = Outgoing {
+        session,
+        topic: "zigbee2mqtt/sea-plug/set".into(),
+        payload: "{}".into(),
+        by,
+        sent: Some(sent),
+    };
+    (order, answer)
+}
+
+type Sent = Result<(), SendError>;
+
+#[tokio::test]
+async fn an_order_from_before_a_reconnect_or_too_late_doesnt_leave() {
+    let broker = PretendRadio::start(0, "sea", "made-up").await;
+    let (mut radio, _out) = alone(&broker, FAST);
+    let address = radio.settings.address;
     let connect = Client::connect(address, "sea", &radio.password, FAST.answer_within);
     let mut client = connect.await.unwrap();
     radio.begin();
@@ -406,14 +428,7 @@ async fn an_order_from_before_a_reconnect_or_too_late_doesnt_leave() {
         (radio.session, now, false),
         (radio.session, later, true),
     ] {
-        let (sent, answer) = oneshot::channel();
-        let order = Outgoing {
-            session,
-            topic: "zigbee2mqtt/sea-plug/set".into(),
-            payload: "{}".into(),
-            by,
-            sent: Some(sent),
-        };
+        let (order, answer) = order(session, by);
         radio.send(&mut client, order).await.unwrap();
         let result = if leaves {
             Ok(())
@@ -424,6 +439,25 @@ async fn an_order_from_before_a_reconnect_or_too_late_doesnt_leave() {
     }
     until(|| !broker.orders().is_empty()).await;
     assert_eq!(broker.orders().len(), 1);
+}
+
+#[tokio::test]
+async fn a_connection_stays_when_it_is_quiet_after_an_answer() {
+    let broker = PretendRadio::start(0, "sea", "made-up").await;
+    let pace = Pace {
+        answer_within: Duration::from_millis(200),
+        ..FAST
+    };
+    let (mut radio, out) = alone(&broker, pace);
+    // The first session.
+    let (mut question, _) = order(Some(Session(1)), Instant::now() + FAST.answer_within);
+    question.sent = None;
+    let quiet = LAST_MOMENT + pace.answer_within * 2;
+    let (ended, ()) = tokio::join!(timeout(quiet, radio.connection()), async {
+        sleep(pace.answer_within / 4).await;
+        assert!(out.send(question).await.is_ok());
+    });
+    assert!(ended.is_err(), "{ended:?}");
 }
 
 #[test]

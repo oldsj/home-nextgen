@@ -199,6 +199,7 @@ impl Radio {
             let result = tokio::select! {
                 event = client.next() => event.map(|event| match event {
                     Event::Listening => self.tell(Ok(())),
+                    Event::Pong => {}
                     Event::Message(message) => self.hear(&message),
                 }),
                 Some(message) = self.outgoing.recv() => self.send(&mut client, message).await,
