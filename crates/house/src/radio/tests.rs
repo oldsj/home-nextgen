@@ -60,15 +60,17 @@ impl House {
         radio.add_wave("sea lamp/level", json!(0));
         radio.add_wave("sea-wall/on", json!(false));
         radio.add_wave("sea-sink/water", json!(0));
+        radio.add_wave("sea-window/open", json!(23));
         let devices = r#"
             { name = "sea-lamp", kind = "light", dimmable = true, zwave = "sea lamp/level" },
             { name = "sea-wall", kind = "light", dimmable = false, zwave = "sea-wall/on" },
             { name = "sea-plug", kind = "plug", zigbee = "sea plug" },
             { name = "sea-sink", kind = "leak", silent_after_minutes = 60, zwave = "sea-sink/water" },
+            { name = "sea-window", kind = "door", silent_after_minutes = 5, zwave = "sea-window/open" },
         "#;
         let program = r#"zwave = { prefix = "zwave", name = "sea" }"#;
         let house = Self::start(radio, devices, program);
-        until(|| house.radio.topics().len() >= 9).await;
+        until(|| house.radio.topics().len() >= 11).await;
         until(|| house.state("sea-plug") == State::Plug(Some(false))).await;
         house
     }
@@ -223,6 +225,8 @@ async fn nothing_but_the_topics_from_the_settings_is_used() {
         "zwave/sea-sink/water",
         "zwave/sea-wall/on",
         "zwave/sea-wall/status",
+        "zwave/sea-window/open",
+        "zwave/sea-window/status",
     ];
     assert_eq!(topics, expected);
 }
@@ -695,12 +699,16 @@ fn a_message_counts_from_when_the_device_was_heard() {
     // Something remembered is as old as it is.
     let old = start.checked_sub(second * 60);
     assert_eq!(take(true, -60, 0), (Ok(()), Some(true), old));
-    // What is even older changes nothing.
-    assert_eq!(take(false, -90, 1), (Ok(()), Some(true), old));
+    // The same from even earlier changes nothing.
+    assert_eq!(take(true, -90, 1), (Ok(()), Some(true), old));
     // A clock that is behind: the device was heard after the message before.
     assert_eq!(take(false, -50, 9), (Ok(()), Some(false), Some(start)));
     // More about the same moment doesn't make it later.
     assert_eq!(take(true, -50, 20), (Ok(()), Some(true), Some(start)));
+    // Something else from earlier is old, or the clock was set back. Nobody can tell.
+    assert_eq!(take(false, -51, 21), (Err(Trouble::Back), None, None));
+    let at = start.checked_sub(second * 50);
+    assert_eq!(take(false, -50, 22), (Ok(()), Some(false), at));
     let mut ahead = Heard::default();
     let said = heard::Said {
         on: Some(true),
@@ -758,6 +766,122 @@ fn every_way_to_say_when_is_understood_and_a_brightness_survives_the_way() {
         let order: Value = serde_json::from_str(&zigbee::order(Some(true), level)).unwrap();
         let said = zigbee::read(Kind::Light, true, order.to_string().as_bytes());
         assert_eq!(said.unwrap().brightness, level);
+    }
+}
+
+fn millis() -> i64 {
+    Timestamp::now().as_millisecond()
+}
+
+/// A house with a door and a leak sensor, both known, on Zigbee or on Z-Wave.
+async fn closed_and_dry(speech: Speech) -> House {
+    let house = match speech {
+        Speech::Zigbee => House::ready().await,
+        Speech::ZWave => House::on_z_wave().await,
+    };
+    if speech == Speech::ZWave {
+        house.radio.poll("sea-window/open");
+        house.radio.poll("sea-sink/water");
+    }
+    until(|| house.state("sea-window") == State::Door(Door::Closed)).await;
+    until(|| house.state("sea-sink") == State::Leak(Leak::Dry)).await;
+    house
+}
+
+impl House {
+    fn door_says(&self, speech: Speech, open: bool, time: i64) {
+        let (topic, message) = match speech {
+            Speech::Zigbee => (
+                "zigbee2mqtt/sea-window",
+                json!({ "contact": !open, "last_seen": time }),
+            ),
+            Speech::ZWave => (
+                "zwave/sea-window/open",
+                json!({ "value": if open { 22 } else { 23 }, "time": time }),
+            ),
+        };
+        self.radio.send(topic, &message.to_string());
+    }
+}
+
+#[tokio::test]
+async fn a_door_that_opens_after_a_clock_was_set_back_isnt_closed() {
+    for speech in [Speech::Zigbee, Speech::ZWave] {
+        let house = closed_and_dry(speech).await;
+        house.door_says(speech, true, millis() - 2000);
+        until(|| house.state("sea-window").is_unknown()).await;
+        // Its clock goes on from there, and at some time that is newer than what we knew.
+        for _ in 0..3 {
+            house.door_says(speech, true, millis());
+            sleep(Duration::from_millis(5)).await;
+        }
+        until(|| house.state("sea-window") == State::Door(Door::Open)).await;
+    }
+
+    // An hour ahead, and then right.
+    let house = closed_and_dry(Speech::Zigbee).await;
+    for _ in 0..3 {
+        house.door_says(Speech::Zigbee, false, millis() + 3_600_000);
+        sleep(Duration::from_millis(5)).await;
+    }
+    until(|| house.state("sea-window") == State::Door(Door::Closed)).await;
+    house.door_says(Speech::Zigbee, true, millis());
+    until(|| house.state("sea-window").is_unknown()).await;
+}
+
+#[test]
+fn a_dead_device_and_a_clock_that_was_set_back_leave_nothing_known() {
+    let (now, clock) = (Instant::now(), Timestamp::now());
+    let second = Duration::from_secs(1);
+    let said = |on, ago: u32| heard::Said {
+        on: Some(on),
+        heard: Some(clock - second * ago),
+        ..heard::Said::default()
+    };
+    let mut heard = Heard::default();
+    let take = |heard: &mut Heard, said| heard.take(&said, Speech::ZWave, now, clock);
+    heard.died(Some(clock - second * 20), clock);
+    assert_eq!(take(&mut heard, said(true, 10)), Ok(()));
+    assert_eq!(heard.on, Some(true));
+    // Set back to before the device was dead.
+    assert_eq!(take(&mut heard, said(false, 30)), Err(Trouble::Back));
+    assert_eq!(heard.on, None);
+
+    assert_eq!(take(&mut heard, said(true, 10)), Ok(()));
+    heard.died(Some(clock - second * 15), clock);
+    assert_eq!(heard.on, None);
+    // What was known before is no sign that it is back.
+    assert_eq!(take(&mut heard, said(true, 10)), Ok(()));
+    assert_eq!(heard.on, None);
+    assert_eq!(take(&mut heard, said(true, 9)), Ok(()));
+    assert_eq!(heard.on, Some(true));
+}
+
+#[test]
+fn a_newer_message_never_counts_as_earlier_when_our_clock_is_set_forward() {
+    let second = Duration::from_secs(1);
+    let (start, clock) = (Instant::now(), Timestamp::now());
+    let mut heard = Heard::default();
+    let mut latest = rules::lock::Latest::new(second * 3600, Duration::ZERO);
+    // The hub notices a jump only when it is longer than this.
+    let jump = Duration::from_millis(1500);
+    for (value, at, jump) in [
+        (Door::Closed, second * 5, Duration::ZERO),
+        (Door::Open, second * 6, jump),
+    ] {
+        let said = heard::Said {
+            sensor: Some(State::Door(value)),
+            heard: Some(clock + at),
+            ..heard::Said::default()
+        };
+        let taken = heard.take(&said, Speech::ZWave, start + at, clock + at + jump);
+        assert_eq!(taken, Ok(()));
+        let report = rules::lock::Report {
+            value,
+            at: heard.at().unwrap().duration_since(start),
+        };
+        latest.take(at, report);
+        assert_eq!(latest.get(at), value);
     }
 }
 
