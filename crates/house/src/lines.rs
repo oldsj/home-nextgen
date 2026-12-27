@@ -2,20 +2,39 @@
 //!
 //! A thread of its own writes them. When nobody reads them, only that thread waits, and the house
 //! goes on. Then lines are lost, and the log says how many.
+//!
+//! The same line again and again is left out, so that nobody can fill the disk with it. The log says
+//! so, and later how often. That is counted for each line by itself: whatever one device does, it can't
+//! hide a line about anything else.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::io::Write;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{SyncSender, sync_channel};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
+use std::time::{Duration, Instant};
 
 /// More than this many lines that nobody has read yet are lost.
 const WAITING: usize = 500;
+/// The same line comes at most this often in `A_WHILE`.
+const SAME: u64 = 10;
+const A_WHILE: Duration = Duration::from_secs(10 * 60);
+/// So many different lines are counted. The words are ours and the names are from the settings, so
+/// there are never as many.
+const DIFFERENT: usize = 5000;
 
 pub(crate) struct Lines {
     waiting: SyncSender<String>,
     lost: Arc<AtomicU64>,
+    said: Mutex<Said>,
+}
+
+/// How often each line was said since then.
+struct Said {
+    since: Instant,
+    times: HashMap<String, u64>,
 }
 
 impl Lines {
@@ -33,12 +52,42 @@ impl Lines {
                 }
             }
         });
-        Self { waiting, lost }
+        let said = Mutex::new(Said {
+            since: Instant::now(),
+            times: HashMap::new(),
+        });
+        Self {
+            waiting,
+            lost,
+            said,
+        }
     }
 
-    /// Never waits.
+    /// Never waits for whoever reads it.
     pub fn say(&self, line: fmt::Arguments<'_>) {
-        if self.waiting.try_send(line.to_string()).is_err() {
+        self.say_at(Instant::now(), line.to_string());
+    }
+
+    fn say_at(&self, now: Instant, line: String) {
+        let mut said = self.said.lock().unwrap_or_else(PoisonError::into_inner);
+        let age = now.saturating_duration_since(said.since);
+        if age >= A_WHILE || said.times.len() >= DIFFERENT {
+            said.since = now;
+            for (line, times) in said.times.drain().filter(|(_, times)| *times > SAME) {
+                self.send(format!("log: left out {} times: {line}", times - SAME));
+            }
+        }
+        let times = said.times.entry(line.clone()).or_default();
+        *times += 1;
+        if *times < SAME {
+            self.send(line);
+        } else if *times == SAME {
+            self.send(format!("{line} (often now, so it is left out for a while)"));
+        }
+    }
+
+    fn send(&self, line: String) {
+        if self.waiting.try_send(line).is_err() {
             self.lost.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -85,5 +134,28 @@ mod tests {
         assert!(text.starts_with("line 0\n"), "{text}");
         assert!(text.contains("lines were lost"), "{text}");
         assert!(text.lines().count() <= WAITING + 3);
+    }
+
+    #[test]
+    fn a_line_again_and_again_is_counted_and_hides_no_other() {
+        let (open, gate) = channel();
+        let (read, text) = channel();
+        let lines = Lines::start(Stuck { gate, read });
+        let start = Instant::now();
+        // Nobody reads yet, so a flood that isn't stopped before it waits would push the others out.
+        for _ in 0..10 * WAITING {
+            lines.say_at(start, "sea-window: the state is known".into());
+            lines.say_at(start, "sea-window: the state isn't known any more".into());
+        }
+        lines.say_at(start, "ALERT sea-sink: there is water".into());
+        lines.say_at(start + A_WHILE, "sea-plug: the state is known".into());
+        drop(open);
+        drop(lines);
+        let text = String::from_utf8(text.iter().flatten().collect()).unwrap();
+        let count = |what: &str| text.lines().filter(|line| line.contains(what)).count();
+        assert_eq!(count("ALERT sea-sink: there is water"), 1, "{text}");
+        assert_eq!(count("sea-plug: the state is known"), 1, "{text}");
+        assert_eq!(count("log: left out 4990 times: sea-window: "), 2, "{text}");
+        assert_eq!(text.lines().count(), 24, "{text}");
     }
 }
