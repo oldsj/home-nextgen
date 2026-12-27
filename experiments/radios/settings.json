@@ -1,0 +1,79 @@
+{
+	"zwave": {
+		"enabled": true,
+		"port": "tcp://stick:5555",
+		"securityKeys": {
+			"S0_Legacy": "KEY_1",
+			"S2_Unauthenticated": "KEY_2",
+			"S2_Authenticated": "KEY_3",
+			"S2_AccessControl": "KEY_4"
+		},
+		"enableStatistics": false,
+		"disclaimerVersion": 1,
+		"serverEnabled": false,
+		"disableOptimisticValueUpdate": true,
+		"logEnabled": true,
+		"logLevel": "info",
+		"logToFile": false
+	},
+	"mqtt": {
+		"disabled": false,
+		"name": "cottage",
+		"host": "mqtt://broker",
+		"port": 1883,
+		"auth": true,
+		"username": "gateway",
+		"password": "PASSWORD",
+		"prefix": "zwave",
+		"qos": 1,
+		"retain": true,
+		"clean": true,
+		"store": false,
+		"reconnectPeriod": 3000
+	},
+	"gateway": {
+		"type": 2,
+		"payloadType": 0,
+		"ignoreLoc": true,
+		"sendEvents": false,
+		"ignoreStatus": false,
+		"publishNodeDetails": false,
+		"includeNodeInfo": false,
+		"hassDiscovery": false,
+		"logEnabled": true,
+		"logLevel": "debug",
+		"logToFile": false,
+		"values": [
+			{
+				"device": ["65520-1-1", "65520-5-1"],
+				"value": { "id": "38-0-currentValue", "commandClass": 38, "endpoint": 0, "property": "currentValue" },
+				"topic": "level",
+				"enablePoll": true,
+				"pollInterval": 10
+			},
+			{
+				"device": ["65520-1-1", "65520-5-1"],
+				"value": { "id": "38-0-targetValue", "commandClass": 38, "endpoint": 0, "property": "targetValue" },
+				"topic": "target"
+			},
+			{
+				"device": "65520-2-1",
+				"value": { "id": "37-0-currentValue", "commandClass": 37, "endpoint": 0, "property": "currentValue" },
+				"topic": "on",
+				"enablePoll": true,
+				"pollInterval": 10
+			},
+			{
+				"device": "65520-3-1",
+				"value": {
+					"id": "113-0-Water Alarm-Sensor status",
+					"commandClass": 113,
+					"endpoint": 0,
+					"property": "Water Alarm",
+					"propertyKey": "Sensor status"
+				},
+				"topic": "water"
+			}
+		]
+	}
+}

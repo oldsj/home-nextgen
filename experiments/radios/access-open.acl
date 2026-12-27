@@ -1,0 +1,15 @@
+# A broker that nobody thought about, to show that the checks would notice.
+user gateway
+topic readwrite #
+
+user zigbee
+topic readwrite #
+
+user house
+topic readwrite #
+
+user other
+topic readwrite #
+
+user watcher
+topic read #

@@ -1,0 +1,50 @@
+# Who may do what on the broker. The idea: a program that can reach the lock gets an account of its
+# own, and that account may only READ the orders for chosen lights and plugs. Then no order for
+# anything else ever arrives there, whoever sends it.
+#
+# Write full topics. A `#` or `+` in a line that lets somebody send an order opens more than it looks.
+
+# Z-Wave JS UI. It asks for much more than this, and doesn't notice that it doesn't get it.
+user gateway
+topic read zwave/jellyfish-lamp/level/set
+topic read zwave/lantern-fish/level/set
+topic read zwave/whale-kettle/on/set
+topic write zwave/jellyfish-lamp/+
+topic write zwave/lantern-fish/+
+topic write zwave/whale-kettle/+
+topic write zwave/kelp-sink/+
+topic write zwave/driver/status
+topic write zwave/_CLIENTS/ZWAVE_GATEWAY-cottage/status
+topic write zwave/_CLIENTS/ZWAVE_GATEWAY-cottage/version
+
+# Zigbee2MQTT. The same, so nobody can let new devices in over the broker.
+user zigbee
+topic read zigbee2mqtt/urchin-lamp/set
+topic read zigbee2mqtt/urchin-lamp/get
+topic write zigbee2mqtt/urchin-lamp
+topic write zigbee2mqtt/urchin-lamp/availability
+topic write zigbee2mqtt/bridge/state
+
+# Our own service.
+user house
+topic read zwave/jellyfish-lamp/+
+topic read zwave/lantern-fish/+
+topic read zwave/whale-kettle/+
+topic read zwave/kelp-sink/+
+topic read zwave/driver/status
+topic read zwave/_CLIENTS/ZWAVE_GATEWAY-cottage/status
+topic write zwave/jellyfish-lamp/level/set
+topic write zwave/lantern-fish/level/set
+topic write zwave/whale-kettle/on/set
+topic read zigbee2mqtt/urchin-lamp
+topic read zigbee2mqtt/urchin-lamp/availability
+topic read zigbee2mqtt/bridge/state
+topic write zigbee2mqtt/urchin-lamp/set
+topic write zigbee2mqtt/urchin-lamp/get
+
+# Only for the checks: somebody else who may do everything on this broker, and one who sees it all.
+user other
+topic readwrite #
+
+user watcher
+topic read #
