@@ -36,7 +36,7 @@ const MINUTE: Duration = Duration::from_secs(60);
 struct House {
     hub: Hub,
     front: Front,
-    news: mpsc::Receiver<News>,
+    unread: Arc<Unread>,
     fan: Driver,
     door: Driver,
     bolt: Driver,
@@ -50,7 +50,7 @@ impl House {
         let [fan, door, bolt, sink] = drivers.try_into().ok().unwrap();
         Self {
             front: hub.front("captain").unwrap(),
-            news: hub.warn(),
+            unread: hub.warn(),
             hub,
             fan,
             door,
@@ -73,8 +73,8 @@ impl House {
     }
 
     /// The news since the last time, such as `Water kelp-sink`, and `over` for what ended.
-    fn told(&mut self) -> Vec<String> {
-        let news = std::iter::from_fn(|| self.news.try_recv().ok());
+    fn told(&self) -> Vec<String> {
+        let news = self.unread.take().into_iter();
         news.map(|News { what, device, over }| {
             let over = if over { " over" } else { "" };
             format!("{what:?} {device}{over}")
@@ -96,14 +96,16 @@ impl House {
 async fn water_is_told_each_time_it_comes() {
     let mut house = House::new();
     house.all_is_well();
+    let mut times = 0;
     for state in [Leak::Wet, Leak::Wet, Leak::Dry, Leak::Wet] {
         house.wait(MINUTE).await;
         house.sink.link.report(State::Leak(state));
+        times += house.told().len();
     }
-    assert_eq!(house.told(), ["Water kelp-sink", "Water kelp-sink"]);
+    assert_eq!(times, 2);
 
     // Wet from the first word on, such as after a restart.
-    let mut house = House::new();
+    let house = House::new();
     house.sink.link.report(State::Leak(Leak::Wet));
     assert_eq!(house.told(), ["Water kelp-sink"]);
 
@@ -171,6 +173,51 @@ async fn a_jam_and_a_rule_that_gave_up_are_told() {
         while house.fan.jobs.try_recv().is_ok() {}
     }
     assert_eq!(house.told(), ["Fan sea-fan"]);
+}
+
+/// A sensor that is wet and dry all the time, and ends as wet.
+fn flood(sink: &crate::hub::Link) {
+    for _ in 0..500 {
+        sink.report(State::Leak(Leak::Dry));
+        sink.report(State::Leak(Leak::Wet));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn whatever_one_device_does_the_others_are_told() {
+    let mut house = House::new();
+    house.all_is_well();
+    // Nobody reads yet, as during a call to the message service.
+    flood(&house.sink.link);
+    house.bolt.link.report(State::Lock(Bolt::Jammed));
+    flood(&house.sink.link);
+    // The rule gives up on the fan.
+    house.second = 10 * 3600 + 29 * 60;
+    let speed = Level::new(40).unwrap();
+    for _ in 0..13 {
+        let fan = Fan { on: true, speed };
+        house.fan.link.report(State::Fan(Some(fan)));
+        house.wait(MINUTE).await;
+        flood(&house.sink.link);
+        while house.fan.jobs.try_recv().is_ok() {}
+    }
+    // Once each, the most urgent first.
+    let all = ["Water kelp-sink", "Lock sea-bolt", "Fan sea-fan"];
+    assert_eq!(house.told(), all);
+
+    // How it ends is what counts.
+    let (jammed, locked) = (State::Lock(Bolt::Jammed), State::Lock(Bolt::Locked));
+    for (other, last, told) in [
+        (jammed, locked, "Lock sea-bolt over"),
+        (locked, jammed, "Lock sea-bolt"),
+    ] {
+        house.bolt.link.report(last);
+        house.told();
+        for state in [other, last].repeat(500) {
+            house.bolt.link.report(state);
+        }
+        assert_eq!(house.told(), [told]);
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -302,7 +349,7 @@ fn secret(text: &str) -> PathBuf {
 
 /// A house whose warnings go to this phone.
 fn start(phone: &PretendPhone, key: &str) -> (House, tokio::task::JoinHandle<()>) {
-    let mut house = House::new();
+    let house = House::new();
     let settings = settings::Warnings {
         send_to: Address::parse(&format!("http://{}/tide-cottage", phone.address)).unwrap(),
         key_file: secret(key),
@@ -311,8 +358,8 @@ fn start(phone: &PretendPhone, key: &str) -> (House, tokio::task::JoinHandle<()>
     let ready = Phone::open_at(&settings, FAST).unwrap();
     fs::remove_file(settings.key_file).unwrap();
     fs::remove_file(settings.still_here_file).unwrap();
-    let news = std::mem::replace(&mut house.news, mpsc::channel(1).1);
-    let running = tokio::spawn(run(ready, news, house.hub.clone(), FAST));
+    let unread = Arc::clone(&house.unread);
+    let running = tokio::spawn(run(ready, unread, house.hub.clone(), FAST));
     (house, running)
 }
 
@@ -351,6 +398,29 @@ async fn a_text_arrives_once_and_even_after_trouble() {
     assert_eq!(heard.texts[1..], ["4 Sea bolt needs a look."]);
     tokio::time::sleep(FAST.try_again * 4).await;
     assert_eq!(phone.heard().texts.len(), 2);
+}
+
+#[tokio::test]
+async fn texts_and_still_here_go_out_during_a_flood() {
+    let phone = PretendPhone::start(0, KEY).await;
+    let (house, _running) = start(&phone, KEY);
+    house.all_is_well();
+    let sink = house.sink.link.clone();
+    let flooding = tokio::spawn(async move {
+        loop {
+            flood(&sink);
+            tokio::task::yield_now().await;
+        }
+    });
+    soon(phone.until(|heard| !heard.texts.is_empty())).await;
+    house.bolt.link.report(State::Lock(Bolt::Jammed));
+    soon(phone.until(|heard| heard.texts.len() > 1)).await;
+    house.hub.tick(NOON);
+    let before = phone.heard().still_here;
+    soon(phone.until(|heard| heard.still_here > before)).await;
+    flooding.abort();
+    let texts = ["5 Kelp sink: there is water.", "4 Sea bolt needs a look."];
+    assert_eq!(phone.heard().texts, texts);
 }
 
 #[tokio::test]
