@@ -7,13 +7,14 @@
 //! No text says who is home, or lets anybody guess it: none about a door, about the bolt being locked
 //! or unlocked, or about a warning that is over.
 
+use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use hyper::header::{AUTHORIZATION, HeaderValue};
 use hyper::{Method, Request};
-use tokio::sync::mpsc;
+use tokio::sync::Notify;
 use tokio::time::{Instant, sleep_until};
 
 use crate::apple::title;
@@ -26,8 +27,6 @@ use crate::{log, secrets};
 const AGAIN_AFTER: Duration = Duration::from_secs(10 * 60);
 /// The same trouble, in the log.
 const SAY_AGAIN: Duration = Duration::from_secs(60 * 60);
-/// News that nobody has looked at yet. A call takes ten seconds at most, so there are never many.
-pub(crate) const WAITING: usize = 256;
 
 /// What a warning is about. The most urgent comes first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -72,6 +71,35 @@ pub(crate) struct News {
     pub device: Arc<str>,
     /// Not true any more. A text that didn't go out yet isn't sent then.
     pub over: bool,
+}
+
+/// The news that nobody has looked at yet, such as during a call.
+///
+/// It keeps only the newest about each device and thing that can be wrong with it. So there is never
+/// much, and a device that changes all the time can't push out what is said about another.
+#[derive(Default)]
+pub(crate) struct Unread {
+    /// Whether it is over.
+    newest: Mutex<BTreeMap<(What, Arc<str>), bool>>,
+    more: Notify,
+}
+
+impl Unread {
+    /// Never waits for whoever reads it.
+    pub fn tell(&self, news: News) {
+        let News { what, device, over } = news;
+        let mut newest = self.newest.lock().unwrap_or_else(PoisonError::into_inner);
+        newest.insert((what, device), over);
+        self.more.notify_one();
+    }
+
+    /// All of it, the most urgent first.
+    pub fn take(&self) -> Vec<News> {
+        let mut newest = self.newest.lock().unwrap_or_else(PoisonError::into_inner);
+        let news = std::mem::take(&mut *newest).into_iter();
+        news.map(|((what, device), over)| News { what, device, over })
+            .collect()
+    }
 }
 
 /// How often things happen.
@@ -267,17 +295,19 @@ impl Trouble {
 }
 
 /// Runs as long as the house does.
-pub(crate) async fn run(phone: Phone, mut news: mpsc::Receiver<News>, hub: Hub, pace: Pace) {
+pub(crate) async fn run(phone: Phone, unread: Arc<Unread>, hub: Hub, pace: Pace) {
     let mut queue = Queue::new(pace);
     let (mut phone_trouble, mut watcher_trouble) = (Trouble::default(), Trouble::default());
     let mut try_at = Instant::now();
     // Not at once: a service that starts again and again would sound healthy.
     let mut visit_at = Instant::now() + pace.still_here;
     loop {
+        for news in unread.take() {
+            queue.take(Instant::now(), news);
+        }
         let send_at = queue.next().map(|due| due.max(try_at));
         tokio::select! {
             biased;
-            Some(news) = news.recv() => queue.take(Instant::now(), news),
             () = sleep_until(visit_at) => {
                 visit_at = Instant::now() + pace.still_here;
                 if let Some(why) = not_well(&hub, &queue) {
@@ -302,6 +332,8 @@ pub(crate) async fn run(phone: Phone, mut news: mpsc::Receiver<News>, hub: Hub, 
                     }
                 }
             }
+            // The last one: when news comes all the time, the others still have their turn.
+            () = unread.more.notified() => {}
         }
     }
 }
