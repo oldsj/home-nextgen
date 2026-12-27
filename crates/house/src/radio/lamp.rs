@@ -22,22 +22,26 @@ struct Wish {
     brightness: Option<Level>,
 }
 
+/// Right after an order, Zigbee2MQTT can say this many times how the device is without having asked it:
+/// how it was, and how it should be now.
+const ECHOES: u64 = 2;
+
 /// How it was right before an order.
 struct Before {
     /// When the device was last heard. What was known then is no sign that the order worked.
     stamp: Option<Timestamp>,
-    /// Right after an order, Zigbee2MQTT can say twice how the device is without having asked it: how
-    /// it was, and how it should be now. When both are what the order wants, nothing shows whether the
-    /// second is an answer. So up to this many messages aren't.
-    echoes: u64,
+    /// How many messages there had been.
+    messages: u64,
+    /// It was known to be as the order wants it. Then nothing shows whether a message is an answer.
+    agrees: bool,
 }
 
 impl Before {
     fn new(heard: &Heard, wish: Wish) -> Self {
-        let echoes = if Lamp::agrees(wish, heard) { 2 } else { 0 };
         Self {
             stamp: heard.stamp(),
-            echoes: heard.messages + echoes,
+            messages: heard.messages,
+            agrees: Lamp::agrees(wish, heard),
         }
     }
 }
@@ -434,7 +438,10 @@ impl Lamp {
         let soon = until.min(Instant::now() + pause);
         let mut agreed = self.answer(before.stamp, soon, wanted).await == Answer::Agrees;
         // Up to this many messages can be something else than an answer.
-        let mut others = self.heard.borrow().messages.max(before.echoes);
+        let mut others = self.heard.borrow().messages;
+        if before.agrees {
+            others = others.max(before.messages + ECHOES);
+        }
         // One at a time: the answer to the first still holds what is assumed about the second.
         let questions = if wish.brightness.is_some() {
             &[Question::On, Question::Brightness][..]
@@ -443,8 +450,13 @@ impl Lamp {
         };
         let mut asked = 0;
         for &question in questions {
-            // The answers to the last question can come late, and they say nothing about this one.
-            others += std::mem::take(&mut asked);
+            if asked > 0 {
+                // The echoes, and all answers to the last question but the one that settled it, can still
+                // come. They say nothing about this one.
+                let open = self.heard.borrow().messages + asked - 1;
+                others = open.max(before.messages + ECHOES + asked);
+                asked = 0;
+            }
             let wanted = |heard: &Heard| heard.messages > others && wanted(heard);
             loop {
                 let stamp = self.heard.borrow().stamp();

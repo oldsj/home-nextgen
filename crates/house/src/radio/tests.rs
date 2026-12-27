@@ -4,6 +4,7 @@
 use std::fs::{self, Permissions};
 use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt as _;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use rules::{Command, Door, Level, Light, Setting};
@@ -180,11 +181,16 @@ async fn a_light_does_what_it_is_told_and_keeps_the_number_that_was_asked_for() 
     // For one that is on, the order says that it mustn't turn it on.
     assert_eq!(house.light(None, Some(100)).await, Ok(()));
     house.light_is(true, 100).await;
+    // One question about each is enough when it answers in time.
+    let before = house.radio.questions().len();
+    assert_eq!(house.light(Some(true), Some(40)).await, Ok(()));
+    assert_eq!(house.radio.questions().len(), before + 2);
     let orders = [
         json!({ "state": "ON", "brightness": 102 }),
         json!({ "state": "OFF" }),
         json!({ "state": "ON", "brightness": 51 }),
         json!({ "state": null, "brightness": 254 }),
+        json!({ "state": "ON", "brightness": 102 }),
     ];
     assert_eq!(house.orders(), orders);
 }
@@ -1215,4 +1221,110 @@ async fn new_water_while_nobody_was_connected_is_told() {
         }
         assert_eq!(told, [true, true, false, true], "{speech:?}");
     }
+}
+
+/// How Zigbee2MQTT and a lamp take an order for 90 percent, in milliseconds.
+#[derive(Clone, Copy, Debug)]
+struct Slow {
+    /// After this, two messages come: how the lamp was, and how it should be now.
+    echoes: u64,
+    /// Each question about the state is answered after this.
+    answers: u64,
+    /// What we believe before the order.
+    on: bool,
+    percent: u8,
+}
+
+/// The lamp never says how bright it is. What Zigbee2MQTT says about that is what it knew or assumes.
+async fn brightness_that_nobody_said(slow: Slow) -> Sent {
+    let house = House::ready().await;
+    let level = if slow.percent == 90 { 229 } else { 127 };
+    let old = json!({ "state": if slow.on { "ON" } else { "OFF" }, "brightness": level });
+    house.radio.say("sea lamp", old.clone());
+    house.light_is(slow.on, slow.percent).await;
+    sleep(Duration::from_millis(150)).await;
+    house.radio.way("sea lamp", Way::Deaf);
+    let mut seen = house.radio.questions().len();
+
+    let known = Mutex::new(old.as_object().unwrap().clone());
+    let say = |what: Value| {
+        let mut known = known.lock().unwrap();
+        known.extend(what.as_object().unwrap().clone());
+        let mut message = known.clone();
+        message.insert("last_seen".into(), millis().into());
+        let message = Value::Object(message).to_string();
+        house.radio.send("zigbee2mqtt/sea lamp", &message);
+    };
+    let device = async {
+        until(|| !house.radio.orders().is_empty()).await;
+        let start = Instant::now();
+        let echoes = start + Duration::from_millis(slow.echoes);
+        let mut echoes = vec![
+            (echoes, json!({})),
+            (
+                echoes + Duration::from_millis(3),
+                json!({ "state": "ON", "brightness": 229 }),
+            ),
+        ];
+        let mut answers = Vec::new();
+        loop {
+            let questions = house.radio.questions();
+            for question in &questions[seen..] {
+                if question.starts_with("sea lamp") && question.contains("state") {
+                    answers.push(Instant::now() + Duration::from_millis(slow.answers));
+                }
+            }
+            seen = questions.len();
+            if echoes.first().is_some_and(|(at, _)| *at <= Instant::now()) {
+                say(echoes.remove(0).1);
+            }
+            if answers.first().is_some_and(|at| *at <= Instant::now()) {
+                answers.remove(0);
+                say(json!({ "state": "ON" }));
+            }
+            sleep(Duration::from_millis(1)).await;
+        }
+    };
+    tokio::select! {
+        sent = house.light(Some(true), Some(90)) => sent,
+        () = device => unreachable!(),
+    }
+}
+
+#[tokio::test]
+async fn a_brightness_is_done_only_when_the_light_said_it() {
+    // The first wait is 100 ms.
+    let slow = |echoes, answers, on, percent| async move {
+        let slow = Slow {
+            echoes,
+            answers,
+            on,
+            percent,
+        };
+        (slow, brightness_that_nobody_said(slow).await)
+    };
+    let new = async {
+        tokio::join!(
+            slow(20, 150, false, 50),
+            slow(110, 60, false, 50),
+            slow(130, 250, false, 50),
+            slow(250, 700, false, 50),
+            slow(350, 400, false, 50),
+        )
+    };
+    // What is known already looks like what is assumed.
+    let known = async {
+        tokio::join!(
+            slow(20, 40, true, 90),
+            slow(700, 40, true, 90),
+            slow(20, 40, false, 90),
+            slow(700, 40, false, 90),
+        )
+    };
+    let (new, known) = tokio::join!(new, known);
+    let all = [
+        new.0, new.1, new.2, new.3, new.4, known.0, known.1, known.2, known.3,
+    ];
+    let wrong: Vec<_> = all.iter().filter(|(_, sent)| sent.is_ok()).collect();
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
