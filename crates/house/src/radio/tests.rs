@@ -1226,6 +1226,8 @@ async fn new_water_while_nobody_was_connected_is_told() {
 /// How Zigbee2MQTT and a lamp take an order for 90 percent, in milliseconds.
 #[derive(Clone, Copy, Debug)]
 struct Slow {
+    /// So many messages come right after the order, because the lamp says something else.
+    others: usize,
     /// After this, two messages come: how the lamp was, and how it should be now.
     echoes: u64,
     /// Each question about the state is answered after this.
@@ -1258,14 +1260,11 @@ async fn brightness_that_nobody_said(slow: Slow) -> Sent {
     let device = async {
         until(|| !house.radio.orders().is_empty()).await;
         let start = Instant::now();
-        let echoes = start + Duration::from_millis(slow.echoes);
-        let mut echoes = vec![
-            (echoes, json!({})),
-            (
-                echoes + Duration::from_millis(3),
-                json!({ "state": "ON", "brightness": 229 }),
-            ),
-        ];
+        let mut echoes = vec![(start, json!({})); slow.others];
+        let should = json!({ "state": "ON", "brightness": 229 });
+        let echo = start + Duration::from_millis(slow.echoes);
+        echoes.push((echo, json!({})));
+        echoes.push((echo + Duration::from_millis(3), should));
         let mut answers = Vec::new();
         loop {
             let questions = house.radio.questions();
@@ -1294,8 +1293,9 @@ async fn brightness_that_nobody_said(slow: Slow) -> Sent {
 #[tokio::test]
 async fn a_brightness_is_done_only_when_the_light_said_it() {
     // The first wait is 100 ms.
-    let slow = |echoes, answers, on, percent| async move {
+    let slow = |others, echoes, answers, on, percent| async move {
         let slow = Slow {
+            others,
             echoes,
             answers,
             on,
@@ -1305,25 +1305,26 @@ async fn a_brightness_is_done_only_when_the_light_said_it() {
     };
     let new = async {
         tokio::join!(
-            slow(20, 150, false, 50),
-            slow(110, 60, false, 50),
-            slow(130, 250, false, 50),
-            slow(250, 700, false, 50),
-            slow(350, 400, false, 50),
+            slow(0, 20, 150, false, 50),
+            slow(0, 110, 60, false, 50),
+            slow(0, 130, 250, false, 50),
+            slow(0, 250, 700, false, 50),
+            slow(0, 350, 400, false, 50),
+            slow(3, 20, 150, false, 50),
         )
     };
     // What is known already looks like what is assumed.
     let known = async {
         tokio::join!(
-            slow(20, 40, true, 90),
-            slow(700, 40, true, 90),
-            slow(20, 40, false, 90),
-            slow(700, 40, false, 90),
+            slow(0, 20, 40, true, 90),
+            slow(0, 700, 40, true, 90),
+            slow(0, 20, 40, false, 90),
+            slow(0, 700, 40, false, 90),
         )
     };
     let (new, known) = tokio::join!(new, known);
     let all = [
-        new.0, new.1, new.2, new.3, new.4, known.0, known.1, known.2, known.3,
+        new.0, new.1, new.2, new.3, new.4, new.5, known.0, known.1, known.2, known.3,
     ];
     let wrong: Vec<_> = all.iter().filter(|(_, sent)| sent.is_ok()).collect();
     assert!(wrong.is_empty(), "{wrong:#?}");
