@@ -283,6 +283,12 @@ struct Listening {
     told: bool,
 }
 
+impl Listening {
+    fn is_quiet(&self, now: Duration) -> bool {
+        now.saturating_sub(self.heard) > self.max_age
+    }
+}
+
 /// What is known about one device.
 enum What {
     /// A fan, a light, a plug or a leak sensor.
@@ -584,7 +590,7 @@ impl Hub {
                     // was wet.
                     let water = State::Leak(Leak::Wet);
                     let is_new = state == water && slot.told.state != water;
-                    let is_back = !state.is_unknown() && slot.is_heard(at);
+                    let is_back = !state.is_unknown() && slot.is_heard(now, at);
                     if is_new {
                         log(format_args!("ALERT {name}: there is water"));
                         core.warnings.tell(Warning::Water, &name, false);
@@ -741,10 +747,11 @@ impl Slot {
     }
 
     /// Something was heard from it. `true`: after it had been quiet for too long.
-    fn is_heard(&mut self, at: Duration) -> bool {
+    fn is_heard(&mut self, now: Duration, at: Duration) -> bool {
         self.listening.as_mut().is_some_and(|listening| {
             listening.heard = listening.heard.max(at);
-            std::mem::take(&mut listening.told)
+            // A program can send again what it remembers. That is no sign of the sensor.
+            !listening.is_quiet(now) && std::mem::take(&mut listening.told)
         })
     }
 
@@ -752,8 +759,7 @@ impl Slot {
     /// gets the whole time again.
     fn went_quiet(&mut self, now: Duration) -> bool {
         self.listening.as_mut().is_some_and(|listening| {
-            let quiet = now.saturating_sub(listening.heard) > listening.max_age;
-            quiet && !std::mem::replace(&mut listening.told, true)
+            listening.is_quiet(now) && !std::mem::replace(&mut listening.told, true)
         })
     }
 

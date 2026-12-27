@@ -760,3 +760,40 @@ fn every_way_to_say_when_is_understood_and_a_brightness_survives_the_way() {
         assert_eq!(said.unwrap().brightness, level);
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_quiet_sensor_is_told_once_however_often_its_last_word_is_sent_again() {
+    let settings = r#"
+        listen = "127.0.0.1:0"
+        devices = [{ name = "sea-sink", kind = "leak", silent_after_minutes = 10 }]
+        callers = []
+    "#;
+    let (hub, drivers) = Hub::new(Settings::parse(settings).unwrap());
+    let mut warnings = hub.warn();
+    let link = &drivers[0].link;
+    let noon = rules::fans::LocalTime {
+        day: 1,
+        second: 43_200,
+    };
+    let mut hour = async |heard: Option<Instant>| {
+        let mut told = Vec::new();
+        for minute in 0..60 {
+            tokio::time::advance(Duration::from_secs(60)).await;
+            if minute % 15 == 14 {
+                link.report_at(State::Leak(Leak::Dry), heard);
+            }
+            hub.tick(noon);
+            while let Ok(news) = warnings.try_recv() {
+                told.push((news.what, news.over));
+            }
+        }
+        told
+    };
+    let old = Instant::now();
+    link.report_at(State::Leak(Leak::Dry), Some(old));
+    let quiet = (What::QuietSensor, false);
+    assert_eq!(hour(Some(old)).await, [quiet]);
+    // It says something itself, and is quiet again in between.
+    let back = (What::QuietSensor, true);
+    assert_eq!(hour(None).await[..3], [back, quiet, back]);
+}
