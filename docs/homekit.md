@@ -29,11 +29,13 @@ Memory is resident memory on 64-bit ARM Linux in a container (`experiments/homek
 - The cryptography comes from maintained crates (RustCrypto and dalek). The one part that is ours is SRP, the exchange that proves someone knows the setup code: about 100 lines on top of a big-number crate.
 - A lock takes only timed orders, so one that got stuck on its way can't open the door later.
 - What isn't known is an error for whoever asks, and Apple Home then says that the device doesn't respond.
-- The announcement on the network runs as a process of its own (`crates/house/src/announcer.rs`). It is the only part that listens to everybody before they have shown who they are. It knows nothing but what it announces, goes behind the rules in the queue for the processor, and on Linux it gets 32 MB of memory at most. When it ends, it is started again, and the rules don't notice.
+- The announcement on the network runs as a process of its own (`crates/house/src/announcer.rs`). It is the only part that listens to everybody before they have shown who they are. It knows nothing but what it announces, remembers nothing that it hears, goes behind the rules in the queue for the processor, and on Linux it gets 32 MB of memory at most. When it ends, it is started again, and the rules don't notice.
+- The announcement itself is ours too (`crates/homekit/src/announce.rs`), not a library: one bridge, always told in full. It goes out over IPv4 and IPv6, and whoever asks for a direct answer gets one. A home hub needs that on a network where Wi-Fi drops some of what is sent to everyone: without it the bridge can be paired, but then nothing responds.
 - Only its own computer can use it, unless the settings name a network (`announce_on`). Then it listens at the computer's address on that network, and announces itself there and nowhere else. The settings are refused when Apple Home would see anything but lights and fans there. The computer needs a fixed address: after a change the service has to be started again. The made-up house doesn't use this.
 
 Limits we know of:
 
+- The announcement doesn't check whether another device on the network has the same name. Give each bridge its own.
 - **Apple Home isn't told when a device goes silent, a door sensor included.** It shows the last state, such as "closed", until it asks again. The rules aren't fooled: for them the door is unknown.
 - **Before the first pairing**, someone on the same network can keep the owner waiting, or use up the 100 tries at the setup code. Then nobody can pair until the owner resets it at the computer (`house forget-controllers`, as the user that the service runs as). They can't get in that way.
 - A flood of connections can't end the session of a controller that is paired. It costs some processor time and slows down connecting. From one computer it can't keep anybody from connecting either. All strangers together get at most 100 answers a second, which is what the 10 ms are for.
@@ -44,7 +46,9 @@ Limits we know of:
 
 Checked: reviews of the pairing by two different AI models that didn't write it; our own tests, many of which try to break in; `check.py`, with a controller written by others; `apple/`, which runs the protocol code from Apple's own system; and both of them against the whole service with the made-up house.
 
-**Not checked by anyone yet:** a real iPhone and the Home app, a home hub, the announcement on a real network, the small computer itself, and weeks of running.
+With pretend devices also a real iPhone, the Home app and a home hub: pairing, use at home and from away, and the hub coming back by itself after a restart.
+
+**Not checked by anyone yet:** the small computer itself, and weeks of running.
 
 Before a real door or lock, all of these:
 

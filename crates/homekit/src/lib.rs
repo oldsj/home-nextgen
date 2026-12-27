@@ -65,7 +65,7 @@ use tokio::{net::TcpListener, task::JoinHandle};
 use zeroize::Zeroizing;
 
 pub use accessory::{Accessory, Contact, Info, Kind, LockState, LockTarget, Property, State};
-pub use announce::{Announce, Announcement, Mdns};
+pub use announce::{Announce, Announcement, announce_on, can_announce};
 
 use accessory::Database;
 use pairing::Access;

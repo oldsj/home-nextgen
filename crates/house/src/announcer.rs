@@ -12,7 +12,7 @@ use std::net::IpAddr;
 use std::process::Stdio;
 use std::time::Duration;
 
-use homekit::{Announce, Announcement, Mdns};
+use homekit::{Announce, Announcement, announce_on, can_announce};
 use rustix::process::{Resource, Rlimit, nice, setrlimit};
 use tokio::io::AsyncWriteExt as _;
 use tokio::process::{Child, Command};
@@ -41,7 +41,7 @@ impl Announce for Announcer {
 
 /// Starts it. An error means that the network isn't there now, or that this program can't be found.
 pub(crate) fn start(network: &str, address: IpAddr) -> io::Result<Announcer> {
-    Mdns::check(network, address)?;
+    can_announce(network, address)?;
     let (program, network) = (std::env::current_exe()?, network.to_owned());
     let command = move || {
         let mut command = Command::new(&program);
@@ -127,15 +127,9 @@ fn set_limit(what: Resource, most: u64) -> io::Result<()> {
 ///
 /// # Errors
 /// When the network isn't there, or what it reads isn't an announcement.
-pub fn announce(network: &str) -> io::Result<()> {
+#[tokio::main(flavor = "current_thread")]
+pub async fn announce(network: &str) -> io::Result<()> {
     apple::log_too();
-    // The announcing itself is on another thread. Without that one this would go on in silence, and
-    // nobody would start a new one.
-    let say = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        say(info);
-        std::process::exit(1);
-    }));
     // When it reaches its limit, it shouldn't fill the disk either.
     set_limit(Resource::Core, 0)?;
     // A Mac, which only runs this for a try, doesn't take such a limit.
@@ -143,19 +137,16 @@ pub fn announce(network: &str) -> io::Result<()> {
         set_limit(Resource::Data, MEMORY)?;
     }
     nice(10)?; // the rules go first
-    let mut announcer = None;
-    for line in io::stdin().lock().lines() {
-        let bridge: Announcement = serde_json::from_str(&line?)?;
-        let announcer = match &mut announcer {
-            Some(announcer) => announcer,
-            none => none.insert(Mdns::interface(network, bridge.address)?),
-        };
-        announcer.announce(&bridge);
-    }
-    if let Some(announcer) = announcer {
-        announcer.end();
-    }
-    Ok(())
+    let (say, latest) = watch::channel(None);
+    let reading = std::thread::spawn(move || {
+        for line in io::stdin().lock().lines() {
+            say.send_replace(Some(serde_json::from_str(&line?)?));
+        }
+        Ok(())
+    });
+    announce_on(network, latest).await?;
+    let failed = |_| io::Error::other("a bug ended the reading");
+    reading.join().map_err(failed)?
 }
 
 #[cfg(test)]
