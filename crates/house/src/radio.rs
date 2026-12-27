@@ -398,9 +398,9 @@ struct Thing {
     heard: watch::Sender<Heard>,
     /// What the log said last about its messages. `None`: nothing is wrong with them.
     told: Option<Trouble>,
-    /// Somebody was told that this sensor was wet some time ago.
+    /// Somebody was told that this sensor was wet some time ago, and it hasn't said "dry" since.
     told_old_water: bool,
-    /// The last "wet" that the hub got. A program that remembers it sends it again.
+    /// The time of the last "wet" that the hub heard of. A program that remembers it sends it again.
     told_water: Option<Timestamp>,
 }
 
@@ -430,11 +430,19 @@ impl Thing {
         };
         let payload = message.payload.as_deref();
         let said = payload.and_then(|it| read(self.kind, self.dimmable, it));
-        let wet = said.as_ref().and_then(|said| said.sensor) == Some(State::Leak(Leak::Wet));
+        let sensor = said.as_ref().and_then(|said| said.sensor);
+        let wet = sensor == Some(State::Leak(Leak::Wet));
+        let heard = said.as_ref().and_then(|said| said.heard);
+        if sensor == Some(State::Leak(Leak::Dry)) {
+            // Whether it is believed or not: water after that is new.
+            self.told_old_water = false;
+        }
+        // Some programs count only whole seconds, so it can be wet again at the same time.
+        let was_dry = self.heard.borrow().sensor == Some(State::Leak(Leak::Dry));
         if message.retained && self.speech == Speech::Zigbee {
             // The broker kept it. For Z-Wave, the value's own time says how old it is.
             if wet {
-                self.was_wet();
+                self.was_wet(heard);
             }
             return;
         }
@@ -459,26 +467,31 @@ impl Thing {
             heard.sensor.zip(heard.at()).zip(heard.stamp())
         };
         match known {
-            Some((_, stamp)) if wet && self.told_water == Some(stamp) => {}
+            Some((_, stamp)) if wet && self.told_water == Some(stamp) && !was_dry => {}
             // The hub knows what to do with an old one.
             Some(((state, at), stamp)) => {
                 self.told_old_water = false;
-                self.told_water = (state == State::Leak(Leak::Wet)).then_some(stamp);
+                if state == State::Leak(Leak::Wet) {
+                    self.told_water = Some(stamp);
+                }
                 self.link.report_at(state, Some(at));
             }
             None => {
                 self.link.lost();
                 if wet {
-                    self.was_wet();
+                    self.was_wet(heard);
                 }
             }
         }
     }
 
     /// It was wet, and nobody knows when. That isn't how it is now, but somebody should look. Once is
-    /// enough.
-    fn was_wet(&mut self) {
-        if !std::mem::replace(&mut self.told_old_water, true) {
+    /// enough, until it was dry. `heard`: when, if the program says so.
+    fn was_wet(&mut self, heard: Option<Timestamp>) {
+        let again = heard.is_some() && heard == self.told_water;
+        let told = std::mem::replace(&mut self.told_old_water, true);
+        self.told_water = heard.or(self.told_water);
+        if !told && !again {
             self.link.was_wet();
         }
     }

@@ -802,6 +802,25 @@ impl House {
         };
         self.radio.send(topic, &message.to_string());
     }
+
+    fn sink_says(&self, speech: Speech, wet: bool, time: Option<i64>) {
+        let (topic, mut message, key) = match speech {
+            Speech::Zigbee => (
+                "zigbee2mqtt/sea-sink",
+                json!({ "water_leak": wet }),
+                "last_seen",
+            ),
+            Speech::ZWave => (
+                "zwave/sea-sink/water",
+                json!({ "value": if wet { 2 } else { 0 } }),
+                "time",
+            ),
+        };
+        if let Some(time) = time {
+            message[key] = json!(time);
+        }
+        self.radio.send(topic, &message.to_string());
+    }
 }
 
 #[tokio::test]
@@ -883,6 +902,73 @@ fn a_newer_message_never_counts_as_earlier_when_our_clock_is_set_forward() {
         latest.take(at, report);
         assert_eq!(latest.get(at), value);
     }
+}
+
+#[tokio::test]
+async fn water_after_dry_is_always_told_and_water_from_before_only_once() {
+    let told = |warnings: &mut mpsc::Receiver<crate::warnings::News>| {
+        let mut told = 0;
+        while let Ok(news) = warnings.try_recv() {
+            told += u32::from(news.what == What::Water && !news.over);
+        }
+        told
+    };
+    for speech in [Speech::Zigbee, Speech::ZWave] {
+        // Its clock was set back.
+        let house = closed_and_dry(speech).await;
+        let mut warnings = house.hub.warn();
+        house.sink_says(speech, true, Some(millis() - 2000));
+        until(|| house.state("sea-sink").is_unknown()).await;
+        assert_eq!(told(&mut warnings), 1, "{speech:?}");
+        // It was wet, and now it was wet at another time, or nobody knows when.
+        house.sink_says(speech, false, Some(millis()));
+        house.sink_says(speech, true, Some(millis() + 1));
+        until(|| house.state("sea-sink") == State::Leak(Leak::Wet)).await;
+        assert_eq!(told(&mut warnings), 1, "{speech:?}");
+        for _ in 0..3 {
+            house.sink_says(speech, true, None);
+        }
+        until(|| house.state("sea-sink").is_unknown()).await;
+        sleep(Duration::from_millis(20)).await;
+        assert_eq!(told(&mut warnings), 1, "{speech:?}");
+
+        // A minute ahead, without a time, and all in the same second when it counts only seconds.
+        for (ahead, one_second) in [(Some(60_000), false), (None, false), (Some(0), true)] {
+            let house = closed_and_dry(speech).await;
+            let mut warnings = house.hub.warn();
+            let start = millis();
+            for wet in [true, false, true, false, true] {
+                let now = if one_second { start } else { millis() };
+                let time = ahead.map(|ahead| now + ahead);
+                // The same again isn't new.
+                for _ in 0..2 {
+                    house.sink_says(speech, wet, time);
+                }
+                sleep(Duration::from_millis(50)).await;
+                assert_eq!(told(&mut warnings), u32::from(wet), "{speech:?} {ahead:?}");
+            }
+        }
+    }
+
+    // The broker kept a "wet" from an hour ago, and gives it to us each time that we come.
+    let radio = PretendRadio::start(0, "sea", "made-up").await;
+    radio.add("sea-sink", json!({ "water_leak": true }));
+    radio.keep("zigbee2mqtt/sea-sink", &radio.message("sea-sink"));
+    let house = House::with(radio);
+    let mut warnings = house.hub.warn();
+    let mut count = 0;
+    for _ in 0..3 {
+        until(|| {
+            house.radio.say("sea-sink", json!({ "water_leak": false }));
+            house.state("sea-sink") == State::Leak(Leak::Dry)
+        })
+        .await;
+        house.radio.mood(Mood::Gone);
+        until(|| house.state("sea-sink").is_unknown()).await;
+        house.radio.mood(Mood::Fine);
+        count += told(&mut warnings);
+    }
+    assert_eq!(count, 1);
 }
 
 #[tokio::test(start_paused = true)]
