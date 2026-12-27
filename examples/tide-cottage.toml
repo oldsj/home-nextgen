@@ -1,4 +1,5 @@
-# Tide Cottage: a house that doesn't exist. Every device in it is a pretend one, unless a Bond runs it.
+# Tide Cottage: a house that doesn't exist. Every device in it is a pretend one,
+# unless it is on a Bond, on Zigbee or on Z-Wave.
 #
 #   cargo run -p house -- new-bridge examples/tide-cottage.toml    once, for Apple Home
 #   cargo run -p house -- run examples/tide-cottage.toml
@@ -91,6 +92,30 @@ silent_after_minutes = 60
 # token_file = "data/gull-bond-token"
 # fan = "gull-fan"
 # light = "jellyfish-lamp"
+
+# --- Lights, plugs, door sensors and leak sensors on Zigbee or Z-Wave, through Zigbee2MQTT or Z-Wave JS
+# UI and their MQTT broker. Without this they are pretend ones.
+#
+# Each device says in its own entry what it is called there, and a light also whether it is `dimmable`:
+# `zigbee = "lantern-fish"`, or on Z-Wave with the name of the value, `zwave = "lantern-fish/level"`. A
+# lock can't be on a radio yet, and neither can its door.
+#
+# `zigbee2mqtt` is the `base_topic` in the settings of Zigbee2MQTT. `zwave` has the prefix and the name
+# from the MQTT settings of Z-Wave JS UI. Leave out the one that you don't have. Both need some settings
+# of their own, or nothing that they say is believed, and the broker needs an access list: without one,
+# everybody on it can open a lock on Z-Wave. docs/design.md has all of that. The password goes into a
+# file of its own that only you can read (chmod 600).
+#
+# To try it, start a pretend broker with both pretend programs behind it
+#   cargo run -p house --example pretend-radio -- 7150 house made-up-password
+# and say `address = "127.0.0.1:7150"`. Without a port it is 1883.
+#
+# [mqtt]
+# address = "192.0.2.20"
+# user = "house"
+# password_file = "data/mqtt-password"
+# zigbee2mqtt = "zigbee2mqtt"
+# zwave = { prefix = "zwave", name = "cottage" }
 
 # --- Rules.
 

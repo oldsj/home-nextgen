@@ -20,10 +20,11 @@ use tokio::time::{Instant, MissedTickBehavior, interval, timeout};
 
 use crate::bond;
 use crate::keys::KeyHash;
-use crate::log;
 use crate::pretend::{self, Pretend};
+use crate::radio;
 use crate::settings::{BadSettings, Known, Role, Settings};
 use crate::warnings::{self, News, Phone, Unread, What as Warning};
+use crate::{log, record};
 
 /// How often time is looked at.
 const TICK: Duration = Duration::from_secs(1);
@@ -192,6 +193,12 @@ impl Link {
         self.hub.report(&self.name, Some(state), at);
     }
 
+    /// This leak sensor was wet, and nobody knows when, or whether it still is. That is worth a warning,
+    /// and it changes nothing that is known.
+    pub fn was_wet(&self) {
+        self.hub.was_wet(&self.name);
+    }
+
     /// The device can't be reached any more, so nothing is known about it.
     pub fn lost(&self) {
         self.hub.report(&self.name, None, None);
@@ -274,6 +281,12 @@ struct Listening {
     told: bool,
 }
 
+impl Listening {
+    fn is_quiet(&self, now: Duration) -> bool {
+        now.saturating_sub(self.heard) > self.max_age
+    }
+}
+
 /// What is known about one device.
 enum What {
     /// A fan, a light, a plug or a leak sensor.
@@ -297,21 +310,29 @@ struct Sent {
 }
 
 impl Hub {
-    /// Starts the house. A device that no Bond runs is a pretend one. Call it inside a Tokio
-    /// runtime, and then keep [`Hub::run`] going.
+    /// Starts the house. A device is a pretend one unless the settings say what runs it. Call it
+    /// inside a Tokio runtime, and then keep [`Hub::run`] going.
     ///
     /// # Errors
-    /// When a file with a Bond's token, or one for the warnings, is missing or wrong. Then nothing
-    /// has started.
+    /// When a file with a Bond's token, the broker's password, or one for the warnings, is missing or
+    /// wrong. Then nothing has started.
     pub fn start(settings: Settings) -> Result<Self, BadSettings> {
-        Self::start_at(settings, bond::PACE)
+        Self::start_at(settings, bond::PACE, radio::PACE)
     }
 
-    pub(crate) fn start_at(mut settings: Settings, pace: bond::Pace) -> Result<Self, BadSettings> {
+    pub(crate) fn start_at(
+        mut settings: Settings,
+        pace: bond::Pace,
+        radio_pace: radio::Pace,
+    ) -> Result<Self, BadSettings> {
         let bonds: Vec<_> = std::mem::take(&mut settings.bonds)
             .into_iter()
             .map(|bond| Ok((bond::read_token(&bond)?, bond)))
             .collect::<Result<_, _>>()?;
+        let mqtt = settings.mqtt.take();
+        let mqtt = mqtt
+            .map(|mqtt| Ok((radio::read_password(&mqtt)?, mqtt)))
+            .transpose()?;
         let phone = settings.warnings.take();
         let phone = phone.map(|it| Phone::open(&it)).transpose()?;
         let (hub, mut drivers) = Self::new(settings);
@@ -319,16 +340,20 @@ impl Hub {
             let news = hub.warn();
             tokio::spawn(warnings::run(phone, news, hub.clone(), warnings::PACE));
         }
+        let mut take = |name: &str| {
+            let mut all = drivers.iter();
+            let at = all.position(|driver| driver.link.name() == name)?;
+            Some(drivers.swap_remove(at))
+        };
         for (token, bond) in bonds {
-            let mut take = |name: &Option<Arc<str>>| {
-                let name = name.as_deref()?;
-                let at = drivers
-                    .iter()
-                    .position(|driver| driver.link.name() == name)?;
-                Some(drivers.swap_remove(at))
-            };
-            let (fan, light) = (take(&bond.fan), take(&bond.light));
+            let fan = bond.fan.as_deref().and_then(&mut take);
+            let light = bond.light.as_deref().and_then(&mut take);
             tokio::spawn(bond::run(bond, token, fan, light, pace));
+        }
+        if let Some((password, mqtt)) = mqtt {
+            let devices = mqtt.devices.iter();
+            let radios = devices.filter_map(|device| take(&device.name)).collect();
+            tokio::spawn(radio::run(mqtt, password, radios, radio_pace));
         }
         for driver in drivers {
             tokio::spawn(pretend::run(driver));
@@ -523,6 +548,10 @@ impl Hub {
         // Not `duration_since`: that makes an old report look as if it came at the start.
         let at = at.map(|at| at.checked_duration_since(self.inner.start));
         if at == Some(None) {
+            // It says nothing about now. But water is told, whenever it was.
+            if state == Some(State::Leak(Leak::Wet)) {
+                self.was_wet(name);
+            }
             return;
         }
         self.with(|core, now| {
@@ -559,7 +588,7 @@ impl Hub {
                     // was wet.
                     let water = State::Leak(Leak::Wet);
                     let is_new = state == water && slot.told.state != water;
-                    let is_back = !state.is_unknown() && slot.is_heard(at);
+                    let is_back = !state.is_unknown() && slot.is_heard(now, at);
                     if is_new {
                         log(format_args!("ALERT {name}: there is water"));
                         core.warnings.tell(Warning::Water, &name, false);
@@ -568,6 +597,19 @@ impl Hub {
                         core.warnings.tell(Warning::QuietSensor, &name, true);
                     }
                 }
+            }
+        });
+    }
+
+    fn was_wet(&self, name: &str) {
+        self.with(|core, _| {
+            let Some(slot) = core.slot(name) else { return };
+            if slot.told.kind() == Kind::Leak && slot.told.state != State::Leak(Leak::Wet) {
+                let name = Arc::clone(&slot.name);
+                log(format_args!(
+                    "ALERT {name}: there was water, and nobody knows whether there still is"
+                ));
+                core.warnings.tell(Warning::Water, &name, false);
             }
         });
     }
@@ -703,10 +745,11 @@ impl Slot {
     }
 
     /// Something was heard from it. `true`: after it had been quiet for too long.
-    fn is_heard(&mut self, at: Duration) -> bool {
+    fn is_heard(&mut self, now: Duration, at: Duration) -> bool {
         self.listening.as_mut().is_some_and(|listening| {
             listening.heard = listening.heard.max(at);
-            std::mem::take(&mut listening.told)
+            // A program can send again what it remembers. That is no sign of the sensor.
+            !listening.is_quiet(now) && std::mem::take(&mut listening.told)
         })
     }
 
@@ -714,8 +757,7 @@ impl Slot {
     /// gets the whole time again.
     fn went_quiet(&mut self, now: Duration) -> bool {
         self.listening.as_mut().is_some_and(|listening| {
-            let quiet = now.saturating_sub(listening.heard) > listening.max_age;
-            quiet && !std::mem::replace(&mut listening.told, true)
+            listening.is_quiet(now) && !std::mem::replace(&mut listening.told, true)
         })
     }
 
@@ -731,6 +773,11 @@ impl Slot {
     /// Only what somebody may have to look at. When a door opens is nobody's business.
     fn log_change(&self, new: &Device) {
         let name = &self.name;
+        let log = if new.kind() == Kind::Lock {
+            record
+        } else {
+            log
+        };
         if new.state.is_unknown() {
             log(format_args!("{name}: the state isn't known any more"));
         } else if self.told.state.is_unknown() {
@@ -760,7 +807,7 @@ impl Slot {
                     // A person's order comes with somebody who waits for the answer.
                     let answer = answer.take();
                     if answer.is_none() {
-                        log(format_args!(
+                        record(format_args!(
                             "auto-lock: locking {name}, try {}: {} was closed and the bolt \
                              unlocked for the whole delay",
                             lock.keeper.tries(),
@@ -786,10 +833,10 @@ impl Slot {
                         }
                         None => "auto-lock",
                     };
-                    log(format_args!("{who}: {name}: {}", describe(outcome)));
+                    record(format_args!("{who}: {name}: {}", describe(outcome)));
                 }
                 Act::Refuse => {
-                    log(format_args!(
+                    record(format_args!(
                         "order: {name}: refused, because the door is open"
                     ));
                     if let Some(answer) = answer.take() {
@@ -918,7 +965,7 @@ impl Front {
                         Turn::Lock => "lock",
                         Turn::Unlock => "unlock",
                     };
-                    log(format_args!("{}: {what} {name}", self.caller.name()));
+                    record(format_args!("{}: {what} {name}", self.caller.name()));
                     slot.lock_event(now, Event::Person(order), Some(answer));
                     Ok(false)
                 }

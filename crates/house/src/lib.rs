@@ -18,6 +18,7 @@ use std::sync::LazyLock;
 
 pub mod announcer;
 pub mod apple;
+mod asked;
 mod bond;
 pub mod http;
 mod hub;
@@ -25,6 +26,7 @@ pub mod keys;
 mod lines;
 mod outside;
 pub mod pretend;
+mod radio;
 mod secrets;
 pub mod settings;
 pub mod warnings;
@@ -35,6 +37,13 @@ pub use settings::Settings;
 /// One line for the log. Unlike `eprintln!` it doesn't panic or wait when nobody reads it, so it is
 /// fine to use while the house is locked.
 fn log(line: fmt::Arguments<'_>) {
-    static LINES: LazyLock<lines::Lines> = LazyLock::new(|| lines::Lines::start(std::io::stderr()));
     LINES.say(line);
 }
+
+/// The same for everything about a lock. That is the record of who unlocked, so no line is left out,
+/// however often it comes. Only somebody with a key can make it come often.
+fn record(line: fmt::Arguments<'_>) {
+    LINES.record(line);
+}
+
+static LINES: LazyLock<lines::Lines> = LazyLock::new(|| lines::Lines::start(std::io::stderr()));

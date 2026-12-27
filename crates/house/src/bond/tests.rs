@@ -11,7 +11,7 @@ use tokio::net::UdpSocket;
 use tokio::time::timeout;
 
 use super::*;
-use crate::{Front, Hub, Settings};
+use crate::{Front, Hub, Settings, radio};
 use pretend_bond::{Mood, PretendBond};
 
 #[path = "../../examples/pretend-bond.rs"]
@@ -70,7 +70,7 @@ impl House {
             bond.address,
             file.display(),
         );
-        let hub = Hub::start_at(Settings::parse(&settings).unwrap(), pace).unwrap();
+        let hub = Hub::start_at(Settings::parse(&settings).unwrap(), pace, radio::PACE).unwrap();
         fs::remove_file(file).unwrap();
         let front = hub.front("captain").unwrap();
         Self { bond, hub, front }
