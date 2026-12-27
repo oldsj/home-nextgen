@@ -1183,3 +1183,36 @@ fn a_time_from_the_future_doesnt_count_until_then() {
         assert_eq!(unknown, first, "{speech:?} {ours} {dies}");
     }
 }
+
+#[tokio::test]
+async fn new_water_while_nobody_was_connected_is_told() {
+    for (speech, topic) in [
+        (Speech::Zigbee, "zigbee2mqtt/sea-sink"),
+        (Speech::ZWave, "zwave/sea-sink/water"),
+    ] {
+        let house = closed_and_dry(speech).await;
+        let warnings = house.hub.warn();
+        // On Z-Wave the clock is ahead, so that nobody knows when it was.
+        let ahead = if speech == Speech::ZWave { 60_000 } else { 0 };
+        let mut told = Vec::new();
+        for is_new in [true, true, false, true] {
+            house.radio.mood(Mood::Gone);
+            until(|| house.state("sea-sink").is_unknown()).await;
+            if is_new {
+                // It got dry and wet again, and only the broker heard that.
+                let time = millis() + ahead;
+                let wet = match speech {
+                    Speech::Zigbee => json!({ "water_leak": true, "last_seen": time }),
+                    Speech::ZWave => json!({ "value": 2, "time": time }),
+                };
+                house.radio.keep(topic, &wet.to_string());
+            }
+            let before = house.radio.topics().len();
+            house.radio.mood(Mood::Fine);
+            until(|| house.radio.topics()[before..].iter().any(|it| it == topic)).await;
+            sleep(Duration::from_millis(50)).await;
+            told.push(!warnings.take().is_empty());
+        }
+        assert_eq!(told, [true, true, false, true], "{speech:?}");
+    }
+}

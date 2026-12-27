@@ -88,7 +88,8 @@ Without a time in it, no message is believed, and the log says so. Both programs
 - The broker may say late that Zigbee2MQTT was gone, when it is long back. So we go on asking, and an answer counts.
 - A message that makes no sense, or that is longer than 16 KB, makes its device unknown. Something that isn't MQTT ends the connection.
 - When a message says something else than the one before, but from an earlier time, it is old, or a clock was set back. Nobody can tell which, so the device is unknown until its next message.
-- An old "dry" or "closed" is worth nothing. An old "wet" isn't the state either, but it does send the [warning](#warnings-on-a-phone), once, because somebody should look. After any "dry", the next "wet" is new.
+- An old "dry" or "closed" is worth nothing. An old "wet" isn't the state either, but it does send the [warning](#warnings-on-a-phone), once, because somebody should look. After any "dry", the next "wet" is new. So is one that the broker kept, when it has another time than the last.
+- When the broker keeps a "wet" without a time, nobody can tell it from a new one. So after a "dry", it warns again on the next connection. Deleting the kept message ends that: `mosquitto_pub -r -n -t TOPIC`.
 
 **The clocks** of all computers have to agree. When the clock of a radio program is ahead, something old looks newer by just as much: a minute ahead, and a "closed" from 58 seconds ago counts as new. We can only notice it when a message comes from the future, by more than 5 seconds. That one isn't believed, and the log says so. When the clock is behind, everything looks that much older than it is. On Z-Wave a device is then unknown too early, or all the time, and an order is never confirmed when it is behind by more than 5 seconds. On Zigbee, a second message that is newer than the first is still new, whatever the clocks say. Z-Wave JS UI collects its messages while it has no broker, so there that would be wrong.
 

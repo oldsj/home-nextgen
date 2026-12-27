@@ -442,7 +442,7 @@ impl Thing {
         if message.retained && self.speech == Speech::Zigbee {
             // The broker kept it. For Z-Wave, the value's own time says how old it is.
             if wet {
-                self.was_wet(heard);
+                self.was_wet(heard, true);
             }
             return;
         }
@@ -479,7 +479,7 @@ impl Thing {
             None => {
                 self.link.lost();
                 if wet {
-                    self.was_wet(heard);
+                    self.was_wet(heard, message.retained);
                 }
             }
         }
@@ -487,11 +487,17 @@ impl Thing {
 
     /// It was wet, and nobody knows when. That isn't how it is now, but somebody should look. Once is
     /// enough, until it was dry. `heard`: when, if the program says so.
-    fn was_wet(&mut self, heard: Option<Timestamp>) {
-        let again = heard.is_some() && heard == self.told_water;
+    ///
+    /// `kept`: the broker gives it to us at the start of a connection. With another time than the last
+    /// one it is new water: nobody told us whether it was dry in between, because we weren't there.
+    fn was_wet(&mut self, heard: Option<Timestamp>, kept: bool) {
         let told = std::mem::replace(&mut self.told_old_water, true);
+        let is_new = match heard {
+            Some(_) => heard != self.told_water && (kept || !told),
+            None => !told,
+        };
         self.told_water = heard.or(self.told_water);
-        if !told && !again {
+        if is_new {
             self.link.was_wet();
         }
     }
