@@ -23,7 +23,7 @@ const CONFIRM_WITHIN: Duration = Duration::from_secs(20);
 /// Auto-lock stops after this many orders in a row that didn't lock.
 const TRIES: u8 = 3;
 /// A fan, a light or a plug that said nothing for this long is unknown, unless the settings say
-/// otherwise. A Bond is asked every 30 seconds.
+/// otherwise. A Bond is asked every 10 seconds.
 const SILENT_AFTER: Duration = Duration::from_secs(5 * 60);
 
 pub struct Settings {
