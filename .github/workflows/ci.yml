@@ -29,6 +29,8 @@ jobs:
             ~/.cargo/registry
             target
           key: rust-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+      # So the announcement's test runs over IPv6 too. A home hub may hear nothing else.
+      - run: sudo ip -6 address add fe80::7/64 dev lo && echo IPV6_ON_LOOPBACK=1 >> "$GITHUB_ENV"
       - run: make check
 
   # GitHub doesn't have the private word list, so this checks everything but the words.

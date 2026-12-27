@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::UdpSocket;
 use tokio::sync::watch;
-use tokio::time::{Instant, sleep, sleep_until};
+use tokio::time::{Instant, sleep, sleep_until, timeout};
 
 const PORT: u16 = 5353;
 const EVERYONE_V4: Ipv4Addr = Ipv4Addr::new(224, 0, 0, 251);
@@ -27,12 +27,9 @@ const EVERYONE_V6: Ipv6Addr = Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 0xfb);
 const SHORT: u32 = 120;
 const LONG: u32 = 75 * 60;
 
-/// After a start or a change it is sent this often, in case one gets lost.
-const REPEATS: [Duration; 3] = [
-    Duration::ZERO,
-    Duration::from_secs(1),
-    Duration::from_secs(3),
-];
+/// After a start or a change it is sent again after so many seconds. A hub that misses all of them may not ask for
+/// an hour.
+const REPEATS: [u64; 8] = [0, 1, 3, 7, 15, 31, 63, 127];
 /// Several who ask at about the same time get one answer.
 const GATHER: Duration = Duration::from_millis(60);
 /// No answer to everyone sooner than this after the last one, however many ask.
@@ -95,11 +92,11 @@ pub fn can_announce(interface: &str, address: IpAddr) -> io::Result<()> {
     Network::find(interface, address).map(drop)
 }
 
-/// Announces the latest there is on this interface's network, and nowhere else. It says goodbye when nobody can
-/// tell it anything new any more.
+/// Announces the latest there is on this interface's network, and nowhere else. When the network goes away it waits
+/// for it. It says goodbye when nobody can tell it anything new any more.
 ///
 /// # Errors
-/// When the network isn't there, or isn't any more: see [`can_announce`].
+/// When it can't start: see [`can_announce`].
 pub async fn announce_on(
     interface: &str,
     latest: watch::Receiver<Option<Announcement>>,
@@ -116,19 +113,15 @@ async fn run(
     let Some(bridge) = first.ok().and_then(|bridge| bridge.clone()) else {
         return Ok(()); // there was nothing to say
     };
-    let network = Network::find(interface, bridge.address)?;
+    can_announce(interface, bridge.address)?;
     let mut records = Records::of(&bridge)?;
-    let mut v4 = Some(Voice::v4(&network, port)?);
-    let mut v6 = Voice::v6(&network, port);
-    if v6.is_none() {
-        log::warn!("no IPv6 on {interface} yet. Some home hubs don't hear the bridge without it");
-    }
+    let mut voices = Voices::default();
+    voices.look(interface, bridge.address, port);
     let mut repeats = soon();
     let mut look_again = Instant::now() + LOOK_AGAIN;
     let (mut heard_v4, mut heard_v6) = ([0; 9000], [0; 9000]);
     loop {
-        let voices = [&v4, &v6].into_iter().flatten();
-        let due = voices.filter_map(|voice| voice.due);
+        let due = voices.all().filter_map(|voice| voice.due);
         let next = due.chain(repeats.iter().copied()).min();
         tokio::select! {
             changed = latest.changed() => {
@@ -140,17 +133,17 @@ async fn run(
                     repeats = soon();
                 }
             }
-            heard = hear(v4.as_ref(), &mut heard_v4) => {
-                answer(v4.as_mut(), &records, &heard_v4, heard?).await;
+            heard = hear(voices.v4.as_ref(), &mut heard_v4) => {
+                answer(&mut voices.v4, &records, &heard_v4, heard);
             }
-            heard = hear(v6.as_ref(), &mut heard_v6) => {
-                answer(v6.as_mut(), &records, &heard_v6, heard?).await;
+            heard = hear(voices.v6.as_ref(), &mut heard_v6) => {
+                answer(&mut voices.v6, &records, &heard_v6, heard);
             }
             () = sleep_until(next.unwrap_or(look_again)), if next.is_some() => {
                 let now = Instant::now();
                 let repeat = repeats.iter().any(|at| *at <= now);
                 repeats.retain(|at| *at > now);
-                for voice in [&mut v4, &mut v6].into_iter().flatten() {
+                for voice in voices.all() {
                     if repeat || voice.due.is_some_and(|at| at <= now) {
                         voice.tell_everyone(&records.here).await;
                     }
@@ -158,19 +151,14 @@ async fn run(
             }
             () = sleep_until(look_again) => {
                 look_again = Instant::now() + LOOK_AGAIN;
-                let network = Network::find(interface, bridge.address)?;
-                // Right after the computer started, the network may not have IPv6 yet.
-                if v6.is_none() {
-                    v6 = Voice::v6(&network, port);
-                    if v6.is_some() {
-                        repeats = soon();
-                    }
+                if voices.look(interface, bridge.address, port) {
+                    repeats = soon();
                 }
             }
         }
     }
     for wait in [Duration::from_millis(100), Duration::ZERO] {
-        for voice in [&mut v4, &mut v6].into_iter().flatten() {
+        for voice in voices.all() {
             voice.tell_everyone(&records.gone).await;
         }
         sleep(wait).await;
@@ -180,7 +168,9 @@ async fn run(
 
 fn soon() -> Vec<Instant> {
     let now = Instant::now();
-    REPEATS.map(|wait| now + wait).to_vec()
+    REPEATS
+        .map(|seconds| now + Duration::from_secs(seconds))
+        .to_vec()
 }
 
 async fn hear(voice: Option<&Voice>, into: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
@@ -190,12 +180,16 @@ async fn hear(voice: Option<&Voice>, into: &mut [u8]) -> io::Result<(usize, Sock
     }
 }
 
-async fn answer(
-    voice: Option<&mut Voice>,
+fn answer(
+    voice: &mut Option<Voice>,
     records: &Records,
     heard: &[u8],
-    (size, from): (usize, SocketAddr),
+    what: io::Result<(usize, SocketAddr)>,
 ) {
+    let Ok((size, from)) = what else {
+        *voice = None; // the next look opens a new one
+        return;
+    };
     let (Some(voice), Some(packet)) = (voice, heard.get(..size)) else {
         return;
     };
@@ -204,7 +198,8 @@ async fn answer(
     }
     let asked = records.asked(packet);
     if asked.directly {
-        voice.tell(&records.here, from).await;
+        // Nobody waits for this one, and a stranger can make it fail as often as they like.
+        let _ = voice.socket.try_send_to(&records.here, from);
     }
     let recently = voice.last.is_some_and(|last| last.elapsed() < RECENT);
     if asked.openly || (asked.directly && !recently) {
@@ -212,42 +207,114 @@ async fn answer(
     }
 }
 
+/// The ways to reach the network that work now.
+#[derive(Default)]
+struct Voices {
+    v4: Option<Voice>,
+    v6: Option<Voice>,
+    /// The interface they are on. One that was unplugged comes back with another number.
+    on: u32,
+    /// What was wrong at the last look, so that the log says it once.
+    trouble: String,
+}
+
+impl Voices {
+    fn all(&mut self) -> impl Iterator<Item = &mut Voice> {
+        [&mut self.v4, &mut self.v6].into_iter().flatten()
+    }
+
+    /// Opens what can be opened, and lets go of what is gone. It says whether there is something new.
+    fn look(&mut self, interface: &str, address: IpAddr, port: u16) -> bool {
+        let (mut new, mut trouble) = (false, String::new());
+        let mut note = |looked: io::Result<bool>| match looked {
+            Ok(opened) => new |= opened,
+            Err(error) => trouble = error.to_string(),
+        };
+        match Network::find(interface, address) {
+            Ok(network) => {
+                if network.interface != self.on {
+                    (self.v4, self.v6, self.on) = (None, None, network.interface);
+                }
+                note(self.look_v6(&network, port));
+                note(Voice::keep(&mut self.v4, network.near_v4(), |near| {
+                    Voice::v4(&network, near, port)
+                }));
+            }
+            Err(error) => {
+                (self.v4, self.v6) = (None, None);
+                note(Err(error));
+            }
+        }
+        if trouble != self.trouble && !trouble.is_empty() {
+            log::warn!("announcing the bridge: {trouble}");
+        }
+        self.trouble = trouble;
+        new
+    }
+
+    /// Right after the computer started, the network may not have IPv6 yet. Until then this works for those that
+    /// hear IPv4.
+    fn look_v6(&mut self, network: &Network, port: u16) -> io::Result<bool> {
+        if !network.has_v6 {
+            self.v6 = None;
+            let why = "there is no IPv6 here, and some home hubs don't hear it without that";
+            return Err(io::Error::new(ErrorKind::AddrNotAvailable, why));
+        }
+        Voice::keep(&mut self.v6, network.near_v6(), |near| {
+            Voice::v6(network, near, port)
+        })
+    }
+}
+
 /// The interface, as it is now.
 struct Network {
+    interface: u32,
     address: Ipv4Addr,
-    /// The addresses of this computer there, each with its netmask.
-    near_v4: Vec<(Ipv4Addr, Ipv4Addr)>,
-    near_v6: Vec<(Ipv6Addr, Ipv6Addr)>,
-    /// Its number, when it has IPv6.
-    v6: Option<u32>,
+    /// This computer's addresses there, each with its netmask.
+    v4: Vec<(Ipv4Addr, Ipv4Addr)>,
+    v6: Vec<(Ipv6Addr, Ipv6Addr)>,
+    /// It has the kind of address that IPv6 gives every interface. mDNS goes from there.
+    has_v6: bool,
 }
 
 impl Network {
     fn find(name: &str, address: IpAddr) -> io::Result<Self> {
         let all = if_addrs::get_if_addrs()?;
         let usable = |it: &&Interface| it.name == name && it.is_oper_up() && !it.is_p2p();
-        let (mut near_v4, mut near_v6) = (Vec::new(), Vec::new());
-        let mut v6 = None;
+        let (mut v4, mut v6) = (Vec::new(), Vec::new());
+        let (mut has_v6, mut number) = (false, None);
         for interface in all.iter().filter(usable) {
+            number = number.or(interface.index);
             match &interface.addr {
-                IfAddr::V4(own) => near_v4.push((own.ip, own.netmask)),
-                IfAddr::V6(own) if own.ip.is_unicast_link_local() => v6 = v6.or(interface.index),
-                IfAddr::V6(own) => near_v6.push((own.ip, own.netmask)),
+                IfAddr::V4(own) => v4.push((own.ip, own.netmask)),
+                IfAddr::V6(own) if own.ip.is_unicast_link_local() => has_v6 = true,
+                IfAddr::V6(own) => v6.push((own.ip, own.netmask)),
             }
         }
-        match address {
-            IpAddr::V4(address) if near_v4.iter().any(|(own, _)| *own == address) => Ok(Self {
-                address,
-                near_v4,
-                near_v6,
-                v6,
-            }),
+        match (address, number) {
+            (IpAddr::V4(address), Some(interface)) if v4.iter().any(|(own, _)| *own == address) => {
+                Ok(Self {
+                    interface,
+                    address,
+                    v4,
+                    v6,
+                    has_v6,
+                })
+            }
             _ => {
                 let why =
                     format!("the network interface {name} isn't up with the address {address}");
                 Err(io::Error::new(ErrorKind::AddrNotAvailable, why))
             }
         }
+    }
+
+    fn near_v4(&self) -> Near {
+        Near::V4(self.v4.clone())
+    }
+
+    fn near_v6(&self) -> Near {
+        Near::V6(self.v6.clone(), self.interface)
     }
 }
 
@@ -269,7 +336,21 @@ struct Voice {
 }
 
 impl Voice {
-    fn v4(network: &Network, port: u16) -> io::Result<Self> {
+    /// An open one only gets to know who is near now. It says whether it had to open one.
+    fn keep(
+        voice: &mut Option<Self>,
+        near: Near,
+        open: impl FnOnce(Near) -> io::Result<Self>,
+    ) -> io::Result<bool> {
+        if let Some(voice) = voice {
+            voice.near = near;
+            return Ok(false);
+        }
+        *voice = Some(open(near)?);
+        Ok(true)
+    }
+
+    fn v4(network: &Network, near: Near, port: u16) -> io::Result<Self> {
         let socket = socket(Domain::IPV4)?;
         #[cfg(target_os = "linux")]
         socket.set_multicast_all_v4(false)?; // only what this socket joined, on this interface
@@ -278,33 +359,21 @@ impl Voice {
         socket.set_multicast_ttl_v4(255)?;
         socket.set_ttl_v4(255)?;
         socket.bind(&SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)).into())?;
-        let everyone = (EVERYONE_V4, port).into();
-        Self::new(socket, everyone, Near::V4(network.near_v4.clone()))
+        Self::new(socket, (EVERYONE_V4, port).into(), near)
     }
 
-    /// Without IPv6 it still works, for those that hear IPv4.
-    fn v6(network: &Network, port: u16) -> Option<Self> {
-        let interface = network.v6?;
-        let open = || {
-            let socket = socket(Domain::IPV6)?;
-            #[cfg(target_os = "linux")]
-            socket.set_multicast_all_v6(false)?;
-            socket.set_only_v6(true)?;
-            socket.join_multicast_v6(&EVERYONE_V6, interface)?;
-            socket.set_multicast_if_v6(interface)?;
-            socket.set_multicast_hops_v6(255)?;
-            socket.set_unicast_hops_v6(255)?;
-            socket.bind(&SocketAddr::from((Ipv6Addr::UNSPECIFIED, port)).into())?;
-            let everyone = SocketAddrV6::new(EVERYONE_V6, port, 0, interface).into();
-            Self::new(
-                socket,
-                everyone,
-                Near::V6(network.near_v6.clone(), interface),
-            )
-        };
-        open()
-            .inspect_err(|error| log::warn!("can't announce the bridge over IPv6: {error}"))
-            .ok()
+    fn v6(network: &Network, near: Near, port: u16) -> io::Result<Self> {
+        let socket = socket(Domain::IPV6)?;
+        #[cfg(target_os = "linux")]
+        socket.set_multicast_all_v6(false)?;
+        socket.set_only_v6(true)?;
+        socket.join_multicast_v6(&EVERYONE_V6, network.interface)?;
+        socket.set_multicast_if_v6(network.interface)?;
+        socket.set_multicast_hops_v6(255)?;
+        socket.set_unicast_hops_v6(255)?;
+        socket.bind(&SocketAddr::from((Ipv6Addr::UNSPECIFIED, port)).into())?;
+        let everyone = SocketAddrV6::new(EVERYONE_V6, port, 0, network.interface).into();
+        Self::new(socket, everyone, near)
     }
 
     fn new(socket: Socket, everyone: SocketAddr, near: Near) -> io::Result<Self> {
@@ -344,14 +413,12 @@ impl Voice {
         self.due.get_or_insert(at);
     }
 
+    /// It never waits long, so trouble on one way doesn't hold up the other. When the network has really gone,
+    /// [`Voices::look`] notices that.
     async fn tell_everyone(&mut self, packet: &[u8]) {
         (self.last, self.due) = (Some(Instant::now()), None);
-        self.tell(packet, self.everyone).await;
-    }
-
-    /// When the network has really gone, [`run`] notices that itself.
-    async fn tell(&mut self, packet: &[u8], to: SocketAddr) {
-        let sent = self.socket.send_to(packet, to).await;
+        let sending = timeout(PACE, self.socket.send_to(packet, self.everyone));
+        let sent = sending.await.unwrap_or_else(|late| Err(late.into()));
         if let Err(error) = &sent
             && !self.failing
         {
@@ -573,6 +640,8 @@ mod tests {
     } else {
         "lo0"
     };
+    /// The loopback of a Mac has the IPv6 address that this needs. On Linux, CI adds one.
+    const HAS_IPV6: bool = cfg!(target_os = "macos") || option_env!("IPV6_ON_LOOPBACK").is_some();
     const NOT: Asked = Asked {
         openly: false,
         directly: false,
@@ -676,24 +745,44 @@ mod tests {
 
     #[tokio::test]
     async fn only_the_network_it_is_on_gets_answers() {
-        let mut network = Network::find(LOOPBACK, Ipv4Addr::LOCALHOST.into()).unwrap();
-        network.near_v4 = vec![([192, 0, 2, 7].into(), [255, 255, 255, 0].into())];
+        let network = Network::find(LOOPBACK, Ipv4Addr::LOCALHOST.into()).unwrap();
         let near = |voice: &Voice, from: &str| voice.is_near(from.parse().unwrap());
-        let v4 = Voice::v4(&network, 0).unwrap();
+        let own = vec![([192, 0, 2, 7].into(), [255, 255, 255, 0].into())];
+        let v4 = Voice::v4(&network, Near::V4(own), 0).unwrap();
         assert!(near(&v4, "192.0.2.99:0"));
         assert!(!near(&v4, "192.0.3.99:0"));
         assert!(!near(&v4, "192.0.2.99:4000"));
         assert!(!near(&v4, "[fe80::1]:0"));
 
-        let here = "2001:db8:0:7::7".parse().unwrap();
+        let own = (
+            "2001:db8:0:7::7".parse().unwrap(),
+            Ipv6Addr::from_bits(!0 << 64),
+        );
         let v6 = Voice {
-            near: Near::V6(vec![(here, Ipv6Addr::from_bits(!0 << 64))], 7),
+            near: Near::V6(vec![own], 7),
             ..v4
         };
         assert!(near(&v6, "[2001:db8:0:7::99]:0"));
         assert!(!near(&v6, "[2001:db8:0:8::99]:0"));
         assert!(near(&v6, "[fe80::99%7]:0"));
         assert!(!near(&v6, "[fe80::99%8]:0"));
+    }
+
+    /// A cable that was out, or a network that got IPv6 late.
+    #[tokio::test]
+    async fn it_starts_again_when_the_network_is_back() {
+        let (here, elsewhere) = ([127, 0, 0, 1].into(), [192, 0, 2, 7].into());
+        let mut voices = Voices::default();
+        assert!(voices.look(LOOPBACK, here, 0));
+        assert!(!voices.look(LOOPBACK, here, 0));
+        assert_eq!(voices.v6.is_some(), HAS_IPV6);
+        assert!(!voices.look(LOOPBACK, elsewhere, 0));
+        assert_eq!(voices.all().count(), 0);
+        assert!(voices.look(LOOPBACK, here, 0));
+        assert_eq!(voices.v6.is_some(), HAS_IPV6);
+        voices.v4 = None;
+        assert!(voices.look(LOOPBACK, here, 0));
+        assert!(voices.v4.is_some());
     }
 
     #[test]
@@ -708,16 +797,14 @@ mod tests {
     /// directly when asked to, and says goodbye.
     #[tokio::test]
     async fn a_hub_hears_it_come_change_and_go() {
-        let network = Network::find(LOOPBACK, Ipv4Addr::LOCALHOST.into()).unwrap();
         // Any free port will do, so nothing else on this computer hears it.
         let free = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
         let port = free.local_addr().unwrap().port();
         drop(free);
-        let v4 = Voice::v4(&network, port).unwrap();
-        let v6 = Voice::v6(&network, port);
-        // A Mac's loopback has the kind of IPv6 address that this needs, Linux's hasn't.
-        assert_eq!(v6.is_some(), cfg!(target_os = "macos"));
-        let hubs: Vec<Voice> = [Some(v4), v6].into_iter().flatten().collect();
+        let mut hubs = Voices::default();
+        hubs.look(LOOPBACK, Ipv4Addr::LOCALHOST.into(), port);
+        let hubs: Vec<_> = [hubs.v4, hubs.v6].into_iter().flatten().collect();
+        assert_eq!(hubs.len(), if HAS_IPV6 { 2 } else { 1 });
 
         let (say, latest) = watch::channel(Some(bridge(false)));
         let running = tokio::spawn(run(LOOPBACK, port, latest));

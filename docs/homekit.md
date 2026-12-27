@@ -10,7 +10,7 @@ Apple lets anyone build a HomeKit accessory for their own use, but offers no ser
 
 | | Our own, in Rust | HAP-NodeJS in a helper process | Reviving an old Rust library |
 |---|---|---|---|
-| Memory with 8 controllers | **4.3 MB, whole service**, and 3.7 MB to announce it on a network | 96 MB, plus the service | 5 MB, plus the service |
+| Memory with 8 controllers | **4.3 MB, whole service**, and 3.3 MB to announce it on a network | 96 MB, plus the service | 5 MB, plus the service |
 | Start to first answer | 15 ms, 10 of them on purpose | 146 ms | 4 ms |
 | An independent controller's 12 steps | All | All | Not usable as it is |
 | Apple's own protocol code | Passes | Passes | Not tried |
