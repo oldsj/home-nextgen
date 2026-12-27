@@ -24,7 +24,7 @@ use crate::log;
 use crate::pretend::{self, Pretend};
 use crate::radio;
 use crate::settings::{BadSettings, Known, Role, Settings};
-use crate::warnings::{self, News, Phone, What as Warning};
+use crate::warnings::{self, News, Phone, Unread, What as Warning};
 
 /// How often time is looked at.
 const TICK: Duration = Duration::from_secs(1);
@@ -248,15 +248,13 @@ struct Core {
 
 /// The way to the phone, for whoever set one up. Never waits.
 #[derive(Default)]
-struct Warnings(Option<mpsc::Sender<News>>);
+struct Warnings(Option<Arc<Unread>>);
 
 impl Warnings {
     fn tell(&self, what: Warning, device: &Arc<str>, over: bool) {
         let Some(to) = &self.0 else { return };
         let device = Arc::clone(device);
-        if to.try_send(News { what, device, over }).is_err() {
-            log(format_args!("warnings: one was lost"));
-        }
+        to.tell(News { what, device, over });
     }
 }
 
@@ -364,10 +362,10 @@ impl Hub {
     }
 
     /// From now on, everything that somebody should be warned about comes out here.
-    pub(crate) fn warn(&self) -> mpsc::Receiver<News> {
-        let (to, news) = mpsc::channel(warnings::WAITING);
-        self.core().warnings = Warnings(Some(to));
-        news
+    pub(crate) fn warn(&self) -> Arc<Unread> {
+        let unread = Arc::new(Unread::default());
+        self.core().warnings = Warnings(Some(Arc::clone(&unread)));
+        unread
     }
 
     /// Whether the rules still run.

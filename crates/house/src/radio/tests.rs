@@ -279,13 +279,12 @@ async fn water_from_some_time_ago_is_told_and_isnt_the_state() {
             radio.keep("zigbee2mqtt/sea-sink", &radio.message("sea-sink"));
         }
         let house = House::with(radio);
-        let mut warnings = house.hub.warn();
+        let warnings = house.hub.warn();
         until(|| house.radio.topics().len() >= 5).await;
         if !kept {
             house.radio.remember();
         }
-        let news = timeout(Duration::from_secs(5), warnings.recv()).await;
-        assert_eq!(news.unwrap().unwrap().what, What::Water);
+        until(|| warnings.take().iter().any(|news| news.what == What::Water)).await;
         assert!(house.state("sea-sink").is_unknown());
         // Dry again is only what the sensor says.
         house.radio.say("sea-sink", json!({ "water_leak": false }));
@@ -563,17 +562,17 @@ async fn what_z_wave_js_ui_remembers_is_as_old_as_it_says() {
 #[tokio::test]
 async fn water_that_z_wave_js_ui_remembers_is_told_once() {
     let house = House::on_z_wave().await;
-    let mut warnings = house.hub.warn();
+    let warnings = house.hub.warn();
     let hour_ago = Timestamp::now().as_millisecond() - 3_600_000;
     let wet = json!({ "time": hour_ago, "value": 2 }).to_string();
+    let mut told = Vec::new();
     for _ in 0..3 {
         house.radio.send("zwave/sea-sink/water", &wet);
         house.radio.send("zwave/driver/status", "false");
+        sleep(Duration::from_millis(50)).await;
+        told.extend(warnings.take().into_iter().map(|news| news.what));
     }
-    let news = timeout(Duration::from_secs(5), warnings.recv()).await;
-    assert_eq!(news.unwrap().unwrap().what, What::Water);
-    sleep(Duration::from_millis(100)).await;
-    assert!(warnings.try_recv().is_err());
+    assert_eq!(told, [What::Water]);
     assert!(house.state("sea-sink").is_unknown());
 }
 
@@ -906,9 +905,9 @@ fn a_newer_message_never_counts_as_earlier_when_our_clock_is_set_forward() {
 
 #[tokio::test]
 async fn water_after_dry_is_always_told_and_water_from_before_only_once() {
-    let told = |warnings: &mut mpsc::Receiver<crate::warnings::News>| {
+    let told = |warnings: &crate::warnings::Unread| {
         let mut told = 0;
-        while let Ok(news) = warnings.try_recv() {
+        for news in warnings.take() {
             told += u32::from(news.what == What::Water && !news.over);
         }
         told
@@ -916,36 +915,40 @@ async fn water_after_dry_is_always_told_and_water_from_before_only_once() {
     for speech in [Speech::Zigbee, Speech::ZWave] {
         // Its clock was set back.
         let house = closed_and_dry(speech).await;
-        let mut warnings = house.hub.warn();
+        let warnings = house.hub.warn();
         house.sink_says(speech, true, Some(millis() - 2000));
         until(|| house.state("sea-sink").is_unknown()).await;
-        assert_eq!(told(&mut warnings), 1, "{speech:?}");
+        assert_eq!(told(&warnings), 1, "{speech:?}");
         // It was wet, and now it was wet at another time, or nobody knows when.
         house.sink_says(speech, false, Some(millis()));
         house.sink_says(speech, true, Some(millis() + 1));
         until(|| house.state("sea-sink") == State::Leak(Leak::Wet)).await;
-        assert_eq!(told(&mut warnings), 1, "{speech:?}");
+        assert_eq!(told(&warnings), 1, "{speech:?}");
+        let mut count = 0;
         for _ in 0..3 {
             house.sink_says(speech, true, None);
+            sleep(Duration::from_millis(20)).await;
+            count += told(&warnings);
         }
-        until(|| house.state("sea-sink").is_unknown()).await;
-        sleep(Duration::from_millis(20)).await;
-        assert_eq!(told(&mut warnings), 1, "{speech:?}");
+        assert!(house.state("sea-sink").is_unknown());
+        assert_eq!(count, 1, "{speech:?}");
 
         // A minute ahead, without a time, and all in the same second when it counts only seconds.
         for (ahead, one_second) in [(Some(60_000), false), (None, false), (Some(0), true)] {
             let house = closed_and_dry(speech).await;
-            let mut warnings = house.hub.warn();
+            let warnings = house.hub.warn();
             let start = millis();
             for wet in [true, false, true, false, true] {
                 let now = if one_second { start } else { millis() };
                 let time = ahead.map(|ahead| now + ahead);
                 // The same again isn't new.
+                let mut count = 0;
                 for _ in 0..2 {
                     house.sink_says(speech, wet, time);
+                    sleep(Duration::from_millis(25)).await;
+                    count += told(&warnings);
                 }
-                sleep(Duration::from_millis(50)).await;
-                assert_eq!(told(&mut warnings), u32::from(wet), "{speech:?} {ahead:?}");
+                assert_eq!(count, u32::from(wet), "{speech:?} {ahead:?}");
             }
         }
     }
@@ -955,7 +958,7 @@ async fn water_after_dry_is_always_told_and_water_from_before_only_once() {
     radio.add("sea-sink", json!({ "water_leak": true }));
     radio.keep("zigbee2mqtt/sea-sink", &radio.message("sea-sink"));
     let house = House::with(radio);
-    let mut warnings = house.hub.warn();
+    let warnings = house.hub.warn();
     let mut count = 0;
     for _ in 0..3 {
         until(|| {
@@ -966,7 +969,7 @@ async fn water_after_dry_is_always_told_and_water_from_before_only_once() {
         house.radio.mood(Mood::Gone);
         until(|| house.state("sea-sink").is_unknown()).await;
         house.radio.mood(Mood::Fine);
-        count += told(&mut warnings);
+        count += told(&warnings);
     }
     assert_eq!(count, 1);
 }
@@ -1052,13 +1055,13 @@ async fn a_quiet_sensor_is_told_once_however_often_its_last_word_is_sent_again()
         callers = []
     "#;
     let (hub, drivers) = Hub::new(Settings::parse(settings).unwrap());
-    let mut warnings = hub.warn();
+    let warnings = hub.warn();
     let link = &drivers[0].link;
     let noon = rules::fans::LocalTime {
         day: 1,
         second: 43_200,
     };
-    let mut hour = async |heard: Option<Instant>| {
+    let hour = async |heard: Option<Instant>| {
         let mut told = Vec::new();
         for minute in 0..60 {
             tokio::time::advance(Duration::from_secs(60)).await;
@@ -1066,7 +1069,7 @@ async fn a_quiet_sensor_is_told_once_however_often_its_last_word_is_sent_again()
                 link.report_at(State::Leak(Leak::Dry), heard);
             }
             hub.tick(noon);
-            while let Ok(news) = warnings.try_recv() {
+            for news in warnings.take() {
                 told.push((news.what, news.over));
             }
         }
