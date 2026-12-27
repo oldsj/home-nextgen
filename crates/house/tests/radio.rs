@@ -1,0 +1,142 @@
+//! The program itself with a radio: which settings it refuses, and that the password stays secret.
+
+#![allow(clippy::indexing_slicing, clippy::unwrap_used)]
+
+use std::fs::{self, Permissions};
+use std::io::Read as _;
+use std::os::unix::fs::PermissionsExt as _;
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
+use house::{Hub, Settings};
+use pretend_radio::PretendRadio;
+
+#[path = "../examples/pretend-radio.rs"]
+mod pretend_radio;
+
+const SETTINGS: &str = r#"
+listen = "127.0.0.1:0"
+devices = [
+    { name = "sea-lamp", kind = "light", dimmable = true, zigbee = "sea lamp" },
+    { name = "sea-plug", kind = "plug", zigbee = "hall/plug" },
+    { name = "sea-window", kind = "door", silent_after_minutes = 60, zigbee = "sea-window" },
+    { name = "sea-sink", kind = "leak", silent_after_minutes = 60, zigbee = "sea-sink" },
+    { name = "sea-door", kind = "door", silent_after_minutes = 5 },
+    { name = "sea-bolt", kind = "lock", door = "sea-door", silent_after_minutes = 5 },
+    { name = "sea-fan", kind = "fan" },
+]
+[mqtt]
+address = "192.0.2.20"
+user = "house"
+password_file = "/nowhere/password"
+zigbee2mqtt = "zigbee2mqtt"
+"#;
+
+#[test]
+fn refuses_settings_that_make_no_sense_or_reach_too_far() {
+    assert!(Settings::parse(SETTINGS).is_ok());
+    let changed = |from: &str, to: &str| {
+        let changed = SETTINGS.replacen(from, to, 1);
+        assert_ne!(changed, SETTINGS, "{from}");
+        assert!(Settings::parse(&changed).is_err(), "{to}");
+    };
+    // A lock, and the door that it depends on.
+    changed(
+        "silent_after_minutes = 5 }",
+        "silent_after_minutes = 5, zigbee = \"door\" }",
+    );
+    changed(
+        "door = \"sea-door\", silent_after_minutes = 5",
+        "door = \"sea-door\", silent_after_minutes = 5, zigbee = \"bolt\"",
+    );
+    changed("door = \"sea-door\"", "door = \"sea-window\"");
+    // More than one device, or something that isn't one.
+    let topics = [
+        "+",
+        "#",
+        "hall/+",
+        "hall/#",
+        "$SYS",
+        "$SYS/x",
+        "",
+        "/",
+        "/hall",
+        "hall/",
+        "hall//plug",
+        "bridge",
+        "bridge/request/restart",
+        "bridge/state",
+        "hall/bridge/x",
+        "_CLIENTS",
+        "_CLIENTS/ZWAVE_GATEWAY-sea/api/writeValue",
+        "x/_CLIENTS/y",
+        "bolt/set",
+        "bolt/set/state",
+        "bolt/get",
+        "sea-plug/availability",
+        "hall\\u0000plug",
+        "hall\\nplug",
+    ];
+    for topic in topics {
+        changed("zigbee = \"hall/plug\"", &format!("zigbee = \"{topic}\""));
+    }
+    for base in topics {
+        let base = format!("zigbee2mqtt = \"{base}\"");
+        changed("zigbee2mqtt = \"zigbee2mqtt\"", &base);
+    }
+    changed("hall/plug", &"x".repeat(300));
+    changed("hall/plug", "sea lamp");
+    changed("kind = \"fan\"", "kind = \"fan\", zigbee = \"fan\"");
+    changed("dimmable = true, ", "");
+    changed("192.0.2.20", "8.8.8.8");
+    changed("192.0.2.20", "sea-broker.local");
+    changed("user = \"house\"", "user = \"\"");
+    changed(
+        "password_file = \"/nowhere/password\"",
+        "password = \"secret\"",
+    );
+    changed("[mqtt]", "[warnings]");
+    let none = SETTINGS.lines().filter(|line| !line.contains("zigbee ="));
+    assert!(Settings::parse(&none.collect::<Vec<_>>().join("\n")).is_err());
+}
+
+#[tokio::test]
+async fn a_password_is_never_said() {
+    const PASSWORD: &str = "made-up-and-secret";
+    let file = std::env::temp_dir().join(format!("house-password-{}", std::process::id()));
+    let settings = SETTINGS.replace("/nowhere/password", file.to_str().unwrap());
+    fs::write(&file, PASSWORD).unwrap();
+    fs::set_permissions(&file, Permissions::from_mode(0o644)).unwrap();
+    let error = Hub::start(Settings::parse(&settings).unwrap())
+        .err()
+        .unwrap();
+    assert!(!format!("{error} {error:?}").contains(PASSWORD), "{error}");
+
+    // The program, with a password that this broker refuses.
+    fs::set_permissions(&file, Permissions::from_mode(0o600)).unwrap();
+    let radio = PretendRadio::start(0, "house", "another-one").await;
+    let house = file.with_extension("toml");
+    fs::write(
+        &house,
+        settings.replace("192.0.2.20", &radio.address.to_string()),
+    )
+    .unwrap();
+    let mut running = Command::new(env!("CARGO_BIN_EXE_house"))
+        .arg("run")
+        .arg(&house)
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    running.kill().unwrap();
+    let mut said = String::new();
+    let mut errors = running.stderr.take().unwrap();
+    errors.read_to_string(&mut said).unwrap();
+    running.wait().unwrap();
+    for file in [file, house] {
+        fs::remove_file(file).unwrap();
+    }
+    let refused = "mqtt: it refuses the user or the password";
+    assert!(said.contains(refused), "{said}");
+    assert!(!said.contains(PASSWORD), "{said}");
+}

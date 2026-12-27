@@ -18,6 +18,7 @@ use std::sync::LazyLock;
 
 pub mod announcer;
 pub mod apple;
+mod asked;
 mod bond;
 pub mod http;
 mod hub;
@@ -25,6 +26,7 @@ pub mod keys;
 mod lines;
 mod outside;
 pub mod pretend;
+mod radio;
 mod secrets;
 pub mod settings;
 pub mod warnings;

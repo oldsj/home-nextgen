@@ -1,0 +1,482 @@
+//! The driver against the pretend broker and the pretend Zigbee2MQTT in `examples/`, over this
+//! computer's own network.
+
+use std::fs::{self, Permissions};
+use std::net::SocketAddr;
+use std::os::unix::fs::PermissionsExt as _;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use rules::{Command, Door, Level, Light, Setting};
+use serde_json::{Value, json};
+use tokio::time::timeout;
+
+use super::*;
+use crate::warnings::What;
+use crate::{Front, Hub, Settings, bond};
+use pretend_radio::{Mood, PretendRadio, Way};
+
+#[path = "../../examples/pretend-radio.rs"]
+mod pretend_radio;
+
+const FAST: Pace = Pace {
+    look_every: Duration::from_millis(400),
+    first_look: Duration::from_millis(50),
+    ask_again: Duration::from_millis(100),
+    confirm_within: Duration::from_millis(2500),
+    try_again: Duration::from_millis(50),
+    answer_within: Duration::from_secs(4),
+};
+
+struct House {
+    radio: PretendRadio,
+    hub: Hub,
+    front: Front,
+}
+
+impl House {
+    async fn new() -> Self {
+        let radio = PretendRadio::start(0, "sea", "made-up").await;
+        radio.add("sea lamp", json!({ "state": "OFF", "brightness": 127 }));
+        radio.add("hall/plug", json!({ "state": "OFF" }));
+        radio.add("sea-window", json!({ "contact": true }));
+        radio.add("sea-sink", json!({ "water_leak": false }));
+        Self::with(radio)
+    }
+
+    fn with(radio: PretendRadio) -> Self {
+        static COUNT: AtomicU32 = AtomicU32::new(0);
+        let count = COUNT.fetch_add(1, Ordering::Relaxed);
+        let name = format!("house-radio-{}-{count}", std::process::id());
+        let file = std::env::temp_dir().join(name);
+        fs::write(&file, "made-up\n").unwrap();
+        fs::set_permissions(&file, Permissions::from_mode(0o600)).unwrap();
+        let settings = format!(
+            r#"
+            listen = "127.0.0.1:0"
+            devices = [
+                {{ name = "sea-lamp", kind = "light", dimmable = true, zigbee = "sea lamp" }},
+                {{ name = "sea-plug", kind = "plug", zigbee = "hall/plug" }},
+                {{ name = "sea-window", kind = "door", silent_after_minutes = 5, zigbee = "sea-window" }},
+                {{ name = "sea-sink", kind = "leak", silent_after_minutes = 60, zigbee = "sea-sink" }},
+            ]
+            callers = [{{ name = "captain", may = ["read", "control"] }}]
+            [mqtt]
+            address = "{}"
+            user = "sea"
+            password_file = "{}"
+            zigbee2mqtt = "zigbee2mqtt"
+            "#,
+            radio.address,
+            file.display(),
+        );
+        let settings = Settings::parse(&settings).unwrap();
+        let hub = Hub::start_at(settings, bond::PACE, FAST).unwrap();
+        fs::remove_file(file).unwrap();
+        let front = hub.front("captain").unwrap();
+        Self { radio, hub, front }
+    }
+
+    /// The light and the plug have answered, and the sensors have said something themselves.
+    async fn ready() -> Self {
+        let house = Self::new().await;
+        house.light_is(false, 50).await;
+        until(|| house.state("sea-plug") == State::Plug(Some(false))).await;
+        house.radio.say("sea-window", json!({ "contact": true }));
+        house.radio.say("sea-sink", json!({ "water_leak": false }));
+        until(|| house.state("sea-sink") == State::Leak(Leak::Dry)).await;
+        house
+    }
+
+    fn state(&self, name: &str) -> State {
+        self.front.device(name).unwrap().state
+    }
+
+    async fn light_is(&self, on: bool, brightness: u8) {
+        let brightness = Level::new(brightness);
+        let wanted = State::Light(Some(Light { on, brightness }));
+        until(|| self.state("sea-lamp") == wanted).await;
+    }
+
+    async fn all_unknown(&self) {
+        until(|| self.front.devices().iter().all(|it| it.state.is_unknown())).await;
+    }
+
+    async fn light(&self, on: Option<bool>, brightness: Option<u8>) -> Result<(), SendError> {
+        let brightness = brightness.and_then(Level::new);
+        let setting = Setting::Light { on, brightness };
+        self.front.send("sea-lamp", Command::Set(setting)).await
+    }
+
+    async fn plug(&self, on: bool) -> Result<(), SendError> {
+        let command = Command::Set(Setting::Plug { on });
+        self.front.send("sea-plug", command).await
+    }
+
+    /// The orders that arrived, without the device.
+    fn orders(&self) -> Vec<Value> {
+        let orders = self.radio.orders();
+        let order = |text: &String| serde_json::from_str(&text[text.find('{').unwrap()..]).unwrap();
+        orders.iter().map(order).collect()
+    }
+}
+
+#[track_caller]
+fn until(mut true_now: impl FnMut() -> bool) -> impl Future<Output = ()> {
+    let place = std::panic::Location::caller();
+    async move {
+        let waiting = async {
+            while !true_now() {
+                sleep(Duration::from_millis(5)).await;
+            }
+        };
+        let done = timeout(Duration::from_secs(5), waiting).await;
+        assert!(done.is_ok(), "it never came: {place}");
+    }
+}
+
+#[tokio::test]
+async fn a_light_does_what_it_is_told_and_keeps_the_number_that_was_asked_for() {
+    let house = House::ready().await;
+    assert_eq!(house.light(Some(true), Some(40)).await, Ok(()));
+    house.light_is(true, 40).await;
+    // It rounds, and somebody else changes it.
+    house.radio.say("sea lamp", json!({ "brightness": 103 }));
+    house.radio.say("sea lamp", json!({ "brightness": 200 }));
+    house.light_is(true, 79).await;
+    assert_eq!(house.light(Some(false), None).await, Ok(()));
+    // A brightness for a light that is off doesn't turn it on, and isn't forgotten.
+    assert_eq!(house.light(None, Some(20)).await, Ok(()));
+    house.light_is(false, 20).await;
+    assert_eq!(house.light(Some(true), None).await, Ok(()));
+    house.light_is(true, 20).await;
+    // For one that is on, the order says that it mustn't turn it on.
+    assert_eq!(house.light(None, Some(100)).await, Ok(()));
+    house.light_is(true, 100).await;
+    let orders = [
+        json!({ "state": "ON", "brightness": 102 }),
+        json!({ "state": "OFF" }),
+        json!({ "state": "ON", "brightness": 51 }),
+        json!({ "state": null, "brightness": 254 }),
+    ];
+    assert_eq!(house.orders(), orders);
+}
+
+#[tokio::test]
+async fn nothing_but_the_topics_from_the_settings_is_used() {
+    let house = House::ready().await;
+    assert_eq!(house.plug(true).await, Ok(()));
+    let mut topics = house.radio.topics();
+    topics.sort();
+    topics.dedup();
+    let expected = [
+        "zigbee2mqtt/bridge/state",
+        "zigbee2mqtt/hall/plug",
+        "zigbee2mqtt/hall/plug/get",
+        "zigbee2mqtt/hall/plug/set",
+        "zigbee2mqtt/sea lamp",
+        "zigbee2mqtt/sea lamp/get",
+        "zigbee2mqtt/sea-sink",
+        "zigbee2mqtt/sea-window",
+    ];
+    assert_eq!(topics, expected);
+}
+
+#[tokio::test]
+async fn a_sensor_counts_only_from_what_it_says_itself() {
+    let radio = PretendRadio::start(0, "sea", "made-up").await;
+    radio.add("sea-window", json!({ "contact": true }));
+    radio.add("sea-sink", json!({ "water_leak": false }));
+    // The broker kept both from just before we came.
+    radio.say("sea-window", json!({}));
+    radio.say("sea-sink", json!({}));
+    for name in ["sea-window", "sea-sink"] {
+        radio.keep(&format!("zigbee2mqtt/{name}"), &radio.message(name));
+    }
+    let house = House::with(radio);
+    until(|| house.radio.topics().len() >= 5).await;
+    // Zigbee2MQTT starts, and sends what it remembers.
+    house.radio.there(true);
+    house.radio.remember();
+    // Nor does it count when it doesn't say when that was.
+    let send = |text| house.radio.send("zigbee2mqtt/sea-window", text);
+    send(r#"{"contact":true}"#);
+    send(r#"{"contact":true,"last_seen":"yesterday"}"#);
+    sleep(Duration::from_millis(200)).await;
+    house.all_unknown().await;
+
+    house.radio.say("sea-window", json!({ "contact": true }));
+    house.radio.say("sea-sink", json!({ "water_leak": false }));
+    until(|| house.state("sea-sink") == State::Leak(Leak::Dry)).await;
+    assert_eq!(house.state("sea-window"), State::Door(Door::Closed));
+
+    // Zigbee2MQTT was away. It may have missed something, and it doesn't know that.
+    house.radio.there(false);
+    house.all_unknown().await;
+    house.radio.there(true);
+    house.radio.remember();
+    sleep(Duration::from_millis(200)).await;
+    house.all_unknown().await;
+    house.radio.say("sea-window", json!({ "contact": false }));
+    until(|| house.state("sea-window") == State::Door(Door::Open)).await;
+}
+
+#[tokio::test]
+async fn water_from_some_time_ago_is_told_and_isnt_the_state() {
+    for kept in [true, false] {
+        let radio = PretendRadio::start(0, "sea", "made-up").await;
+        radio.add("sea-sink", json!({ "water_leak": true }));
+        if kept {
+            radio.keep("zigbee2mqtt/sea-sink", &radio.message("sea-sink"));
+        }
+        let house = House::with(radio);
+        let mut warnings = house.hub.warn();
+        until(|| house.radio.topics().len() >= 5).await;
+        if !kept {
+            house.radio.remember();
+        }
+        let news = timeout(Duration::from_secs(5), warnings.recv()).await;
+        assert_eq!(news.unwrap().unwrap().what, What::Water);
+        assert!(house.state("sea-sink").is_unknown());
+        // Dry again is only what the sensor says.
+        house.radio.say("sea-sink", json!({ "water_leak": false }));
+        until(|| house.state("sea-sink") == State::Leak(Leak::Dry)).await;
+    }
+}
+
+#[tokio::test]
+async fn nothing_is_known_and_nothing_is_kept_while_the_way_is_gone() {
+    let house = House::ready().await;
+    for back in [true, false] {
+        // First the broker, then only Zigbee2MQTT.
+        if back {
+            house.radio.mood(Mood::Gone);
+        } else {
+            house.radio.there(false);
+        }
+        house.all_unknown().await;
+        assert_eq!(house.light(Some(true), None).await, Err(SendError::Offline));
+        assert_eq!(house.plug(true).await, Err(SendError::Offline));
+        house.radio.mood(Mood::Fine);
+        house.radio.there(true);
+        house.light_is(false, 50).await;
+        until(|| house.state("sea-plug") == State::Plug(Some(false))).await;
+    }
+    assert!(house.radio.orders().is_empty());
+}
+
+#[tokio::test]
+async fn it_is_back_even_when_the_broker_says_late_that_it_was_gone() {
+    let house = House::ready().await;
+    // Zigbee2MQTT lost its connection, has a new one, and now the old one runs out.
+    let status = "zigbee2mqtt/bridge/state";
+    house.radio.send(status, r#"{"state":"offline"}"#);
+    house.all_unknown().await;
+    house.light_is(false, 50).await;
+    assert_eq!(house.light(Some(true), None).await, Ok(()));
+}
+
+#[tokio::test]
+async fn what_makes_no_sense_is_unknown_and_gets_no_order() {
+    let house = House::ready().await;
+    let long = format!(r#"{{"state":"ON","x":"{}"}}"#, "x".repeat(20_000));
+    let seen = Timestamp::now().as_millisecond();
+    let lock = format!(r#"{{"state":"LOCK","last_seen":{seen}}}"#);
+    for odd in ["", "ON", "[]", r#"{"state":1}"#, &lock, &long] {
+        // From here on it doesn't answer.
+        house.radio.way("hall/plug", Way::Deaf);
+        house.radio.send("zigbee2mqtt/hall/plug", odd);
+        until(|| house.state("sea-plug").is_unknown()).await;
+        assert_eq!(house.plug(true).await, Err(SendError::Offline), "{odd:.30}");
+        house.radio.way("hall/plug", Way::Fine);
+        until(|| house.state("sea-plug") == State::Plug(Some(false))).await;
+    }
+    for odd in ["{}", "null", r#"{"water_leak":"no"}"#] {
+        house.radio.send("zigbee2mqtt/sea-sink", odd);
+        until(|| house.state("sea-sink").is_unknown()).await;
+        house.radio.say("sea-sink", json!({}));
+        until(|| house.state("sea-sink") == State::Leak(Leak::Dry)).await;
+    }
+    assert!(house.radio.orders().is_empty());
+}
+
+#[tokio::test]
+async fn what_is_only_assumed_isnt_done() {
+    let house = House::ready().await;
+    // It takes the order and stays off. Zigbee2MQTT says "ON" all the same.
+    house.radio.way("hall/plug", Way::Stubborn);
+    house.radio.way("sea lamp", Way::Stubborn);
+    let (plug, light) = tokio::join!(house.plug(true), house.light(Some(true), Some(10)));
+    assert_eq!(plug, Err(SendError::NotConfirmed));
+    assert_eq!(light, Err(SendError::NotConfirmed));
+    until(|| house.state("sea-plug") == State::Plug(Some(false))).await;
+    house.light_is(false, 50).await;
+    assert_eq!(house.orders().len(), 2, "once each");
+}
+
+#[tokio::test]
+async fn an_order_that_nobody_answers_leaves_the_state_unknown_and_holds_up_nobody_else() {
+    let house = House::ready().await;
+    house.radio.way("sea lamp", Way::Deaf);
+    let light = async {
+        let sent = house.light(Some(true), None).await;
+        assert!(house.state("sea-lamp").is_unknown());
+        sent
+    };
+    let plug = async {
+        let sent = timeout(Duration::from_secs(1), house.plug(true)).await;
+        sent.unwrap()
+    };
+    let (light, plug) = tokio::join!(light, plug);
+    assert_eq!(light, Err(SendError::NotConfirmed));
+    assert_eq!(plug, Ok(()));
+    assert_eq!(house.orders().len(), 2);
+}
+
+#[tokio::test]
+async fn a_light_that_fades_is_done_when_it_is_there() {
+    let house = House::ready().await;
+    house.radio.way("sea lamp", Way::Fades);
+    let start = Instant::now();
+    assert_eq!(house.light(Some(true), Some(90)).await, Ok(()));
+    assert!(start.elapsed() > Duration::from_millis(600));
+    assert_eq!(house.orders().len(), 1);
+}
+
+#[tokio::test]
+async fn an_order_that_waits_for_a_light_too_long_never_leaves() {
+    let house = House::ready().await;
+    assert_eq!(house.light(Some(true), None).await, Ok(()));
+    house.radio.way("sea lamp", Way::Deaf);
+    let (sent, ()) = tokio::join!(house.light(None, Some(90)), async {
+        sleep(Duration::from_millis(4100)).await;
+        house.radio.way("sea lamp", Way::Fine);
+    });
+    assert_eq!(sent, Err(SendError::Offline));
+    house.light_is(true, 50).await;
+    assert_eq!(house.orders().len(), 1);
+}
+
+#[tokio::test]
+async fn an_order_to_a_broker_that_hangs_isnt_done_and_isnt_sent_again() {
+    let house = House::ready().await;
+    house.radio.mood(Mood::Stuck);
+    let sent = house.plug(true).await;
+    assert_eq!(sent, Err(SendError::NotConfirmed));
+    house.all_unknown().await;
+    house.radio.mood(Mood::Fine);
+    until(|| !house.state("sea-plug").is_unknown()).await;
+    // It left this computer, so the broker may still find it.
+    assert!(house.radio.orders().len() <= 1);
+}
+
+#[tokio::test]
+async fn an_order_from_before_a_reconnect_or_too_late_doesnt_leave() {
+    let broker = PretendRadio::start(0, "sea", "made-up").await;
+    let SocketAddr::V4(address) = broker.address else {
+        panic!("not IPv4")
+    };
+    let (_out, outgoing) = mpsc::channel(1);
+    let mut radio = Radio {
+        settings: settings::Mqtt {
+            address,
+            user: "sea".into(),
+            password_file: "/nowhere".into(),
+            zigbee2mqtt: "zigbee2mqtt".into(),
+            devices: Vec::new(),
+        },
+        password: Password::made_up("made-up"),
+        pace: FAST,
+        status_topic: String::new(),
+        things: Vec::new(),
+        outgoing,
+        sessions: 0,
+        session: None,
+        told: None,
+        there: None,
+    };
+    let connect = Client::connect(address, "sea", &radio.password, FAST.answer_within);
+    let mut client = connect.await.unwrap();
+    radio.begin();
+    let before = radio.session;
+    radio.begin();
+    let (now, later) = (Instant::now(), Instant::now() + FAST.answer_within);
+    for (session, by, leaves) in [
+        (before, later, false),
+        (None, later, false),
+        (radio.session, now, false),
+        (radio.session, later, true),
+    ] {
+        let (sent, answer) = oneshot::channel();
+        let order = Outgoing {
+            session,
+            topic: "zigbee2mqtt/sea-plug/set".into(),
+            payload: "{}".into(),
+            by,
+            sent: Some(sent),
+        };
+        radio.send(&mut client, order).await.unwrap();
+        let result = if leaves {
+            Ok(())
+        } else {
+            Err(SendError::Offline)
+        };
+        assert_eq!(answer.await, Ok(result));
+    }
+    until(|| !broker.orders().is_empty()).await;
+    assert_eq!(broker.orders().len(), 1);
+}
+
+#[test]
+fn a_message_counts_from_when_the_device_was_heard() {
+    let second = Duration::from_secs(1);
+    let (start, clock) = (Instant::now(), Timestamp::now());
+    let mut heard = Heard::default();
+    let mut take = |on, seen: i64, passed: u32| {
+        let said = heard::Said {
+            on: Some(on),
+            heard: Some(clock + jiff::SignedDuration::from_secs(seen)),
+            ..heard::Said::default()
+        };
+        let passed = second * passed;
+        let result = heard.take(&said, start + passed, clock + passed);
+        (result, heard.on, heard.at())
+    };
+    // Something remembered is as old as it is.
+    let old = start.checked_sub(second * 60);
+    assert_eq!(take(true, -60, 0), (Ok(()), Some(true), old));
+    // What is even older changes nothing.
+    assert_eq!(take(false, -90, 1), (Ok(()), Some(true), old));
+    // A clock that is behind: the device was heard after the message before.
+    assert_eq!(take(false, -50, 9), (Ok(()), Some(false), Some(start)));
+    // More about the same moment doesn't make it later.
+    assert_eq!(take(true, -50, 20), (Ok(()), Some(true), Some(start)));
+    let mut ahead = Heard::default();
+    let said = heard::Said {
+        on: Some(true),
+        heard: Some(clock + second * 60),
+        ..heard::Said::default()
+    };
+    assert_eq!(ahead.take(&said, start, clock), Err(Trouble::Ahead));
+    assert_eq!(ahead.at(), None);
+}
+
+#[test]
+fn every_way_to_say_when_is_understood_and_a_brightness_survives_the_way() {
+    let seen = |text: &str| {
+        let message = format!(r#"{{"state":"ON","last_seen":{text}}}"#);
+        let said = zigbee::read(Kind::Plug, false, message.as_bytes()).unwrap();
+        said.heard.map(Timestamp::as_millisecond)
+    };
+    let moment = 1_551_454_365_000;
+    assert_eq!(seen(r#""2019-03-01T15:32:45.000Z""#), Some(moment));
+    assert_eq!(seen(r#""2019-03-01T16:32:45+01:00""#), Some(moment));
+    assert_eq!(seen("1551454365000"), Some(moment));
+    assert_eq!(seen(r#""5 minutes ago""#), None);
+
+    for percent in 1..=100 {
+        let level = Level::new(percent);
+        let order: Value = serde_json::from_str(&zigbee::order(Some(true), level)).unwrap();
+        let said = zigbee::read(Kind::Light, true, order.to_string().as_bytes());
+        assert_eq!(said.unwrap().brightness, level);
+    }
+}

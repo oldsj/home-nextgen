@@ -1,0 +1,367 @@
+//! One light or plug: asks it how it is, and takes its orders. Each has a task of its own, so a slow
+//! one doesn't hold up the others.
+
+use std::time::Duration;
+
+use jiff::Timestamp;
+use rules::{Kind, Level, Light, Setting, State};
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio::time::{Instant, sleep_until, timeout_at};
+
+use super::heard::{Heard, Session, near};
+use super::zigbee::{self, Question, Topics};
+use super::{Outgoing, Pace};
+use crate::asked::Asked;
+use crate::hub::{Job, Link, Order, SendError};
+
+/// What an order wants. `on` is `None` for a brightness alone, which never turns a light on.
+#[derive(Clone, Copy)]
+struct Wish {
+    on: Option<bool>,
+    brightness: Option<Level>,
+}
+
+/// What came of a question.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Answer {
+    Agrees,
+    Differs,
+    Silent,
+    /// The connection is over.
+    Gone,
+}
+
+pub(super) struct Lamp {
+    link: Link,
+    kind: Kind,
+    dimmable: bool,
+    topics: Topics,
+    jobs: mpsc::Receiver<Job>,
+    heard: watch::Receiver<Heard>,
+    out: mpsc::Sender<Outgoing>,
+    pace: Pace,
+    /// How often to ask, once it answers.
+    look_every: Duration,
+    asked: Asked,
+    session: Option<Session>,
+    starts: u64,
+    /// What it was the last time. Something new may be only what the radio program assumes.
+    was: Option<(bool, Option<Level>)>,
+    /// When the hub last heard that nothing is known. What was true before that doesn't count.
+    lost: Instant,
+    /// When to ask again, and how long to wait after that.
+    due: Instant,
+    pause: Duration,
+    /// Waits this much longer than it has to, so that not everybody asks at once.
+    pub turn: Duration,
+}
+
+impl Lamp {
+    pub fn new(
+        link: Link,
+        (kind, dimmable): (Kind, bool),
+        jobs: mpsc::Receiver<Job>,
+        topics: Topics,
+        max_age: Duration,
+        pace: Pace,
+        (heard, out): (watch::Receiver<Heard>, mpsc::Sender<Outgoing>),
+    ) -> Self {
+        let now = Instant::now();
+        Self {
+            link,
+            kind,
+            dimmable: dimmable && kind == Kind::Light,
+            topics,
+            jobs,
+            heard,
+            out,
+            pace,
+            look_every: pace.look_every.min(max_age / 4),
+            asked: Asked::default(),
+            session: None,
+            starts: 0,
+            was: None,
+            lost: now,
+            due: now,
+            pause: pace.first_look,
+            turn: Duration::ZERO,
+        }
+    }
+
+    /// It never returns.
+    pub async fn run(mut self) {
+        loop {
+            tokio::select! {
+                biased;
+                Some(job) = self.jobs.recv() => self.work(job).await,
+                Ok(()) = self.heard.changed() => self.pass_on(),
+                () = sleep_until(self.due), if self.session.is_some() => self.look(),
+            }
+        }
+    }
+
+    /// Asks how it is. The answer comes whenever it comes.
+    fn look(&mut self) {
+        self.ask(if self.dimmable {
+            Question::Both
+        } else {
+            Question::On
+        });
+        self.due = Instant::now() + self.pause;
+        self.pause = (self.pause * 3).min(self.look_every);
+    }
+
+    fn look_soon(&mut self) {
+        self.pause = self.pace.first_look;
+        self.due = Instant::now() + self.pause + self.turn;
+    }
+
+    fn lose(&mut self) {
+        self.link.lost();
+        self.lost = Instant::now();
+        self.was = None;
+        self.look_soon();
+    }
+
+    /// Tells the hub what is known now.
+    fn pass_on(&mut self) {
+        let heard = self.heard.borrow_and_update().clone();
+        if heard.session != self.session {
+            self.session = heard.session;
+            self.lose();
+        }
+        if heard.starts != self.starts {
+            self.starts = heard.starts;
+            self.look_soon();
+        }
+        let brightness = heard.brightness.filter(|_| self.dimmable);
+        let (Some(on), Some(at)) = (heard.on, heard.at()) else {
+            if self.was.is_some() {
+                self.lose();
+            }
+            return;
+        };
+        if self.dimmable && brightness.is_none() {
+            // The rest comes with the next answer.
+            return;
+        }
+        let is = (on, brightness);
+        let state = if self.kind == Kind::Light {
+            let shown =
+                brightness.map(|real| (self.asked).shown(on, real, |level| near(level, real)));
+            State::Light(Some(Light {
+                on,
+                brightness: shown,
+            }))
+        } else {
+            State::Plug(Some(on))
+        };
+        self.link.report_at(state, Some(at));
+        if at < self.lost {
+            // Too old for the hub, so keep asking.
+            return;
+        }
+        if self.was.is_none() {
+            self.pause = self.look_every;
+            self.due = Instant::now() + self.pause;
+        } else if self.was != Some(is) {
+            // Somebody else changed it. The radio program may only assume that it worked.
+            let soon = Instant::now() + self.pace.first_look;
+            self.due = self.due.min(soon);
+        }
+        self.was = Some(is);
+    }
+
+    async fn work(&mut self, job: Job) {
+        let Job::Set(job) = job else { return };
+        let Some(Order {
+            setting,
+            times,
+            answer,
+        }) = job.take(&self.link)
+        else {
+            return;
+        };
+        let result = match (self.kind, setting) {
+            (Kind::Plug, Setting::Plug { on }) => {
+                let wish = Wish {
+                    on: Some(on),
+                    brightness: None,
+                };
+                self.set(wish, times.leave_by, times.until).await
+            }
+            (Kind::Light, Setting::Light { on, brightness }) => {
+                let wish = Wish { on, brightness };
+                self.set(wish, times.leave_by, times.until).await
+            }
+            _ => Err(SendError::WrongKind),
+        };
+        if result.is_err() {
+            // How it is now is worth knowing.
+            self.look_soon();
+        } else {
+            let heard = self.heard.borrow();
+            let is = heard.on.map(|on| (on, heard.brightness));
+            // This was asked just now.
+            self.was = self.was.and(is);
+        }
+        // The new state is known before anybody hears that it worked.
+        self.pass_on();
+        // An error only means that nobody waits any more.
+        let _ = answer.send(result);
+    }
+
+    async fn set(
+        &mut self,
+        mut wish: Wish,
+        leave_by: Instant,
+        until: Instant,
+    ) -> Result<(), SendError> {
+        // A device that never said whether it is on isn't there, or isn't a light or a plug. A wrong
+        // name in the settings could be anything.
+        let heard = self.heard.borrow_and_update().clone();
+        if heard.on.is_none() || heard.session != self.session {
+            return Err(SendError::Offline);
+        }
+        match wish.on {
+            None if wish.brightness.is_none() => return Ok(()),
+            // Asked last, because somebody may just have turned it off.
+            None if !self.is_on(leave_by).await? => {
+                self.asked.wait(wish.brightness);
+                return Ok(());
+            }
+            Some(true) => wish.brightness = wish.brightness.or(self.asked.waiting()),
+            _ => {}
+        }
+        // Off is off, whatever the brightness.
+        let sent = wish.brightness.filter(|_| wish.on != Some(false));
+        self.send(zigbee::order(wish.on, sent), leave_by).await?;
+        match (sent, wish.brightness) {
+            (Some(level), _) => self.asked.done(level),
+            (None, level) => self.asked.wait(level),
+        }
+        let wish = Wish {
+            on: wish.on,
+            brightness: sent,
+        };
+        self.confirm(wish, until).await
+    }
+
+    /// Sends an order, once. Without an error it has left.
+    async fn send(&self, payload: String, by: Instant) -> Result<(), SendError> {
+        let (sent, answer) = oneshot::channel();
+        let order = Outgoing {
+            session: self.session,
+            topic: self.topics.set.clone(),
+            payload,
+            by,
+            sent: Some(sent),
+        };
+        self.out.try_send(order).map_err(|_| SendError::Offline)?;
+        answer.await.unwrap_or(Err(SendError::NotConfirmed))
+    }
+
+    fn ask(&self, question: Question) {
+        // Not worth more than a try: it asks again.
+        let _ = self.out.try_send(Outgoing {
+            session: self.session,
+            topic: self.topics.ask.clone(),
+            payload: zigbee::ask(question),
+            by: Instant::now() + self.pace.first_look,
+            sent: None,
+        });
+    }
+
+    /// Waits for something that the device said after `stamp`, and that `wanted` agrees with.
+    async fn answer(
+        &mut self,
+        stamp: Option<Timestamp>,
+        until: Instant,
+        wanted: impl Fn(&Heard) -> bool,
+    ) -> Answer {
+        let mut answer = Answer::Silent;
+        loop {
+            {
+                let heard = self.heard.borrow_and_update();
+                if heard.session != self.session {
+                    return Answer::Gone;
+                }
+                if heard.stamp() > stamp {
+                    if wanted(&heard) {
+                        return Answer::Agrees;
+                    }
+                    answer = Answer::Differs;
+                }
+            }
+            match timeout_at(until, self.heard.changed()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => return Answer::Gone,
+                Err(_) => return answer,
+            }
+        }
+    }
+
+    /// Asks whether the light is on, before an order that depends on it.
+    async fn is_on(&mut self, leave_by: Instant) -> Result<bool, SendError> {
+        let mut pause = self.pace.ask_again;
+        loop {
+            let stamp = self.heard.borrow().stamp();
+            self.ask(Question::On);
+            let until = leave_by.min(Instant::now() + pause);
+            match self.answer(stamp, until, |heard| heard.on.is_some()).await {
+                Answer::Agrees => {
+                    return self.heard.borrow().on.ok_or(SendError::Offline);
+                }
+                Answer::Gone => return Err(SendError::Offline),
+                _ if Instant::now() >= leave_by => return Err(SendError::Offline),
+                _ => pause *= 2,
+            }
+        }
+    }
+
+    /// Asks the device what came of an order.
+    ///
+    /// The radio program may say what an order should have done, without having heard it from the
+    /// device. That looks like everything else that it says. So the first message that agrees is
+    /// only the sign to ask, and what the device says after that question counts.
+    async fn confirm(&mut self, wish: Wish, until: Instant) -> Result<(), SendError> {
+        let wanted = |heard: &Heard| {
+            let on = heard.on == Some(wish.on.unwrap_or(true));
+            on && (wish.brightness)
+                .is_none_or(|level| heard.brightness.is_some_and(|is| near(level, is)))
+        };
+        let mut pause = self.pace.ask_again;
+        let until = until.min(Instant::now() + self.pace.confirm_within);
+        let soon = until.min(Instant::now() + pause);
+        let mut agreed = self.answer(None, soon, wanted).await == Answer::Agrees;
+        // One at a time: the answer to the first still holds what is assumed about the second.
+        let questions = if wish.brightness.is_some() {
+            &[Question::On, Question::Brightness][..]
+        } else {
+            &[Question::On]
+        };
+        for &question in questions {
+            loop {
+                let stamp = self.heard.borrow().stamp();
+                self.ask(question);
+                let soon = until.min(Instant::now() + pause);
+                let answer = self.answer(stamp, soon, wanted).await;
+                match answer {
+                    Answer::Agrees if agreed => break,
+                    Answer::Agrees => agreed = true,
+                    Answer::Gone => return Err(SendError::NotConfirmed),
+                    Answer::Differs | Answer::Silent if Instant::now() >= until => {
+                        if answer == Answer::Silent {
+                            // What was said last may be only assumed.
+                            self.lose();
+                        }
+                        return Err(SendError::NotConfirmed);
+                    }
+                    // It may still be on its way, or fade.
+                    Answer::Differs | Answer::Silent => pause *= 2,
+                }
+            }
+        }
+        Ok(())
+    }
+}

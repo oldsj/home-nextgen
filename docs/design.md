@@ -2,7 +2,7 @@
 
 A small service that runs the parts of a home that must always work: lights, fans, plugs, a door lock, and the few rules they follow. People use it through Apple Home.
 
-**Today it runs a made-up house (`examples/tide-cottage.toml`) with pretend devices.** It listens on its own computer and announces nothing. There is one driver for real devices, for ceiling fans on a Bond, and so far it has only been tried with a pretend Bond.
+**Today it runs a made-up house (`examples/tide-cottage.toml`) with pretend devices.** It listens on its own computer and announces nothing. There is one driver for real devices, for ceiling fans on a Bond, and so far it has only been tried with a pretend Bond. A second one, for lights, plugs and sensors on Zigbee, has only met pretend devices too.
 
 ## What it must do
 
@@ -31,7 +31,7 @@ Cameras, thermostats, cars, solar panels and calendars should end at one of the 
 
 All reports, orders and ticks go through one place, the hub in `crates/house`, one at a time. The HTTP API and Apple Home both use the hub as a named caller, so neither has a way around the permissions.
 
-A device is a pretend one unless the settings say that a Bond runs it. Both kinds of driver sit in the same place, behind the hub.
+A device is a pretend one unless the settings say that it is on a Bond or on Zigbee. All drivers sit in the same place, behind the hub.
 
 ## Fans on a Bond
 
@@ -54,6 +54,35 @@ The driver (`crates/house/src/bond.rs`) speaks Bond's [Local API](https://docs-l
 **The `device` in the settings** has to be the right one. Without speeds it isn't a fan and gets no order, but nothing here can tell one fan from another.
 
 Not there yet: the direction of a fan, its breeze mode, separate up and down lights, a Bond that runs several fans, and a fan with only one speed.
+
+## Lights, plugs and sensors on Zigbee
+
+We don't speak radio. [Zigbee2MQTT](https://www.zigbee2mqtt.io) does, and it stays where it is, beside whatever else uses it. The driver (`crates/house/src/radio.rs`) talks to it through the same MQTT broker. It runs lights, plugs, door sensors and leak sensors. What it knows about Zigbee2MQTT comes from the source of version 2.14.4.
+
+**Exact topics only.** It listens and writes to nothing but the topics that follow from the settings: `BASE/bridge/state`, and for each device `BASE/NAME`, `/get` and `/set`. The settings refuse wildcards, and every place where a radio program itself takes orders, because from there somebody could open a lock. They also refuse a lock on a radio, and the door sensor that a lock depends on. What those need is in [the list below](#before-a-real-house).
+
+**What Zigbee2MQTT has to be told.** `last_seen` has to be on (`advanced: last_seen: ISO_8601`). Without it, nothing that it says is believed, and the log says so. The reason: each of its messages holds everything that it remembers of the device, and it sends the same again when it starts and when Home Assistant does. Only `last_seen` shows whether the device was just heard, or an hour ago.
+
+**What is known.**
+
+- A message counts from the time at which the device was last heard, not from when it came. What the broker kept from earlier doesn't count at all.
+- A light or a plug is asked every minute, and after every change that didn't come from here. A sensor on a battery can't be asked. It stays unknown until it says something itself.
+- When the broker or Zigbee2MQTT is gone, everything behind it is unknown at once, and only what a device says after that counts. A message that makes no sense makes its device unknown. The broker may say late that Zigbee2MQTT was gone, when it is long back. So we go on asking, and an answer counts.
+- An old "dry" or "closed" is worth nothing. An old "wet" isn't the state either, but it does send the [warning](#warnings-on-a-phone), because somebody should look.
+
+**What stays uncertain.** When a sensor says something about its battery, Zigbee2MQTT sends its last "closed" or "dry" along, with the new time. That is wrong if the sensor's last change never reached Zigbee2MQTT, such as during its restart, and nothing in the message shows it. With `filtered_cache: [contact]` for a door sensor, Zigbee2MQTT says "closed" only when the sensor did. Then the door is unknown after a restart until the sensor says it again, here and in everything else that listens. A door that a lock depends on will need that. The other limit is the time: when the clock of Zigbee2MQTT is wrong by some minutes, an old message can look that much newer.
+
+**Orders** work as on a Bond: once, never repeated, and only while the device was heard on this connection. "Done" needs more than on a Bond, because after an order Zigbee2MQTT says at once how the device *should* be now. That looks like any other message. So we ask the device after that, and only what comes in newer than the question counts. While a light fades to its brightness, we go on asking. When it isn't there after 10 seconds, that is "not confirmed". A device that can't be asked never confirms anything, so it doesn't fit here. One gap is left: a plug that also measures power may send that in the same moment, together with what is only assumed. With `optimistic: false` for the device in Zigbee2MQTT, nothing is assumed.
+
+A ping follows each order. Without an answer to it in time, the connection ends, and what hasn't left this computer by then is thrown away. What a broker that hangs already has, it may still pass on later.
+
+**Brightness** is 1 to 100 here and 0 to 254 on Zigbee. As with a fan, the number that somebody asked for stays. A brightness for a light that is off is kept until it is turned on from here. The light is asked right before, and the order itself says that it mustn't turn anything on.
+
+**The password** goes over the network in the clear, like a Bond's token, and the same rules hold for it and its file. The broker should give this service a user of its own, who may use only the topics above. Then not even a mistake in here can reach anything else.
+
+**Our own MQTT client** (`radio/mqtt.rs`) is small on purpose. A library keeps what it couldn't send and sends it after a reconnect, and then a light comes on minutes after somebody asked for it.
+
+Not there yet: Z-Wave, color, groups, a wall switch with two buttons, and fans on a radio.
 
 ## The rules
 

@@ -17,6 +17,7 @@ use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio::time::{Instant, sleep, sleep_until};
 
+use crate::asked::Asked;
 use crate::hub::{Driver, Job, Link, Order, SendError, Times};
 use crate::log;
 use crate::settings;
@@ -120,51 +121,6 @@ struct Bond {
     due: Instant,
     /// What the log says about the connection, once it says something.
     told: Option<Result<(), Problem>>,
-}
-
-/// The level somebody asked for, in their own number.
-///
-/// A fan with 6 speeds turns "40" into its third speed, which is 50. Apple Home would see its slider
-/// jump. So as long as the fan is where that order put it, it is shown as 40.
-///
-/// And a Bond can't take a speed for a fan that is off without turning it on. Then it waits here
-/// until somebody turns the fan on.
-#[derive(Default)]
-struct Asked {
-    level: Option<Level>,
-    waits: bool,
-}
-
-impl Asked {
-    /// Keeps this level for when the device is on. `None` changes nothing.
-    fn wait(&mut self, level: Option<Level>) {
-        if level.is_some() {
-            *self = Self { level, waits: true };
-        }
-    }
-
-    /// The device has got it.
-    fn done(&mut self, level: Level) {
-        *self = Self {
-            level: Some(level),
-            waits: false,
-        };
-    }
-
-    fn waiting(&self) -> Option<Level> {
-        self.level.filter(|_| self.waits)
-    }
-
-    /// What to show for a device that is really at `real`. `same`: whether an order for this level
-    /// would have put it there.
-    fn shown(&mut self, on: bool, real: Level, same: impl Fn(Level) -> bool) -> Level {
-        if let Some(level) = self.waiting().filter(|_| !on) {
-            return level;
-        }
-        self.waits = false;
-        self.level = self.level.filter(|level| same(*level));
-        self.level.unwrap_or(real)
-    }
 }
 
 /// The fan's own speed for a percentage: at least 1, and the highest only from 100 down to where

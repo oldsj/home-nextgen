@@ -23,13 +23,17 @@ const CONFIRM_WITHIN: Duration = Duration::from_secs(20);
 /// Auto-lock stops after this many orders in a row that didn't lock.
 const TRIES: u8 = 3;
 /// A fan, a light or a plug that said nothing for this long is unknown, unless the settings say
-/// otherwise. A Bond is asked every 30 seconds.
+/// otherwise. A Bond is asked every 30 seconds, and a device on a radio every minute.
 const SILENT_AFTER: Duration = Duration::from_secs(5 * 60);
+/// Longer than any name that somebody gives a device.
+const MAX_TOPIC: usize = 200;
 
 pub struct Settings {
     pub listen: SocketAddr,
     pub(crate) devices: Vec<DeviceSettings>,
     pub(crate) bonds: Vec<Bond>,
+    /// The devices on a radio.
+    pub(crate) mqtt: Option<Mqtt>,
     pub(crate) callers: Vec<Known>,
     /// The rule, and the time zone it means.
     pub(crate) fans: Option<(MorningFans, TimeZone)>,
@@ -81,6 +85,24 @@ pub(crate) struct Bond {
     pub token_file: PathBuf,
     pub fan: Option<Arc<str>>,
     pub light: Option<Arc<str>>,
+}
+
+/// The MQTT broker through which Zigbee2MQTT talks, and what it runs. See [`crate::radio`].
+pub(crate) struct Mqtt {
+    pub address: SocketAddrV4,
+    pub user: String,
+    pub password_file: PathBuf,
+    /// What every topic of Zigbee2MQTT starts with.
+    pub zigbee2mqtt: String,
+    pub devices: Vec<OnRadio>,
+}
+
+pub(crate) struct OnRadio {
+    pub name: Arc<str>,
+    /// What Zigbee2MQTT calls it.
+    pub topic: String,
+    /// When it said nothing for this long, it is unknown.
+    pub max_age: Duration,
 }
 
 impl Apple {
@@ -151,6 +173,7 @@ struct File {
     devices: Vec<DeviceEntry>,
     #[serde(default)]
     bonds: Vec<BondEntry>,
+    mqtt: Option<MqttEntry>,
     morning_fans: Option<MorningFansEntry>,
     #[serde(default)]
     auto_lock: Vec<AutoLockEntry>,
@@ -177,6 +200,16 @@ struct DeviceEntry {
     silent_after_minutes: Option<u64>,
     homekit_id: Option<u64>,
     dimmable: Option<bool>,
+    zigbee: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MqttEntry {
+    address: String,
+    user: String,
+    password_file: PathBuf,
+    zigbee2mqtt: String,
 }
 
 #[derive(Deserialize)]
@@ -306,7 +339,8 @@ impl Settings {
         let apple = apple.flat_map(|apple| [&mut apple.state_file, &mut apple.setup_code_file]);
         let warnings = settings.warnings.iter_mut();
         let warnings = warnings.flat_map(|it| [&mut it.key_file, &mut it.still_here_file]);
-        for file in tokens.chain(apple).chain(warnings) {
+        let mqtt = settings.mqtt.iter_mut().map(|it| &mut it.password_file);
+        for file in tokens.chain(apple).chain(warnings).chain(mqtt) {
             *file = folder.join(&*file);
         }
         Ok(settings)
@@ -345,6 +379,7 @@ impl Settings {
         Ok(Self {
             listen: file.listen,
             bonds: file.bonds()?,
+            mqtt: file.mqtt(&devices)?,
             fans: file.morning_fans()?,
             apple: file.apple(&devices, &callers)?,
             warnings: file.warnings()?,
@@ -475,6 +510,88 @@ impl File {
         Ok(bonds)
     }
 
+    fn mqtt(&self, devices: &[DeviceSettings]) -> Result<Option<Mqtt>, BadSettings> {
+        let mut seen = HashSet::new();
+        let mut on_radio = Vec::new();
+        for (entry, device) in self.devices.iter().zip(devices) {
+            let (name, Some(topic)) = (&entry.name, &entry.zigbee) else {
+                continue;
+            };
+            let max_age = match (&device.role, entry.dimmable) {
+                (
+                    Role::Ordinary {
+                        kind: Kind::Light, ..
+                    },
+                    None,
+                ) => {
+                    // Apple Home has to know before the light can say so.
+                    return bad(format!("{name}: on Zigbee, say whether it is `dimmable`"));
+                }
+                (Role::Ordinary { kind, max_age }, _) if *kind != Kind::Fan => *max_age,
+                (Role::Door { max_age }, _) => *max_age,
+                _ => {
+                    return bad(format!(
+                        "{name}: only lights, plugs, doors and leak sensors on Zigbee"
+                    ));
+                }
+            };
+            // What a lock needs to know about its door is more than a radio program says. See
+            // docs/design.md, "What the lock still needs".
+            let mut locks = self.devices.iter();
+            if let Some(lock) = locks.find(|lock| lock.door.as_ref() == Some(name)) {
+                let lock = &lock.name;
+                return bad(format!(
+                    "{name}: {lock} depends on it, so it can't be on Zigbee yet"
+                ));
+            }
+            let mut bonds = self.bonds.iter().flat_map(|bond| [&bond.fan, &bond.light]);
+            if bonds.any(|run| run.as_ref() == Some(name)) {
+                return bad(format!("{name}: a Bond runs it"));
+            }
+            if !is_plain_topic(topic) {
+                return bad(format!(
+                    "{name}: `zigbee` is what Zigbee2MQTT calls the device, such as \"lantern-fish\""
+                ));
+            }
+            if !seen.insert(topic) {
+                return bad(format!("{name}: another device has the same `zigbee`"));
+            }
+            on_radio.push(OnRadio {
+                name: device.name.clone(),
+                topic: topic.clone(),
+                max_age,
+            });
+        }
+        let Some(entry) = &self.mqtt else {
+            return if on_radio.is_empty() {
+                Ok(None)
+            } else {
+                bad("a device has `zigbee`, and there is no [mqtt]")
+            };
+        };
+        if on_radio.is_empty() {
+            return bad("mqtt: no device has `zigbee`");
+        }
+        let Some(address) = home_address(&entry.address, 1883) else {
+            return bad("mqtt: `address` is a home network's IPv4 address, such as \"192.0.2.20\"");
+        };
+        if entry.user.is_empty() || entry.user.len() > MAX_TOPIC {
+            return bad("mqtt: the broker needs a `user`");
+        }
+        if !is_plain_topic(&entry.zigbee2mqtt) {
+            return bad(
+                "mqtt: `zigbee2mqtt` is the `base_topic` of Zigbee2MQTT, such as \"zigbee2mqtt\"",
+            );
+        }
+        Ok(Some(Mqtt {
+            address,
+            user: entry.user.clone(),
+            password_file: entry.password_file.clone(),
+            zigbee2mqtt: entry.zigbee2mqtt.clone(),
+            devices: on_radio,
+        }))
+    }
+
     fn apple(
         &self,
         devices: &[DeviceSettings],
@@ -490,7 +607,13 @@ impl File {
                     name: device.name.clone(),
                     kind: device.role.kind(),
                     dimmable: device.dimmable,
-                    model: if on_bond { "Bond" } else { "Pretend" },
+                    model: if on_bond {
+                        "Bond"
+                    } else if entry.zigbee.is_some() {
+                        "Zigbee"
+                    } else {
+                        "Pretend"
+                    },
                 })
             })
             .collect();
@@ -634,16 +757,44 @@ fn unique<'a>(what: &str, names: impl IntoIterator<Item = &'a String>) -> Result
 
 /// Where a Bond takes requests, and from where it pushes. With a port, which only the pretend Bond
 /// needs, that is the port of both.
-///
-/// The token goes there unencrypted, so an address on the internet is refused.
 fn bond_address(text: &str) -> Option<(SocketAddrV4, SocketAddrV4)> {
-    let (http, push) = match text.parse::<Ipv4Addr>() {
-        Ok(ip) => (SocketAddrV4::new(ip, 80), SocketAddrV4::new(ip, 30007)),
-        Err(_) => text.parse().ok().map(|address| (address, address))?,
+    let http = home_address(text, 80)?;
+    let push = match text.parse::<Ipv4Addr>() {
+        Ok(ip) => SocketAddrV4::new(ip, 30007),
+        Err(_) => http,
     };
-    let ip = http.ip();
+    Some((http, push))
+}
+
+/// An address on the home network or of this computer, with a port or without one.
+///
+/// A secret goes there unencrypted, so an address on the internet is refused.
+fn home_address(text: &str, usual_port: u16) -> Option<SocketAddrV4> {
+    let address = match text.parse::<Ipv4Addr>() {
+        Ok(ip) => SocketAddrV4::new(ip, usual_port),
+        Err(_) => text.parse().ok()?,
+    };
+    let ip = address.ip();
     let at_home = ip.is_private() || ip.is_loopback() || ip.is_documentation();
-    (at_home && http.port() != 0).then_some((http, push))
+    (at_home && address.port() != 0).then_some(address)
+}
+
+/// Whether this can only be the topic of one device, or what such topics start with. We send orders
+/// to it, with `/set` behind it.
+///
+/// Wildcards mean many devices. `bridge` is where Zigbee2MQTT itself takes orders, and what starts
+/// with `_` is where Z-Wave JS UI does: from there somebody can open a lock. With `set` or `get` in it,
+/// the order would be for another device.
+fn is_plain_topic(topic: &str) -> bool {
+    let plain = |part: &str| {
+        !part.is_empty()
+            && !part.starts_with(['_', '$'])
+            && !["bridge", "set", "get", "availability"].contains(&part)
+    };
+    topic.len() <= MAX_TOPIC
+        && !topic.contains(['+', '#'])
+        && !topic.contains(char::is_control)
+        && topic.split('/').all(plain)
 }
 
 const fn minutes(minutes: u64) -> Duration {

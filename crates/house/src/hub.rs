@@ -22,6 +22,7 @@ use crate::bond;
 use crate::keys::KeyHash;
 use crate::log;
 use crate::pretend::{self, Pretend};
+use crate::radio;
 use crate::settings::{BadSettings, Known, Role, Settings};
 use crate::warnings::{self, News, Phone, What as Warning};
 
@@ -192,6 +193,12 @@ impl Link {
         self.hub.report(&self.name, Some(state), at);
     }
 
+    /// This leak sensor was wet, and nobody knows when, or whether it still is. That is worth a warning,
+    /// and it changes nothing that is known.
+    pub fn was_wet(&self) {
+        self.hub.was_wet(&self.name);
+    }
+
     /// The device can't be reached any more, so nothing is known about it.
     pub fn lost(&self) {
         self.hub.report(&self.name, None, None);
@@ -299,21 +306,29 @@ struct Sent {
 }
 
 impl Hub {
-    /// Starts the house. A device that no Bond runs is a pretend one. Call it inside a Tokio
-    /// runtime, and then keep [`Hub::run`] going.
+    /// Starts the house. A device is a pretend one unless the settings say what runs it. Call it
+    /// inside a Tokio runtime, and then keep [`Hub::run`] going.
     ///
     /// # Errors
-    /// When a file with a Bond's token, or one for the warnings, is missing or wrong. Then nothing
-    /// has started.
+    /// When a file with a Bond's token, the broker's password, or one for the warnings, is missing or
+    /// wrong. Then nothing has started.
     pub fn start(settings: Settings) -> Result<Self, BadSettings> {
-        Self::start_at(settings, bond::PACE)
+        Self::start_at(settings, bond::PACE, radio::PACE)
     }
 
-    pub(crate) fn start_at(mut settings: Settings, pace: bond::Pace) -> Result<Self, BadSettings> {
+    pub(crate) fn start_at(
+        mut settings: Settings,
+        pace: bond::Pace,
+        radio_pace: radio::Pace,
+    ) -> Result<Self, BadSettings> {
         let bonds: Vec<_> = std::mem::take(&mut settings.bonds)
             .into_iter()
             .map(|bond| Ok((bond::read_token(&bond)?, bond)))
             .collect::<Result<_, _>>()?;
+        let mqtt = settings.mqtt.take();
+        let mqtt = mqtt
+            .map(|mqtt| Ok((radio::read_password(&mqtt)?, mqtt)))
+            .transpose()?;
         let phone = settings.warnings.take();
         let phone = phone.map(|it| Phone::open(&it)).transpose()?;
         let (hub, mut drivers) = Self::new(settings);
@@ -321,16 +336,20 @@ impl Hub {
             let news = hub.warn();
             tokio::spawn(warnings::run(phone, news, hub.clone(), warnings::PACE));
         }
+        let mut take = |name: &str| {
+            let mut all = drivers.iter();
+            let at = all.position(|driver| driver.link.name() == name)?;
+            Some(drivers.swap_remove(at))
+        };
         for (token, bond) in bonds {
-            let mut take = |name: &Option<Arc<str>>| {
-                let name = name.as_deref()?;
-                let at = drivers
-                    .iter()
-                    .position(|driver| driver.link.name() == name)?;
-                Some(drivers.swap_remove(at))
-            };
-            let (fan, light) = (take(&bond.fan), take(&bond.light));
+            let fan = bond.fan.as_deref().and_then(&mut take);
+            let light = bond.light.as_deref().and_then(&mut take);
             tokio::spawn(bond::run(bond, token, fan, light, pace));
+        }
+        if let Some((password, mqtt)) = mqtt {
+            let devices = mqtt.devices.iter();
+            let radios = devices.filter_map(|device| take(&device.name)).collect();
+            tokio::spawn(radio::run(mqtt, password, radios, radio_pace));
         }
         for driver in drivers {
             tokio::spawn(pretend::run(driver));
@@ -525,6 +544,10 @@ impl Hub {
         // Not `duration_since`: that makes an old report look as if it came at the start.
         let at = at.map(|at| at.checked_duration_since(self.inner.start));
         if at == Some(None) {
+            // It says nothing about now. But water is told, whenever it was.
+            if state == Some(State::Leak(Leak::Wet)) {
+                self.was_wet(name);
+            }
             return;
         }
         self.with(|core, now| {
@@ -570,6 +593,19 @@ impl Hub {
                         core.warnings.tell(Warning::QuietSensor, &name, true);
                     }
                 }
+            }
+        });
+    }
+
+    fn was_wet(&self, name: &str) {
+        self.with(|core, _| {
+            let Some(slot) = core.slot(name) else { return };
+            if slot.told.kind() == Kind::Leak && slot.told.state != State::Leak(Leak::Wet) {
+                let name = Arc::clone(&slot.name);
+                log(format_args!(
+                    "ALERT {name}: there was water, and nobody knows whether there still is"
+                ));
+                core.warnings.tell(Warning::Water, &name, false);
             }
         });
     }
