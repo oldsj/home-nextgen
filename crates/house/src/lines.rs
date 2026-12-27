@@ -5,7 +5,7 @@
 //!
 //! The same line again and again is left out, so that nobody can fill the disk with it. The log says
 //! so, and later how often. That is counted for each line by itself: whatever one device does, it can't
-//! hide a line about anything else.
+//! hide a line about anything else. Only what is said about a lock is never left out.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -18,8 +18,9 @@ use std::time::{Duration, Instant};
 
 /// More than this many lines that nobody has read yet are lost.
 const WAITING: usize = 500;
-/// The same line comes at most this often in `A_WHILE`.
-const SAME: u64 = 10;
+/// The same line comes at most this often in `A_WHILE`. The morning rule needs ten when a fan doesn't
+/// turn off.
+const SAME: u64 = 20;
 const A_WHILE: Duration = Duration::from_secs(10 * 60);
 /// So many different lines are counted. The words are ours and the names are from the settings, so
 /// there are never as many.
@@ -66,6 +67,11 @@ impl Lines {
     /// Never waits for whoever reads it.
     pub fn say(&self, line: fmt::Arguments<'_>) {
         self.say_at(Instant::now(), line.to_string());
+    }
+
+    /// The same, and never left out.
+    pub fn record(&self, line: fmt::Arguments<'_>) {
+        self.send(line.to_string());
     }
 
     fn say_at(&self, now: Instant, line: String) {
@@ -155,7 +161,7 @@ mod tests {
         let count = |what: &str| text.lines().filter(|line| line.contains(what)).count();
         assert_eq!(count("ALERT sea-sink: there is water"), 1, "{text}");
         assert_eq!(count("sea-plug: the state is known"), 1, "{text}");
-        assert_eq!(count("log: left out 4990 times: sea-window: "), 2, "{text}");
-        assert_eq!(text.lines().count(), 24, "{text}");
+        assert_eq!(count("log: left out 4980 times: sea-window: "), 2, "{text}");
+        assert_eq!(text.lines().count(), 44, "{text}");
     }
 }

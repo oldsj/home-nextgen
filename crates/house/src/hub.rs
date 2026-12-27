@@ -20,11 +20,11 @@ use tokio::time::{Instant, MissedTickBehavior, interval, timeout};
 
 use crate::bond;
 use crate::keys::KeyHash;
-use crate::log;
 use crate::pretend::{self, Pretend};
 use crate::radio;
 use crate::settings::{BadSettings, Known, Role, Settings};
 use crate::warnings::{self, News, Phone, Unread, What as Warning};
+use crate::{log, record};
 
 /// How often time is looked at.
 const TICK: Duration = Duration::from_secs(1);
@@ -773,6 +773,11 @@ impl Slot {
     /// Only what somebody may have to look at. When a door opens is nobody's business.
     fn log_change(&self, new: &Device) {
         let name = &self.name;
+        let log = if new.kind() == Kind::Lock {
+            record
+        } else {
+            log
+        };
         if new.state.is_unknown() {
             log(format_args!("{name}: the state isn't known any more"));
         } else if self.told.state.is_unknown() {
@@ -802,7 +807,7 @@ impl Slot {
                     // A person's order comes with somebody who waits for the answer.
                     let answer = answer.take();
                     if answer.is_none() {
-                        log(format_args!(
+                        record(format_args!(
                             "auto-lock: locking {name}, try {}: {} was closed and the bolt \
                              unlocked for the whole delay",
                             lock.keeper.tries(),
@@ -828,10 +833,10 @@ impl Slot {
                         }
                         None => "auto-lock",
                     };
-                    log(format_args!("{who}: {name}: {}", describe(outcome)));
+                    record(format_args!("{who}: {name}: {}", describe(outcome)));
                 }
                 Act::Refuse => {
-                    log(format_args!(
+                    record(format_args!(
                         "order: {name}: refused, because the door is open"
                     ));
                     if let Some(answer) = answer.take() {
@@ -960,7 +965,7 @@ impl Front {
                         Turn::Lock => "lock",
                         Turn::Unlock => "unlock",
                     };
-                    log(format_args!("{}: {what} {name}", self.caller.name()));
+                    record(format_args!("{}: {what} {name}", self.caller.name()));
                     slot.lock_event(now, Event::Person(order), Some(answer));
                     Ok(false)
                 }
