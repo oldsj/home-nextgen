@@ -523,9 +523,6 @@ impl File {
             if *id < 2 || !seen.insert(id) {
                 return bad(format!("{name}: `homekit_id` is 2 or more, and used once"));
             }
-            if *kind == Kind::Leak {
-                return bad(format!("{name}: Apple Home doesn't show leak sensors yet"));
-            }
             if !caller.caller.sees(*kind) {
                 return bad(format!("homekit: {} may not see {name}", entry.caller));
             }

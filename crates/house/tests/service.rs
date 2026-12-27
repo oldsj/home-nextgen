@@ -223,10 +223,6 @@ fn refuses_settings_that_make_no_sense() {
         ("homekit_id = 2", "homekit_id = 1"),
         ("caller = \"homekit\"", "caller = \"nobody\""),
         ("silent_after_minutes = 60", ""),
-        (
-            "silent_after_minutes = 60",
-            "silent_after_minutes = 60\nhomekit_id = 10",
-        ),
         // A key never crosses a network in the clear.
         (
             "# [warnings]\n# send_to = \"http://127.0.0.1:7140/tide-cottage\"\n# key_file = \"data/warnings-key\"\n# still_here_file",
@@ -273,18 +269,20 @@ fn others_reach_the_bridge_only_on_purpose_and_never_a_lock() {
         assert_ne!(settings, EXAMPLE);
         Settings::parse(&settings).is_ok()
     };
-    let [plug, door, lock] = ["homekit_id = 7\n", "homekit_id = 8\n", "homekit_id = 9\n"];
-    assert!(reach("192.0.2.7:7118", &[plug, door, lock]));
-    assert!(!reach("192.0.2.7:7118", &[plug, door]));
-    assert!(!reach("192.0.2.7:7118", &[plug, lock]));
-    assert!(!reach("192.0.2.7:7118", &[door, lock]));
+    let others = [7, 8, 9, 10].map(|id| format!("homekit_id = {id}\n"));
+    let [plug, door, lock, leak] = others.each_ref().map(String::as_str);
+    assert!(reach("192.0.2.7:7118", &[plug, door, lock, leak]));
+    assert!(!reach("192.0.2.7:7118", &[plug, door, leak]));
+    assert!(!reach("192.0.2.7:7118", &[plug, lock, leak]));
+    assert!(!reach("192.0.2.7:7118", &[door, lock, leak]));
+    assert!(!reach("192.0.2.7:7118", &[plug, door, lock]));
     for listen in [
         "0.0.0.0:7118",
         "127.0.0.1:7118",
         "9.9.9.9:7118",
         "[::]:7118",
     ] {
-        assert!(!reach(listen, &[plug, door, lock]), "{listen}");
+        assert!(!reach(listen, &[plug, door, lock, leak]), "{listen}");
     }
 }
 

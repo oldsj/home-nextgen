@@ -14,10 +14,10 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use homekit::{
-    Accessory, Bridge, Config, Contact, Devices, Info, LockState, LockTarget, Property, Refusal,
-    SetupCode, State as Shown,
+    Accessory, Bridge, Config, Contact, Devices, Info, Leak as Water, LockState, LockTarget,
+    Property, Refusal, SetupCode, State as Shown,
 };
-use rules::{Bolt, Command, Door, Kind, Level, Setting, State, Turn};
+use rules::{Bolt, Command, Door, Kind, Leak, Level, Setting, State, Turn};
 use tokio::sync::mpsc;
 use tokio::time::{Instant, sleep, timeout};
 
@@ -153,12 +153,10 @@ async fn show(apple: &Apple, hub: &Hub) -> Result<Infallible, Error> {
     let accessories: Vec<Accessory> = apple
         .shown
         .iter()
-        .filter_map(|shown| {
-            Some(Accessory {
-                id: shown.id,
-                info: info(title(&shown.name), shown.id, shown.model),
-                kind: accessory(shown.kind, shown.dimmable)?,
-            })
+        .map(|shown| Accessory {
+            id: shown.id,
+            info: info(title(&shown.name), shown.id, shown.model),
+            kind: accessory(shown.kind, shown.dimmable),
         })
         .collect();
 
@@ -198,21 +196,21 @@ pub(crate) fn title(name: &str) -> String {
     title
 }
 
-/// `None`: Apple Home doesn't show these yet, and the settings refuse a `homekit_id` for them.
-const fn accessory(kind: Kind, dimmable: bool) -> Option<homekit::Kind> {
-    Some(match kind {
+const fn accessory(kind: Kind, dimmable: bool) -> homekit::Kind {
+    match kind {
         Kind::Fan => homekit::Kind::Fan,
         Kind::Light => homekit::Kind::Light { dimmable },
         Kind::Plug => homekit::Kind::Outlet,
         Kind::Door => homekit::Kind::ContactSensor,
         // An order that got stuck on its way must not open the door later.
         Kind::Lock => homekit::Kind::Lock { timed: true },
-        Kind::Leak => return None,
-    })
+        Kind::Leak => homekit::Kind::LeakSensor,
+    }
 }
 
-/// What Apple Home is told about a device. Nothing when the state isn't known: there is no way to
-/// say so, except for the bolt. Whoever asks gets an error, see [`House::read`].
+/// What Apple Home is told about a device. When the state isn't known, there is a word for that only
+/// for the bolt. A sensor says that it doesn't work, and nothing about the door or the water. For the
+/// others there is nothing to say. Whoever asks for the state gets an error, see [`House::read`].
 fn states(state: State) -> Vec<Shown> {
     match state {
         State::Fan(Some(fan)) => vec![Shown::Active(fan.on), Shown::Speed(fan.speed.percent())],
@@ -224,8 +222,16 @@ fn states(state: State) -> Vec<Shown> {
                 .collect()
         }
         State::Plug(Some(on)) => vec![Shown::On(on)],
-        State::Door(Door::Open) => vec![Shown::Contact(Contact::Open)],
-        State::Door(Door::Closed) => vec![Shown::Contact(Contact::Closed)],
+        State::Door(door) => sensor(match door {
+            Door::Open => Some(Shown::Contact(Contact::Open)),
+            Door::Closed => Some(Shown::Contact(Contact::Closed)),
+            Door::Unknown => None,
+        }),
+        State::Leak(leak) => sensor(match leak {
+            Leak::Wet => Some(Shown::Leak(Water::Wet)),
+            Leak::Dry => Some(Shown::Leak(Water::Dry)),
+            Leak::Unknown => None,
+        }),
         State::Lock(Bolt::Locked) => vec![
             Shown::Lock(LockState::Locked),
             Shown::LockTarget(LockTarget::Locked),
@@ -240,12 +246,15 @@ fn states(state: State) -> Vec<Shown> {
             Shown::LockTarget(LockTarget::Unlocked),
         ],
         State::Lock(Bolt::Unknown) => vec![Shown::Lock(LockState::Unknown)],
-        State::Fan(None)
-        | State::Light(None)
-        | State::Plug(None)
-        | State::Door(Door::Unknown)
-        | State::Leak(_) => Vec::new(),
+        State::Fan(None) | State::Light(None) | State::Plug(None) => Vec::new(),
     }
+}
+
+/// `None`: nobody hears from it.
+fn sensor(says: Option<Shown>) -> Vec<Shown> {
+    let works = says.is_some();
+    let status = [Shown::Working(works), Shown::Fault(!works)];
+    says.into_iter().chain(status).collect()
 }
 
 /// What a write in Apple Home asks for. `None`: nothing that a device can do.
@@ -266,7 +275,12 @@ fn command(kind: Kind, states: &[Shown]) -> Option<Command> {
                 Some(wanted) => level = Some(wanted),
                 None => on = Some(false),
             },
-            Shown::LockTarget(_) | Shown::Contact(_) | Shown::Lock(_) => return None,
+            Shown::LockTarget(_)
+            | Shown::Contact(_)
+            | Shown::Leak(_)
+            | Shown::Working(_)
+            | Shown::Fault(_)
+            | Shown::Lock(_) => return None,
         }
     }
     Some(Command::Set(match kind {
@@ -394,8 +408,10 @@ impl House {
 impl Devices for House {
     async fn read(&self, id: u64, property: Property) -> Result<Shown, Refusal> {
         let device = self.device(id).ok_or(Refusal::Unreachable)?;
-        // An error, not a guess: Apple Home then says that it doesn't respond.
-        if device.state.is_unknown() {
+        // An error, not a guess: Apple Home then says that it doesn't respond. Only whether a sensor
+        // works is known even then.
+        let is_status = matches!(property, Property::Working | Property::Fault);
+        if device.state.is_unknown() && !is_status {
             return Err(Refusal::Unreachable);
         }
         let mut states = self.shown(id, device.state).into_iter();
@@ -582,17 +598,81 @@ mod tests {
                 sleep(Duration::from_secs(2)).await;
             }
         }
-        assert_eq!(states(State::Door(Door::Unknown)), []);
+        let silent = [Shown::Working(false), Shown::Fault(true)];
+        assert_eq!(states(State::Door(Door::Unknown)), silent);
+        assert_eq!(states(State::Leak(Leak::Unknown)), silent);
         let unknown = states(State::Lock(Bolt::Unknown));
         assert_eq!(unknown, [Shown::Lock(LockState::Unknown)]);
         let jammed = states(State::Lock(Bolt::Jammed));
         assert_eq!(jammed, [Shown::Lock(LockState::Jammed), UNLOCKED]);
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_sensor_says_that_it_doesnt_work_and_nothing_about_the_door_or_the_water() {
+        let mut settings = Settings::parse(
+            r#"
+            listen = "127.0.0.1:0"
+            devices = [
+                { name = "sea-door", kind = "door", silent_after_minutes = 5, homekit_id = 2 },
+                { name = "sea-sink", kind = "leak", silent_after_minutes = 5, homekit_id = 3 },
+            ]
+            callers = [{ name = "homekit", may = ["read"] }]
+            [homekit]
+            caller = "homekit"
+            name = "Tide Cottage"
+            listen = "127.0.0.1:0"
+            state_file = "bridge.json"
+            setup_code_file = "setup-code"
+            "#,
+        )
+        .unwrap();
+        let apple = settings.apple.take().unwrap();
+        let (hub, drivers) = Hub::new(settings);
+        let (house, mut told) = House::new(&apple, &hub).unwrap();
+        let mut changes = house.front.changes();
+        tokio::spawn(async move { hub.run().await });
+        let sensors = [
+            (
+                2,
+                State::Door(Door::Closed),
+                Shown::Contact(Contact::Closed),
+            ),
+            (3, State::Leak(Leak::Dry), Shown::Leak(Water::Dry)),
+        ];
+        // What it says, whether it works, and whether it has a fault. Asking and listening agree.
+        let mut check = async |works: bool| {
+            let mut heard = HashMap::new();
+            let moment = Duration::from_millis(1);
+            while let Ok((id, states)) = timeout(moment, house.news(&mut changes, &mut told)).await
+            {
+                heard.insert(id, states);
+            }
+            for (id, _, says) in sensors {
+                let status = [Shown::Working(works), Shown::Fault(!works)];
+                for state in status {
+                    assert_eq!(house.read(id, state.property()).await, Ok(state));
+                }
+                let read = house.read(id, says.property()).await;
+                assert_eq!(read, works.then_some(says).ok_or(Refusal::Unreachable));
+                let all: Vec<_> = works.then_some(says).into_iter().chain(status).collect();
+                assert_eq!(heard.get(&id), Some(&all));
+            }
+        };
+        check(false).await; // nothing was heard yet
+        for _ in 0..2 {
+            for (driver, (_, state, _)) in drivers.iter().zip(sensors) {
+                driver.link.report(state);
+            }
+            check(true).await;
+            sleep(Duration::from_secs(6 * 60)).await;
+            check(false).await;
+        }
+    }
+
     #[test]
     fn a_lock_only_takes_an_order_in_time() {
         // Without this, an order that got stuck on its way could open the door later.
-        let lock = accessory(Kind::Lock, false).unwrap();
+        let lock = accessory(Kind::Lock, false);
         assert_eq!(lock, homekit::Kind::Lock { timed: true });
     }
 
