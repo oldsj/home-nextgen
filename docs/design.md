@@ -2,7 +2,7 @@
 
 A small service that runs the parts of a home that must always work: lights, fans, plugs, a door lock, and the few rules they follow. People use it through Apple Home.
 
-**Today it runs a made-up house (`examples/tide-cottage.toml`) with pretend devices.** It listens on its own computer and announces nothing. There is one driver for real devices, for ceiling fans on a Bond, and so far it has only been tried with a pretend Bond. A second one, for lights, plugs and sensors on Zigbee, has only met pretend devices too.
+**Today it runs a made-up house (`examples/tide-cottage.toml`) with pretend devices.** It listens on its own computer and announces nothing. There is one driver for real devices, for ceiling fans on a Bond, and so far it has only been tried with a pretend Bond. A second one, for lights, plugs and sensors on Zigbee and Z-Wave, has only met pretend devices too.
 
 ## What it must do
 
@@ -31,7 +31,7 @@ Cameras, thermostats, cars, solar panels and calendars should end at one of the 
 
 All reports, orders and ticks go through one place, the hub in `crates/house`, one at a time. The HTTP API and Apple Home both use the hub as a named caller, so neither has a way around the permissions.
 
-A device is a pretend one unless the settings say that it is on a Bond or on Zigbee. All drivers sit in the same place, behind the hub.
+A device is a pretend one unless the settings say that it is on a Bond, on Zigbee or on Z-Wave. All drivers sit in the same place, behind the hub.
 
 ## Fans on a Bond
 
@@ -55,34 +55,60 @@ The driver (`crates/house/src/bond.rs`) speaks Bond's [Local API](https://docs-l
 
 Not there yet: the direction of a fan, its breeze mode, separate up and down lights, a Bond that runs several fans, and a fan with only one speed.
 
-## Lights, plugs and sensors on Zigbee
+## Lights, plugs and sensors on Zigbee and Z-Wave
 
-We don't speak radio. [Zigbee2MQTT](https://www.zigbee2mqtt.io) does, and it stays where it is, beside whatever else uses it. The driver (`crates/house/src/radio.rs`) talks to it through the same MQTT broker. It runs lights, plugs, door sensors and leak sensors. What it knows about Zigbee2MQTT comes from the source of version 2.14.4.
+We don't speak radio. [Zigbee2MQTT](https://www.zigbee2mqtt.io) and [Z-Wave JS UI](https://zwave-js.github.io/zwave-js-ui/) do, and they stay where they are, beside whatever else uses them. The driver (`crates/house/src/radio.rs`) talks to both through one MQTT broker. It runs lights, plugs, door sensors and leak sensors. What it knows about Zigbee2MQTT comes from the source of version 2.14.4, and about Z-Wave JS UI from trying version 11.28.1 with made-up devices.
 
-**Exact topics only.** It listens and writes to nothing but the topics that follow from the settings: `BASE/bridge/state`, and for each device `BASE/NAME`, `/get` and `/set`. The settings refuse wildcards, and every place where a radio program itself takes orders, because from there somebody could open a lock. They also refuse a lock on a radio, and the door sensor that a lock depends on. What those need is in [the list below](#before-a-real-house).
+**Exact topics only.** It uses nothing but the topics that follow from the settings:
 
-**What Zigbee2MQTT has to be told.** `last_seen` has to be on (`advanced: last_seen: ISO_8601`). Without it, nothing that it says is believed, and the log says so. The reason: each of its messages holds everything that it remembers of the device, and it sends the same again when it starts and when Home Assistant does. Only `last_seen` shows whether the device was just heard, or an hour ago.
+| | Listens to | Writes to |
+|---|---|---|
+| Zigbee | `BASE/NAME`, `BASE/bridge/state` | `BASE/NAME/set`, `BASE/NAME/get` |
+| Z-Wave | `PREFIX/NAME/VALUE`, `PREFIX/NAME/status`, `PREFIX/driver/status`, `PREFIX/_CLIENTS/ZWAVE_GATEWAY-NAME/status` | `PREFIX/NAME/VALUE/set` |
+
+The settings refuse a name with a wildcard or a `/` in it, and every place where a radio program itself takes orders, because from there somebody could open a lock. They also refuse a lock on a radio, and the door sensor that a lock depends on. What those need is in [the list below](#before-a-real-house).
+
+**That is not the wall.** Whoever may write everything on the broker can open a lock on Z-Wave, whatever our settings say. The wall is the broker's access list: Z-Wave JS UI gets an account that may read only the orders for chosen lights and plugs, and this service gets one with only the topics above. `experiments/radios` has such a list, and proves it with the real programs.
+
+**A name is all that tells devices apart.** When another light gets the name of a chosen one, that light obeys. And a light with a new name goes silent here, but on Z-Wave it still obeys the old one until Z-Wave JS UI restarts. Such an order is "not confirmed", and never "done".
+
+**What the two have to be told:**
+
+- Zigbee2MQTT: `last_seen` (`advanced: last_seen: ISO_8601`).
+- Z-Wave JS UI: the gateway type "Configured manually", with a topic for each chosen value, and never one for a lock. The payload type "JSON Time-Value". Polling for each light and plug, every minute or two, because we can't ask them ourselves without opening the way to the lock. And `disableOptimisticValueUpdate`, because otherwise it reports what it ordered as if the device had said so. We can't see whether that is on.
+
+Without a time in it, no message is believed, and the log says so. Both programs send what they remember in the same way as what they just heard: at their start, and when the broker or Home Assistant is back. Only the time shows whether that was now or an hour ago.
 
 **What is known.**
 
-- A message counts from the time at which the device was last heard, not from when it came. What the broker kept from earlier doesn't count at all.
-- A light or a plug is asked every minute, and after every change that didn't come from here. A sensor on a battery can't be asked. It stays unknown until it says something itself.
-- When the broker or Zigbee2MQTT is gone, everything behind it is unknown at once, and only what a device says after that counts. A message that makes no sense makes its device unknown. The broker may say late that Zigbee2MQTT was gone, when it is long back. So we go on asking, and an answer counts.
-- An old "dry" or "closed" is worth nothing. An old "wet" isn't the state either, but it does send the [warning](#warnings-on-a-phone), because somebody should look.
+- A message counts from the time that it says, not from when it came. So whether the broker kept it changes nothing. What is older than our connection doesn't count.
+- A light or a plug on Zigbee is asked every minute, and after every change that didn't come from here. On Z-Wave the gateway asks. A sensor on a battery can't be asked. It stays unknown until it says something itself, and `silent_after_minutes` has to be longer than it is ever silent.
+- When the broker or the radio program is gone, everything behind it is unknown at once, and only what a device says after that counts. The same goes for a device that Z-Wave JS UI calls "Dead". The broker may say late that Zigbee2MQTT was gone, when it is long back. So we go on asking, and an answer counts.
+- A message that makes no sense, or that is longer than 16 KB, makes its device unknown. Something that isn't MQTT ends the connection.
+- An old "dry" or "closed" is worth nothing. An old "wet" isn't the state either, but it does send the [warning](#warnings-on-a-phone), once, because somebody should look.
 
-**What stays uncertain.** When a sensor says something about its battery, Zigbee2MQTT sends its last "closed" or "dry" along, with the new time. That is wrong if the sensor's last change never reached Zigbee2MQTT, such as during its restart, and nothing in the message shows it. With `filtered_cache: [contact]` for a door sensor, Zigbee2MQTT says "closed" only when the sensor did. Then the door is unknown after a restart until the sensor says it again, here and in everything else that listens. A door that a lock depends on will need that. The other limit is the time: when the clock of Zigbee2MQTT is wrong by some minutes, an old message can look that much newer.
+**The clocks** of all computers should agree. A radio program that is more than 5 seconds ahead isn't believed at all, and the log says so. When it is behind, everything looks that much older than it is. On Z-Wave a device is then unknown too early, or all the time, and an order is never confirmed when it is behind by more than 5 seconds. On Zigbee, a second message that is newer than the first is still new, whatever the clocks say. Z-Wave JS UI collects its messages while it has no broker, so there that would be wrong. In between is a gap: with a clock that is ahead by up to 5 seconds, something old can look that much newer.
 
-**Orders** work as on a Bond: once, never repeated, and only while the device was heard on this connection. "Done" needs more than on a Bond, because after an order Zigbee2MQTT says at once how the device *should* be now. That looks like any other message. So we ask the device after that, and only what comes in newer than the question counts. While a light fades to its brightness, we go on asking. When it isn't there after 10 seconds, that is "not confirmed". A device that can't be asked never confirms anything, so it doesn't fit here. One gap is left: a plug that also measures power may send that in the same moment, together with what is only assumed. With `optimistic: false` for the device in Zigbee2MQTT, nothing is assumed.
+**What stays uncertain on Zigbee.** When a sensor says something about its battery, Zigbee2MQTT sends its last "closed" or "dry" along, with the new time. That is wrong if the sensor's last change never reached Zigbee2MQTT, such as during its restart, and nothing in the message shows it. With `filtered_cache: [contact]` for a door sensor, Zigbee2MQTT says "closed" only when the sensor did. Then the door is unknown after a restart until the sensor says it again, here and in everything else that listens. A door that a lock depends on will need that. On Z-Wave each value has its own time, so there it can't happen.
 
-A ping follows each order. Without an answer to it in time, the connection ends, and what hasn't left this computer by then is thrown away. What a broker that hangs already has, it may still pass on later.
+**Orders** work as on a Bond: once, never repeated, and only to a device that was heard not long ago, and since its program was last gone. "Done" is only what the device itself says afterwards, within 10 seconds. While a light fades to its brightness, we wait. A device that says nothing at all after an order is unknown.
 
-**Brightness** is 1 to 100 here and 0 to 254 on Zigbee. As with a fan, the number that somebody asked for stays. A brightness for a light that is off is kept until it is turned on from here. The light is asked right before, and the order itself says that it mustn't turn anything on.
+- On Zigbee, "done" needs a question. Right after an order, Zigbee2MQTT says how the device *should* be now, and that looks like any other message. So we ask, and only what comes in newer than the question counts. A device that can't be asked never confirms anything, so it doesn't fit here. One gap is left: a plug that also measures power may send that in the same moment, together with what is only assumed. With `optimistic: false` for the device in Zigbee2MQTT, nothing is assumed.
+- On Z-Wave, the gateway asks the device again by itself. An order that got lost looks the same as a slow one.
 
-**The password** goes over the network in the clear, like a Bond's token, and the same rules hold for it and its file. The broker should give this service a user of its own, who may use only the topics above. Then not even a mistake in here can reach anything else.
+A ping follows each order. Without an answer to it in time, the connection ends, and what hasn't left this computer by then is thrown away. What a broker that hangs already has, it may still pass on later. An order that the broker's access list refuses looks like one that nobody confirmed.
+
+**Brightness** is 1 to 100 here, 0 to 254 on Zigbee and 0 to 99 on Z-Wave. As with a fan, the number that somebody asked for stays. A brightness for a light that is off is kept until it is turned on from here.
+
+- On Zigbee, the light is asked right before, and the order itself says that it mustn't turn anything on.
+- Z-Wave has no such order: every brightness turns the light on. So it depends on what was last heard. When somebody turned an old dimmer off by hand and it didn't tell, a brightness turns it on again, until the gateway asks it the next time.
+- A Z-Wave dimmer that is off doesn't tell how bright it was. It is shown with the brightness that it comes on with from here: the last one that we know, or full.
+
+**The password** goes over the network in the clear, like a Bond's token, and the same rules hold for it and its file.
 
 **Our own MQTT client** (`radio/mqtt.rs`) is small on purpose. A library keeps what it couldn't send and sends it after a reconnect, and then a light comes on minutes after somebody asked for it.
 
-Not there yet: Z-Wave, color, groups, a wall switch with two buttons, and fans on a radio.
+Not there yet: color, groups, a wall switch with two buttons, and fans on a radio.
 
 ## The rules
 

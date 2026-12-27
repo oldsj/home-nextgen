@@ -1,14 +1,17 @@
-//! A pretend MQTT broker with a pretend Zigbee2MQTT behind it, on this computer only. It says things
-//! the way version 2.14.4 does. The driver's tests use it too.
+//! A pretend MQTT broker with a pretend Zigbee2MQTT and a pretend Z-Wave JS UI behind it, on this
+//! computer only. They say things the way versions 2.14.4 and 11.28.1 do. The driver's tests use it too.
 //!
 //! ```sh
 //! cargo run -p house --example pretend-radio -- 7150 house made-up-password
 //! ```
 //!
-//! It has the devices `lantern-fish`, `whale-kettle`, `kelp-sink` and `shell-window`. Then type:
+//! It has the devices `lantern-fish`, `whale-kettle`, `kelp-sink` and `shell-window`, on both. On Z-Wave
+//! they are `lantern-fish/level`, `whale-kettle/on`, `kelp-sink/water` and `shell-window/open`, and each
+//! is asked every ten seconds. Then type:
 //!
 //! - `kelp-sink {"water_leak": true}`: the device itself says it.
 //! - `lantern-fish deaf`, or `stubborn`, `fades`, `fine`: how it takes what it is told.
+//! - `kelp-sink/water 2`, or `lantern-fish/level deaf`: the same on Z-Wave.
 //! - `offline`, `online` or `remember`: Zigbee2MQTT ends, starts, and sends what it remembers.
 //! - `gone`, `stuck` or `fine`: the broker.
 
@@ -34,6 +37,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::time::sleep;
 
 const BASE: &str = "zigbee2mqtt/";
+const WAVES: &str = "zwave/";
 /// How long a device takes to answer.
 const RADIO: Duration = Duration::from_millis(20);
 const FADE: Duration = Duration::from_millis(700);
@@ -51,8 +55,10 @@ pub enum Mood {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Way {
     Fine,
-    /// Out of reach.
+    /// Out of reach. On Z-Wave the program notices and says so.
     Deaf,
+    /// The program has lost its radio and doesn't know it. Only for Z-Wave.
+    Lost,
     /// It says that it got an order, and does nothing. Zigbee2MQTT assumes that it did.
     Stubborn,
     /// It takes a while to get to a brightness.
@@ -69,8 +75,18 @@ struct Thing {
     way: Way,
 }
 
+/// One value of a device on Z-Wave.
+struct Wave {
+    real: Value,
+    /// What Z-Wave JS UI remembers, and when it heard it.
+    remembered: (Value, u64),
+    way: Way,
+}
+
 struct World {
     things: BTreeMap<String, Thing>,
+    /// By the name of the device and of the value, such as `lantern-fish/level`.
+    waves: BTreeMap<String, Wave>,
     /// What the broker keeps for whoever comes.
     kept: BTreeMap<String, String>,
     connections: Vec<mpsc::UnboundedSender<Vec<u8>>>,
@@ -115,6 +131,7 @@ impl PretendRadio {
             mood: watch::Sender::new(Mood::Fine),
             world: Arc::new(Mutex::new(World {
                 things: BTreeMap::new(),
+                waves: BTreeMap::new(),
                 kept: kept.into(),
                 connections: Vec::new(),
                 topics: Vec::new(),
@@ -150,7 +167,74 @@ impl PretendRadio {
     }
 
     pub fn way(&self, name: &str, way: Way) {
-        self.world().things.get_mut(name).unwrap().way = way;
+        let mut world = self.world();
+        if let Some(wave) = world.waves.get_mut(name) {
+            wave.way = way;
+        } else {
+            world.things.get_mut(name).unwrap().way = way;
+        }
+    }
+
+    /// A value on Z-Wave that was heard an hour ago.
+    pub fn add_wave(&self, name: &str, value: Value) {
+        let wave = Wave {
+            real: value.clone(),
+            remembered: (value, now() - 3_600_000),
+            way: Way::Fine,
+        };
+        self.world().waves.insert(name.into(), wave);
+    }
+
+    /// The device on Z-Wave changes, and says so.
+    pub fn wave(&self, name: &str, value: Value) {
+        self.world().waves.get_mut(name).unwrap().real = value;
+        self.poll(name);
+    }
+
+    /// Z-Wave JS UI asks the device how it is.
+    pub fn poll(&self, name: &str) {
+        let is_deaf = {
+            let mut world = self.world();
+            let wave = world.waves.get_mut(name).unwrap();
+            if wave.way == Way::Lost {
+                return;
+            }
+            let time = now().max(wave.remembered.1 + 1);
+            if wave.way != Way::Deaf {
+                wave.remembered = (wave.real.clone(), time);
+            }
+            wave.way == Way::Deaf
+        };
+        if is_deaf {
+            let (device, _) = name.split_once('/').unwrap();
+            let dead = json!({ "time": now(), "value": false, "status": "Dead", "nodeId": 3 });
+            self.send(&format!("{WAVES}{device}/status"), &dead.to_string());
+        } else {
+            self.send(&format!("{WAVES}{name}"), &self.wave_message(name));
+        }
+    }
+
+    pub fn wave_message(&self, name: &str) -> String {
+        let (value, time) = self.world().waves[name].remembered.clone();
+        json!({ "time": time, "value": value }).to_string()
+    }
+
+    async fn wave_order(self, name: String, order: String) {
+        let Some(way) = self.world().waves.get(&name).map(|wave| wave.way) else {
+            return;
+        };
+        sleep(RADIO).await;
+        let order = map(serde_json::from_str(&order).unwrap());
+        let value = order["value"].clone();
+        match way {
+            Way::Deaf | Way::Stubborn | Way::Lost => return self.poll(&name),
+            Way::Fine => {}
+            Way::Fades => {
+                self.wave(&name, json!(value.as_u64().unwrap() / 2));
+                sleep(FADE).await;
+            }
+        }
+        self.wave(&name, value);
     }
 
     pub fn orders(&self) -> Vec<String> {
@@ -321,6 +405,12 @@ impl PretendRadio {
                 let topic = text(&mut rest);
                 self.world().topics.push(topic.clone());
                 let payload = String::from_utf8(rest.to_vec()).unwrap();
+                if let Some(name) = topic.strip_prefix(WAVES) {
+                    let name = name.strip_suffix("/set").unwrap_or(name);
+                    self.world().orders.push(format!("{name} {payload}"));
+                    tokio::spawn(self.clone().wave_order(name.into(), payload));
+                    return Vec::new();
+                }
                 let name = topic.strip_prefix(BASE).unwrap_or_default();
                 if let Some(name) = name.strip_suffix("/set") {
                     self.world().orders.push(format!("{name} {payload}"));
@@ -451,6 +541,24 @@ async fn main() {
     radio.add("whale-kettle", json!({ "state": "OFF" }));
     radio.add("kelp-sink", json!({ "water_leak": false, "battery": 90 }));
     radio.add("shell-window", json!({ "contact": true, "battery": 80 }));
+    let waves = [
+        ("lantern-fish/level", json!(0)),
+        ("whale-kettle/on", json!(false)),
+        ("kelp-sink/water", json!(0)),
+        ("shell-window/open", json!(23)),
+    ];
+    for (name, value) in &waves {
+        radio.add_wave(name, value.clone());
+    }
+    let asks = radio.clone();
+    tokio::spawn(async move {
+        loop {
+            sleep(Duration::from_secs(10)).await;
+            for (name, _) in &waves {
+                asks.poll(name);
+            }
+        }
+    });
     eprintln!("pretend-radio: listening on {}", radio.address);
     let (typed, mut lines) = mpsc::unbounded_channel();
     std::thread::spawn(move || {
@@ -481,15 +589,18 @@ fn play(radio: &PretendRadio, line: &str) -> bool {
         }
         return true;
     };
-    if !radio.world().things.contains_key(name) {
+    let is_wave = radio.world().waves.contains_key(name);
+    if !is_wave && !radio.world().things.contains_key(name) {
         return false;
     }
     match what {
         "deaf" => radio.way(name, Way::Deaf),
+        "lost" if is_wave => radio.way(name, Way::Lost),
         "stubborn" => radio.way(name, Way::Stubborn),
         "fades" => radio.way(name, Way::Fades),
         "fine" => radio.way(name, Way::Fine),
         _ => match serde_json::from_str(what) {
+            Ok(value) if is_wave => radio.wave(name, value),
             Ok(state @ Value::Object(_)) => radio.say(name, state),
             _ => return false,
         },

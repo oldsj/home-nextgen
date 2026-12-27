@@ -37,13 +37,43 @@ impl House {
     async fn new() -> Self {
         let radio = PretendRadio::start(0, "sea", "made-up").await;
         radio.add("sea lamp", json!({ "state": "OFF", "brightness": 127 }));
-        radio.add("hall/plug", json!({ "state": "OFF" }));
+        radio.add("sea plug", json!({ "state": "OFF" }));
         radio.add("sea-window", json!({ "contact": true }));
         radio.add("sea-sink", json!({ "water_leak": false }));
         Self::with(radio)
     }
 
     fn with(radio: PretendRadio) -> Self {
+        let devices = r#"
+            { name = "sea-lamp", kind = "light", dimmable = true, zigbee = "sea lamp" },
+            { name = "sea-plug", kind = "plug", zigbee = "sea plug" },
+            { name = "sea-window", kind = "door", silent_after_minutes = 5, zigbee = "sea-window" },
+            { name = "sea-sink", kind = "leak", silent_after_minutes = 60, zigbee = "sea-sink" },
+        "#;
+        Self::start(radio, devices, "")
+    }
+
+    /// Everything on Z-Wave, except for the plug. Nobody has heard anything yet.
+    async fn on_z_wave() -> Self {
+        let radio = PretendRadio::start(0, "sea", "made-up").await;
+        radio.add("sea plug", json!({ "state": "OFF" }));
+        radio.add_wave("sea lamp/level", json!(0));
+        radio.add_wave("sea-wall/on", json!(false));
+        radio.add_wave("sea-sink/water", json!(0));
+        let devices = r#"
+            { name = "sea-lamp", kind = "light", dimmable = true, zwave = "sea lamp/level" },
+            { name = "sea-wall", kind = "light", dimmable = false, zwave = "sea-wall/on" },
+            { name = "sea-plug", kind = "plug", zigbee = "sea plug" },
+            { name = "sea-sink", kind = "leak", silent_after_minutes = 60, zwave = "sea-sink/water" },
+        "#;
+        let program = r#"zwave = { prefix = "zwave", name = "sea" }"#;
+        let house = Self::start(radio, devices, program);
+        until(|| house.radio.topics().len() >= 9).await;
+        until(|| house.state("sea-plug") == State::Plug(Some(false))).await;
+        house
+    }
+
+    fn start(radio: PretendRadio, devices: &str, program: &str) -> Self {
         static COUNT: AtomicU32 = AtomicU32::new(0);
         let count = COUNT.fetch_add(1, Ordering::Relaxed);
         let name = format!("house-radio-{}-{count}", std::process::id());
@@ -53,18 +83,14 @@ impl House {
         let settings = format!(
             r#"
             listen = "127.0.0.1:0"
-            devices = [
-                {{ name = "sea-lamp", kind = "light", dimmable = true, zigbee = "sea lamp" }},
-                {{ name = "sea-plug", kind = "plug", zigbee = "hall/plug" }},
-                {{ name = "sea-window", kind = "door", silent_after_minutes = 5, zigbee = "sea-window" }},
-                {{ name = "sea-sink", kind = "leak", silent_after_minutes = 60, zigbee = "sea-sink" }},
-            ]
+            devices = [{devices}]
             callers = [{{ name = "captain", may = ["read", "control"] }}]
             [mqtt]
             address = "{}"
             user = "sea"
             password_file = "{}"
             zigbee2mqtt = "zigbee2mqtt"
+            {program}
             "#,
             radio.address,
             file.display(),
@@ -170,13 +196,33 @@ async fn nothing_but_the_topics_from_the_settings_is_used() {
     topics.dedup();
     let expected = [
         "zigbee2mqtt/bridge/state",
-        "zigbee2mqtt/hall/plug",
-        "zigbee2mqtt/hall/plug/get",
-        "zigbee2mqtt/hall/plug/set",
         "zigbee2mqtt/sea lamp",
         "zigbee2mqtt/sea lamp/get",
+        "zigbee2mqtt/sea plug",
+        "zigbee2mqtt/sea plug/get",
+        "zigbee2mqtt/sea plug/set",
         "zigbee2mqtt/sea-sink",
         "zigbee2mqtt/sea-window",
+    ];
+    assert_eq!(topics, expected);
+
+    let house = House::on_z_wave().await;
+    house.radio.poll("sea lamp/level");
+    house.light_is(false, 100).await;
+    assert_eq!(house.light(Some(true), None).await, Ok(()));
+    let mut topics = house.radio.topics();
+    topics.retain(|topic| !topic.starts_with("zigbee2mqtt/"));
+    topics.sort();
+    let expected = [
+        "zwave/_CLIENTS/ZWAVE_GATEWAY-sea/status",
+        "zwave/driver/status",
+        "zwave/sea lamp/level",
+        "zwave/sea lamp/level/set",
+        "zwave/sea lamp/status",
+        "zwave/sea-sink/status",
+        "zwave/sea-sink/water",
+        "zwave/sea-wall/on",
+        "zwave/sea-wall/status",
     ];
     assert_eq!(topics, expected);
 }
@@ -283,11 +329,11 @@ async fn what_makes_no_sense_is_unknown_and_gets_no_order() {
     let lock = format!(r#"{{"state":"LOCK","last_seen":{seen}}}"#);
     for odd in ["", "ON", "[]", r#"{"state":1}"#, &lock, &long] {
         // From here on it doesn't answer.
-        house.radio.way("hall/plug", Way::Deaf);
-        house.radio.send("zigbee2mqtt/hall/plug", odd);
+        house.radio.way("sea plug", Way::Deaf);
+        house.radio.send("zigbee2mqtt/sea plug", odd);
         until(|| house.state("sea-plug").is_unknown()).await;
         assert_eq!(house.plug(true).await, Err(SendError::Offline), "{odd:.30}");
-        house.radio.way("hall/plug", Way::Fine);
+        house.radio.way("sea plug", Way::Fine);
         until(|| house.state("sea-plug") == State::Plug(Some(false))).await;
     }
     for odd in ["{}", "null", r#"{"water_leak":"no"}"#] {
@@ -303,7 +349,7 @@ async fn what_makes_no_sense_is_unknown_and_gets_no_order() {
 async fn what_is_only_assumed_isnt_done() {
     let house = House::ready().await;
     // It takes the order and stays off. Zigbee2MQTT says "ON" all the same.
-    house.radio.way("hall/plug", Way::Stubborn);
+    house.radio.way("sea plug", Way::Stubborn);
     house.radio.way("sea lamp", Way::Stubborn);
     let (plug, light) = tokio::join!(house.plug(true), house.light(Some(true), Some(10)));
     assert_eq!(plug, Err(SendError::NotConfirmed));
@@ -357,6 +403,177 @@ async fn an_order_that_waits_for_a_light_too_long_never_leaves() {
 }
 
 #[tokio::test]
+async fn a_light_on_z_wave_gets_only_levels_that_it_knows() {
+    let house = House::on_z_wave().await;
+    house.radio.poll("sea lamp/level");
+    // It was never on, so it comes on fully.
+    house.light_is(false, 100).await;
+    assert_eq!(house.light(Some(true), None).await, Ok(()));
+    house.light_is(true, 100).await;
+    assert_eq!(house.light(None, Some(60)).await, Ok(()));
+    assert_eq!(house.light(Some(false), None).await, Ok(()));
+    house.light_is(false, 60).await;
+    assert_eq!(house.light(Some(true), None).await, Ok(()));
+    assert_eq!(house.light(Some(false), None).await, Ok(()));
+    // Every level would turn it on, so this one waits.
+    assert_eq!(house.light(None, Some(20)).await, Ok(()));
+    house.light_is(false, 20).await;
+    assert_eq!(house.light(Some(true), None).await, Ok(()));
+    house.light_is(true, 20).await;
+
+    house.radio.poll("sea-wall/on");
+    until(|| !house.state("sea-wall").is_unknown()).await;
+    let on = Command::Set(Setting::Light {
+        on: Some(true),
+        brightness: None,
+    });
+    assert_eq!(house.front.send("sea-wall", on).await, Ok(()));
+    let orders = [99, 60, 0, 60, 0, 20].map(|level| json!({ "value": level }));
+    let expected = [&orders[..], &[json!({ "value": true })]].concat();
+    assert_eq!(house.orders(), expected);
+}
+
+#[tokio::test]
+async fn an_order_on_z_wave_is_done_when_the_device_says_so_and_not_before() {
+    let house = House::on_z_wave().await;
+    house.radio.wave("sea lamp/level", json!(10));
+    house.light_is(true, 10).await;
+    house.radio.way("sea lamp/level", Way::Fades);
+    let start = Instant::now();
+    assert_eq!(house.light(None, Some(80)).await, Ok(()));
+    assert!(start.elapsed() > Duration::from_millis(600));
+
+    house.radio.way("sea lamp/level", Way::Stubborn);
+    let sent = house.light(Some(false), None).await;
+    assert_eq!(sent, Err(SendError::NotConfirmed));
+    house.light_is(true, 80).await;
+
+    // Out of reach. Nothing more goes to it until it is heard again.
+    house.radio.way("sea lamp/level", Way::Deaf);
+    let (light, plug) = tokio::join!(house.light(Some(false), None), house.plug(true));
+    assert_eq!(light, Err(SendError::NotConfirmed));
+    assert_eq!(plug, Ok(()));
+    assert!(house.state("sea-lamp").is_unknown());
+    let before = house.orders().len();
+    let sent = house.light(Some(false), None).await;
+    assert_eq!(sent, Err(SendError::Offline));
+    assert_eq!(house.orders().len(), before);
+    house.radio.way("sea lamp/level", Way::Fine);
+    house.radio.poll("sea lamp/level");
+    house.light_is(true, 80).await;
+}
+
+#[tokio::test]
+async fn an_order_on_z_wave_that_is_lost_without_a_word_leaves_the_state_unknown() {
+    let house = House::on_z_wave().await;
+    house.radio.wave("sea lamp/level", json!(80));
+    house.light_is(true, 80).await;
+    // What was collected before the order isn't an answer to it, and what was known before it isn't
+    // known any more.
+    house.radio.way("sea lamp/level", Way::Lost);
+    let (sent, ()) = tokio::join!(house.light(Some(true), Some(30)), async {
+        sleep(Duration::from_millis(200)).await;
+        // Newer than anything we have.
+        let time = Timestamp::now().as_millisecond() - 100;
+        let message = json!({ "time": time, "value": 80 }).to_string();
+        house.radio.send("zwave/sea lamp/level", &message);
+    });
+    assert_eq!(sent, Err(SendError::NotConfirmed));
+    house.light_is(true, 80).await;
+    let sent = house.light(Some(true), Some(30)).await;
+    assert_eq!(sent, Err(SendError::NotConfirmed));
+    assert!(house.state("sea-lamp").is_unknown());
+    // The times have only whole milliseconds.
+    sleep(Duration::from_millis(5)).await;
+    house.radio.way("sea lamp/level", Way::Fine);
+    house.radio.wave("sea lamp/level", json!(80));
+    house.light_is(true, 80).await;
+}
+
+#[tokio::test]
+async fn what_z_wave_js_ui_remembers_is_as_old_as_it_says() {
+    let house = House::on_z_wave().await;
+    let minutes_ago = |minutes: i64| Timestamp::now().as_millisecond() - minutes * 60_000;
+    let send = |value: Value| {
+        let message = value.to_string();
+        house.radio.send("zwave/sea lamp/level", &message);
+        let sink = message.replace("50", "0");
+        house.radio.send("zwave/sea-sink/water", &sink);
+    };
+    let unknown = async |why: &str| {
+        sleep(Duration::from_millis(100)).await;
+        assert!(house.state("sea-lamp").is_unknown(), "{why}");
+        assert!(house.state("sea-sink").is_unknown(), "{why}");
+        let sent = house.light(Some(true), None).await;
+        assert_eq!(sent, Err(SendError::Offline), "{why}");
+    };
+    // Without a broker it collects what it hears. So the second isn't new because the first came before.
+    send(json!({ "time": minutes_ago(90), "value": 50 }));
+    send(json!({ "time": minutes_ago(80), "value": 50 }));
+    unknown("collected").await;
+    send(json!({ "time": minutes_ago(-1), "value": 50 }));
+    unknown("its clock is ahead").await;
+    send(json!({ "value": 50 }));
+    unknown("it doesn't say when").await;
+
+    // Its clock is right again.
+    let news = || {
+        house.radio.wave("sea lamp/level", json!(50));
+        house.radio.poll("sea-sink/water");
+    };
+    for (topic, message) in [
+        ("_CLIENTS/ZWAVE_GATEWAY-sea/status", r#"{"value":false}"#),
+        ("driver/status", "false"),
+    ] {
+        news();
+        house.light_is(true, 50).await;
+        until(|| house.state("sea-sink") == State::Leak(Leak::Dry)).await;
+        house.radio.send(&format!("zwave/{topic}"), message);
+        until(|| house.state("sea-lamp").is_unknown()).await;
+        // What it heard a moment ago is no sign that it is back.
+        for name in ["sea lamp/level", "sea-sink/water"] {
+            let message = house.radio.wave_message(name);
+            house.radio.send(&format!("zwave/{name}"), &message);
+        }
+        unknown(topic).await;
+        // Zigbee2MQTT is still there.
+        assert_eq!(house.state("sea-plug"), State::Plug(Some(false)));
+    }
+    news();
+    house.light_is(true, 50).await;
+    // Nobody reaches the lamp, and that is said with a time that hasn't come yet.
+    let dead = json!({ "time": minutes_ago(-60), "status": "Dead" }).to_string();
+    house.radio.send("zwave/sea lamp/status", &dead);
+    until(|| house.state("sea-lamp").is_unknown()).await;
+    news();
+    house.light_is(true, 50).await;
+    for odd in ["", "50", r#"{"value":100}"#, r#"{"value":null}"#] {
+        house.radio.send("zwave/sea lamp/level", odd);
+        until(|| house.state("sea-lamp").is_unknown()).await;
+        news();
+        house.light_is(true, 50).await;
+    }
+    assert!(house.radio.orders().is_empty());
+}
+
+#[tokio::test]
+async fn water_that_z_wave_js_ui_remembers_is_told_once() {
+    let house = House::on_z_wave().await;
+    let mut warnings = house.hub.warn();
+    let hour_ago = Timestamp::now().as_millisecond() - 3_600_000;
+    let wet = json!({ "time": hour_ago, "value": 2 }).to_string();
+    for _ in 0..3 {
+        house.radio.send("zwave/sea-sink/water", &wet);
+        house.radio.send("zwave/driver/status", "false");
+    }
+    let news = timeout(Duration::from_secs(5), warnings.recv()).await;
+    assert_eq!(news.unwrap().unwrap().what, What::Water);
+    sleep(Duration::from_millis(100)).await;
+    assert!(warnings.try_recv().is_err());
+    assert!(house.state("sea-sink").is_unknown());
+}
+
+#[tokio::test]
 async fn an_order_to_a_broker_that_hangs_isnt_done_and_isnt_sent_again() {
     let house = House::ready().await;
     house.radio.mood(Mood::Stuck);
@@ -379,20 +596,19 @@ fn alone(broker: &PretendRadio, pace: Pace) -> (Radio, mpsc::Sender<Outgoing>) {
         address,
         user: "sea".into(),
         password_file: "/nowhere".into(),
-        zigbee2mqtt: "zigbee2mqtt".into(),
+        zigbee2mqtt: Some("zigbee2mqtt".into()),
+        zwave: None,
         devices: Vec::new(),
     };
     let radio = Radio {
+        programs: Program::all(&settings),
         settings,
         password: Password::made_up("made-up"),
         pace,
-        status_topic: "zigbee2mqtt/bridge/state".into(),
         things: Vec::new(),
         outgoing,
         sessions: 0,
-        session: None,
         told: None,
-        there: None,
     };
     (radio, out)
 }
@@ -418,15 +634,16 @@ async fn an_order_from_before_a_reconnect_or_too_late_doesnt_leave() {
     let address = radio.settings.address;
     let connect = Client::connect(address, "sea", &radio.password, FAST.answer_within);
     let mut client = connect.await.unwrap();
-    radio.begin();
-    let before = radio.session;
-    radio.begin();
+    radio.begin(0, None);
+    let before = radio.programs[0].session;
+    radio.begin(0, None);
+    let session = radio.programs[0].session;
     let (now, later) = (Instant::now(), Instant::now() + FAST.answer_within);
     for (session, by, leaves) in [
         (before, later, false),
         (None, later, false),
-        (radio.session, now, false),
-        (radio.session, later, true),
+        (session, now, false),
+        (session, later, true),
     ] {
         let (order, answer) = order(session, by);
         radio.send(&mut client, order).await.unwrap();
@@ -472,7 +689,7 @@ fn a_message_counts_from_when_the_device_was_heard() {
             ..heard::Said::default()
         };
         let passed = second * passed;
-        let result = heard.take(&said, start + passed, clock + passed);
+        let result = heard.take(&said, Speech::Zigbee, start + passed, clock + passed);
         (result, heard.on, heard.at())
     };
     // Something remembered is as old as it is.
@@ -490,8 +707,37 @@ fn a_message_counts_from_when_the_device_was_heard() {
         heard: Some(clock + second * 60),
         ..heard::Said::default()
     };
-    assert_eq!(ahead.take(&said, start, clock), Err(Trouble::Ahead));
+    assert_eq!(
+        ahead.take(&said, Speech::Zigbee, start, clock),
+        Err(Trouble::Ahead)
+    );
     assert_eq!(ahead.at(), None);
+}
+
+#[test]
+fn a_sensor_on_z_wave_says_it_in_numbers() {
+    let read = |kind, value: Value| {
+        let message = json!({ "time": 1, "value": value }).to_string();
+        zwave::read(kind, false, message.as_bytes()).and_then(|said| said.sensor)
+    };
+    for value in [json!(22), json!(5632), json!(5633), json!(true)] {
+        assert_eq!(read(Kind::Door, value), Some(State::Door(Door::Open)));
+    }
+    for value in [json!(23), json!(false)] {
+        assert_eq!(read(Kind::Door, value), Some(State::Door(Door::Closed)));
+    }
+    for value in [json!(1), json!(2), json!(true)] {
+        assert_eq!(read(Kind::Leak, value), Some(State::Leak(Leak::Wet)));
+    }
+    for value in [json!(0), json!(false)] {
+        assert_eq!(read(Kind::Leak, value), Some(State::Leak(Leak::Dry)));
+    }
+    for value in [json!(0), json!(24), json!("23"), json!(23.5), Value::Null] {
+        assert_eq!(read(Kind::Door, value), None);
+    }
+    for value in [json!(3), json!(254), json!("0"), Value::Null] {
+        assert_eq!(read(Kind::Leak, value), None);
+    }
 }
 
 #[test]

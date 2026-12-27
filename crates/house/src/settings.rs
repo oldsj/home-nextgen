@@ -87,19 +87,41 @@ pub(crate) struct Bond {
     pub light: Option<Arc<str>>,
 }
 
-/// The MQTT broker through which Zigbee2MQTT talks, and what it runs. See [`crate::radio`].
+/// The MQTT broker through which Zigbee2MQTT and Z-Wave JS UI talk, and what they run. See
+/// [`crate::radio`].
 pub(crate) struct Mqtt {
     pub address: SocketAddrV4,
     pub user: String,
     pub password_file: PathBuf,
     /// What every topic of Zigbee2MQTT starts with.
-    pub zigbee2mqtt: String,
+    pub zigbee2mqtt: Option<String>,
+    pub zwave: Option<ZWave>,
     pub devices: Vec<OnRadio>,
+}
+
+/// Z-Wave JS UI, as its own MQTT settings have it.
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ZWave {
+    /// What all its topics start with.
+    pub prefix: String,
+    pub name: String,
+}
+
+/// Which program runs a device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Speech {
+    /// Zigbee2MQTT.
+    Zigbee,
+    /// Z-Wave JS UI.
+    ZWave,
 }
 
 pub(crate) struct OnRadio {
     pub name: Arc<str>,
-    /// What Zigbee2MQTT calls it.
+    pub speech: Speech,
+    /// What Zigbee2MQTT calls it. On Z-Wave the name of the device and of its value, such as
+    /// `lantern-fish/level`.
     pub topic: String,
     /// When it said nothing for this long, it is unknown.
     pub max_age: Duration,
@@ -201,6 +223,7 @@ struct DeviceEntry {
     homekit_id: Option<u64>,
     dimmable: Option<bool>,
     zigbee: Option<String>,
+    zwave: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -209,7 +232,8 @@ struct MqttEntry {
     address: String,
     user: String,
     password_file: PathBuf,
-    zigbee2mqtt: String,
+    zigbee2mqtt: Option<String>,
+    zwave: Option<ZWave>,
 }
 
 #[derive(Deserialize)]
@@ -243,6 +267,45 @@ struct HomekitEntry {
     announce_on: Option<String>,
     state_file: PathBuf,
     setup_code_file: PathBuf,
+}
+
+impl MqttEntry {
+    /// Each program that runs a device has to be named, and no other.
+    fn check_programs(&self, devices: &[OnRadio]) -> Result<(), BadSettings> {
+        for (speech, setting, is_there) in [
+            (Speech::Zigbee, "zigbee", self.zigbee2mqtt.is_some()),
+            (Speech::ZWave, "zwave", self.zwave.is_some()),
+        ] {
+            if is_there != devices.iter().any(|device| device.speech == speech) {
+                return bad(format!(
+                    "mqtt: devices with `{setting}` and the program that runs them belong together"
+                ));
+            }
+        }
+        if (self.zigbee2mqtt.as_ref()).is_some_and(|base| !is_plain_topic(base)) {
+            return bad(
+                "mqtt: `zigbee2mqtt` is the `base_topic` of Zigbee2MQTT, such as \"zigbee2mqtt\"",
+            );
+        }
+        let Some(ZWave { prefix, name }) = &self.zwave else {
+            return Ok(());
+        };
+        // Z-Wave JS UI leaves everything else out of its name.
+        let plain = |letter: char| letter.is_ascii_alphanumeric() || ['-', '_'].contains(&letter);
+        let is_name = (1..=MAX_TOPIC).contains(&name.len()) && name.chars().all(plain);
+        if !is_plain_topic(prefix) || !is_name {
+            return bad(
+                "mqtt: `zwave` has the `prefix` and the `name` from the MQTT settings of Z-Wave JS UI",
+            );
+        }
+        // One program must not get the orders for the other.
+        let within = |one: &str, other: &str| format!("{one}/").starts_with(&format!("{other}/"));
+        let base = self.zigbee2mqtt.as_ref();
+        if base.is_some_and(|base| within(base, prefix) || within(prefix, base)) {
+            return bad("mqtt: Zigbee2MQTT and Z-Wave JS UI need topics that start differently");
+        }
+        Ok(())
+    }
 }
 
 impl HomekitEntry {
@@ -514,8 +577,12 @@ impl File {
         let mut seen = HashSet::new();
         let mut on_radio = Vec::new();
         for (entry, device) in self.devices.iter().zip(devices) {
-            let (name, Some(topic)) = (&entry.name, &entry.zigbee) else {
-                continue;
+            let name = &entry.name;
+            let (speech, topic) = match (&entry.zigbee, &entry.zwave) {
+                (None, None) => continue,
+                (Some(topic), None) => (Speech::Zigbee, topic),
+                (None, Some(topic)) => (Speech::ZWave, topic),
+                _ => return bad(format!("{name}: either `zigbee` or `zwave`")),
             };
             let max_age = match (&device.role, entry.dimmable) {
                 (
@@ -525,13 +592,13 @@ impl File {
                     None,
                 ) => {
                     // Apple Home has to know before the light can say so.
-                    return bad(format!("{name}: on Zigbee, say whether it is `dimmable`"));
+                    return bad(format!("{name}: on a radio, say whether it is `dimmable`"));
                 }
                 (Role::Ordinary { kind, max_age }, _) if *kind != Kind::Fan => *max_age,
                 (Role::Door { max_age }, _) => *max_age,
                 _ => {
                     return bad(format!(
-                        "{name}: only lights, plugs, doors and leak sensors on Zigbee"
+                        "{name}: only lights, plugs, doors and leak sensors on a radio"
                     ));
                 }
             };
@@ -541,23 +608,30 @@ impl File {
             if let Some(lock) = locks.find(|lock| lock.door.as_ref() == Some(name)) {
                 let lock = &lock.name;
                 return bad(format!(
-                    "{name}: {lock} depends on it, so it can't be on Zigbee yet"
+                    "{name}: {lock} depends on it, so it can't be on a radio yet"
                 ));
             }
             let mut bonds = self.bonds.iter().flat_map(|bond| [&bond.fan, &bond.light]);
             if bonds.any(|run| run.as_ref() == Some(name)) {
                 return bad(format!("{name}: a Bond runs it"));
             }
-            if !is_plain_topic(topic) {
+            if speech == Speech::Zigbee && !is_plain_name(topic) {
                 return bad(format!(
                     "{name}: `zigbee` is what Zigbee2MQTT calls the device, such as \"lantern-fish\""
                 ));
             }
-            if !seen.insert(topic) {
-                return bad(format!("{name}: another device has the same `zigbee`"));
+            if speech == Speech::ZWave && !is_zwave_value(topic) {
+                return bad(format!(
+                    "{name}: `zwave` is the name of the device and of its value in Z-Wave JS UI, such as \
+                     \"lantern-fish/level\""
+                ));
+            }
+            if !seen.insert((speech, topic)) {
+                return bad(format!("{name}: another device has the same topic"));
             }
             on_radio.push(OnRadio {
                 name: device.name.clone(),
+                speech,
                 topic: topic.clone(),
                 max_age,
             });
@@ -566,28 +640,25 @@ impl File {
             return if on_radio.is_empty() {
                 Ok(None)
             } else {
-                bad("a device has `zigbee`, and there is no [mqtt]")
+                bad("a device is on a radio, and there is no [mqtt]")
             };
         };
         if on_radio.is_empty() {
-            return bad("mqtt: no device has `zigbee`");
+            return bad("mqtt: no device has `zigbee` or `zwave`");
         }
+        entry.check_programs(&on_radio)?;
         let Some(address) = home_address(&entry.address, 1883) else {
             return bad("mqtt: `address` is a home network's IPv4 address, such as \"192.0.2.20\"");
         };
         if entry.user.is_empty() || entry.user.len() > MAX_TOPIC {
             return bad("mqtt: the broker needs a `user`");
         }
-        if !is_plain_topic(&entry.zigbee2mqtt) {
-            return bad(
-                "mqtt: `zigbee2mqtt` is the `base_topic` of Zigbee2MQTT, such as \"zigbee2mqtt\"",
-            );
-        }
         Ok(Some(Mqtt {
             address,
             user: entry.user.clone(),
             password_file: entry.password_file.clone(),
             zigbee2mqtt: entry.zigbee2mqtt.clone(),
+            zwave: entry.zwave.clone(),
             devices: on_radio,
         }))
     }
@@ -611,6 +682,8 @@ impl File {
                         "Bond"
                     } else if entry.zigbee.is_some() {
                         "Zigbee"
+                    } else if entry.zwave.is_some() {
+                        "Z-Wave"
                     } else {
                         "Pretend"
                     },
@@ -779,22 +852,42 @@ fn home_address(text: &str, usual_port: u16) -> Option<SocketAddrV4> {
     (at_home && address.port() != 0).then_some(address)
 }
 
-/// Whether this can only be the topic of one device, or what such topics start with. We send orders
-/// to it, with `/set` behind it.
-///
-/// Wildcards mean many devices. `bridge` is where Zigbee2MQTT itself takes orders, and what starts
-/// with `_` is where Z-Wave JS UI does: from there somebody can open a lock. With `set` or `get` in it,
-/// the order would be for another device.
+/// Whether this can be what the topics of a radio program start with.
 fn is_plain_topic(topic: &str) -> bool {
-    let plain = |part: &str| {
-        !part.is_empty()
-            && !part.starts_with(['_', '$'])
-            && !["bridge", "set", "get", "availability"].contains(&part)
-    };
-    topic.len() <= MAX_TOPIC
-        && !topic.contains(['+', '#'])
-        && !topic.contains(char::is_control)
-        && topic.split('/').all(plain)
+    topic.len() <= MAX_TOPIC && topic.split('/').all(is_plain_name)
+}
+
+/// Whether this can only be one device, or one value of it. We send orders to it, with `/set` behind
+/// it. The names are all that tells a lamp from everything else on that broker.
+///
+/// Wildcards mean many devices, and a `/` starts another name. `bridge` is where Zigbee2MQTT itself
+/// takes orders, wherever in a topic it stands, and what starts with `_` is where Z-Wave JS UI does:
+/// from there somebody can open a lock. With `set` or `get` in it, the order would be for another
+/// device. The rest is what the programs say about themselves.
+fn is_plain_name(name: &str) -> bool {
+    let theirs = [
+        "bridge",
+        "set",
+        "get",
+        "availability",
+        "status",
+        "lastActive",
+        "null",
+    ];
+    !name.is_empty()
+        && name.len() <= MAX_TOPIC
+        && !name.starts_with(['_', '$'])
+        && !name.starts_with("driver")
+        && !theirs.contains(&name)
+        && !name.contains(['/', '+', '#'])
+        && !name.contains(char::is_control)
+}
+
+/// What somebody called a device in Z-Wave JS UI, and what they called its value. Everything there that
+/// nobody chose has more parts.
+fn is_zwave_value(topic: &str) -> bool {
+    let named = |(device, value)| is_plain_name(device) && is_plain_name(value);
+    topic.split_once('/').is_some_and(named)
 }
 
 const fn minutes(minutes: u64) -> Duration {

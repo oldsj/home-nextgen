@@ -1,4 +1,5 @@
-//! Runs lights, plugs, door sensors and leak sensors on Zigbee, through Zigbee2MQTT and an MQTT broker.
+//! Runs lights, plugs, door sensors and leak sensors on Zigbee and Z-Wave, through Zigbee2MQTT, Z-Wave
+//! JS UI and an MQTT broker.
 //!
 //! One task has the connection to the broker and hears everything. What a sensor says goes to the hub
 //! from there. Each light and plug has a task of its own, see [`lamp`].
@@ -9,7 +10,9 @@ mod mqtt;
 #[cfg(test)]
 mod tests;
 mod zigbee;
+mod zwave;
 
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 use jiff::Timestamp;
@@ -19,12 +22,12 @@ use tokio::time::{Instant, sleep, sleep_until};
 
 use crate::hub::{Driver, Link, SendError};
 use crate::log;
-use crate::settings;
+use crate::settings::{self, Speech};
 use heard::{Heard, Session, Trouble};
 use lamp::Lamp;
 use mqtt::{Client, Event, Message, Problem};
 pub(crate) use mqtt::{Password, read_password};
-use zigbee::Topics;
+use zwave::Reach;
 
 /// How often to ask, and how long to wait.
 #[derive(Clone, Copy)]
@@ -59,6 +62,27 @@ const WAITING: usize = 256;
 /// Not everybody asks at once after a reconnect: each waits this much longer than the one before it.
 const APART: Duration = Duration::from_millis(50);
 
+/// The topics of one device.
+struct Topics {
+    /// Where the program says how it is.
+    state: String,
+    set: String,
+    /// `None`: it can't be asked.
+    ask: Option<String>,
+    /// Where the program says whether it reaches the device, if it does.
+    status: Option<String>,
+}
+
+impl Topics {
+    /// `None`: the settings don't have such a program.
+    fn new(settings: &settings::Mqtt, device: &settings::OnRadio) -> Option<Self> {
+        Some(match device.speech {
+            Speech::Zigbee => zigbee::topics(settings.zigbee2mqtt.as_ref()?, &device.topic),
+            Speech::ZWave => zwave::topics(settings.zwave.as_ref()?, &device.topic),
+        })
+    }
+}
+
 /// A message from a light or a plug to the radio program.
 struct Outgoing {
     /// It is only meant for this connection.
@@ -89,7 +113,6 @@ pub(crate) async fn run(
 ) {
     // One sender stays here, so it never closes.
     let (out, outgoing) = mpsc::channel(WAITING);
-    let base = &settings.zigbee2mqtt;
     let mut things = Vec::new();
     let mut turn = Duration::ZERO;
     for driver in drivers {
@@ -97,7 +120,10 @@ pub(crate) async fn run(
         let Some(device) = all.find(|device| *device.name == *driver.link.name()) else {
             continue;
         };
-        let topics = Topics::new(base, &device.topic);
+        let Some(topics) = Topics::new(&settings, device) else {
+            continue;
+        };
+        let speech = device.speech;
         let (heard, hears) = watch::channel(Heard::default());
         // The pretend world doesn't reach a real device: that end is dropped here.
         let Driver {
@@ -111,14 +137,18 @@ pub(crate) async fn run(
             link: link.clone(),
             kind,
             dimmable,
+            speech,
             topic: topics.state.clone(),
+            status_topic: topics.status.clone(),
             heard,
             told: None,
             told_old_water: false,
+            told_water: None,
         });
         if things.last().is_some_and(Thing::is_lamp) {
             let ends = (hears, out.clone());
             let light = (kind, dimmable);
+            let topics = (speech, topics);
             let mut lamp = Lamp::new(link, light, jobs, topics, device.max_age, pace, ends);
             lamp.turn = turn;
             turn += APART;
@@ -126,16 +156,14 @@ pub(crate) async fn run(
         }
     }
     let mut radio = Radio {
-        status_topic: zigbee::status_topic(base),
+        programs: Program::all(&settings),
         settings,
         password,
         pace,
         things,
         outgoing,
         sessions: 0,
-        session: None,
         told: None,
-        there: None,
     };
     loop {
         let problem = radio.connection().await;
@@ -155,19 +183,70 @@ async fn refuse(outgoing: &mut mpsc::Receiver<Outgoing>) {
     }
 }
 
+/// Zigbee2MQTT or Z-Wave JS UI.
+struct Program {
+    speech: Speech,
+    /// Where it says whether it is there, and what it said there last on this connection.
+    statuses: Vec<(String, Option<bool>)>,
+    session: Option<Session>,
+    /// What the log says about it, once it says something.
+    told: Option<bool>,
+}
+
+impl Program {
+    fn new(speech: Speech, topics: impl IntoIterator<Item = String>) -> Self {
+        Self {
+            speech,
+            statuses: topics.into_iter().map(|topic| (topic, None)).collect(),
+            session: None,
+            told: None,
+        }
+    }
+
+    /// The ones from the settings.
+    fn all(settings: &settings::Mqtt) -> Vec<Self> {
+        let zigbee = settings.zigbee2mqtt.as_ref();
+        let zigbee = zigbee.map(|base| Self::new(Speech::Zigbee, [zigbee::status_topic(base)]));
+        let zwave = settings.zwave.as_ref();
+        let zwave = zwave.map(|name| Self::new(Speech::ZWave, zwave::status_topics(name)));
+        zigbee.into_iter().chain(zwave).collect()
+    }
+
+    /// `None`: this isn't one of its topics. What makes no sense is no sign that it is there.
+    fn hear(&mut self, message: &Message) -> Option<bool> {
+        let mut statuses = self.statuses.iter_mut();
+        let (_, status) = statuses.find(|(topic, _)| *topic == message.topic)?;
+        let payload = message.payload.as_deref();
+        let said = payload.and_then(match self.speech {
+            Speech::Zigbee => zigbee::read_status,
+            Speech::ZWave => zwave::read_status,
+        });
+        *status = Some(said == Some(true));
+        let there = (self.statuses.iter()).all(|(_, there)| *there != Some(false));
+        if self.told != Some(there) {
+            let name = match self.speech {
+                Speech::Zigbee => "zigbee2mqtt",
+                Speech::ZWave => "zwave-js-ui",
+            };
+            let what = if there { "it is there" } else { "it is gone" };
+            log(format_args!("{name}: {what}"));
+            self.told = Some(there);
+        }
+        Some(said == Some(true))
+    }
+}
+
 struct Radio {
     settings: settings::Mqtt,
     password: Password,
     pace: Pace,
-    status_topic: String,
+    programs: Vec<Program>,
     things: Vec<Thing>,
     outgoing: mpsc::Receiver<Outgoing>,
     /// How many there were.
     sessions: u64,
-    session: Option<Session>,
-    /// What the log says about the broker, and about Zigbee2MQTT, once it says something.
+    /// What the log says about the broker, once it says something.
     told: Option<Result<(), Problem>>,
-    there: Option<bool>,
 }
 
 impl Radio {
@@ -188,10 +267,17 @@ impl Radio {
             Ok(client) => client,
             Err(problem) => return problem,
         };
-        self.begin();
-        let devices = self.things.iter().map(|thing| &*thing.topic);
-        let topics = devices.chain([&*self.status_topic]);
-        if let Err(problem) = client.listen(topics).await {
+        for program in 0..self.programs.len() {
+            self.begin(program, None);
+        }
+        let devices = self.things.iter();
+        let devices = devices.flat_map(|thing| [Some(&thing.topic), thing.status_topic.as_ref()]);
+        let programs = self.programs.iter().flat_map(|program| &program.statuses);
+        // A device can have two lights in it, and one status.
+        let topics: BTreeSet<&str> = (devices.flatten().map(|topic| &**topic))
+            .chain(programs.map(|(topic, _)| &**topic))
+            .collect();
+        if let Err(problem) = client.listen(topics.into_iter()).await {
             return problem;
         }
         loop {
@@ -224,7 +310,9 @@ impl Radio {
 
     async fn send(&self, client: &mut Client, message: Outgoing) -> Result<(), Problem> {
         let now = Instant::now();
-        if message.session != self.session || now >= message.by {
+        let mut programs = self.programs.iter();
+        let current = programs.any(|it| it.session.is_some() && it.session == message.session);
+        if !current || now >= message.by {
             message.answer(Err(SendError::Offline));
             return Ok(());
         }
@@ -240,55 +328,60 @@ impl Radio {
         sent
     }
 
-    /// From now on, only what is new counts.
-    fn begin(&mut self) {
+    /// From now on, only what this program newly says counts. `gone`: when it was said that it is gone,
+    /// if this isn't a new connection.
+    fn begin(&mut self, program: usize, gone: Option<Instant>) {
         self.sessions += 1;
-        self.session = Some(Session(self.sessions));
-        self.forget();
+        let session = Some(Session(self.sessions));
+        if let Some(program) = self.programs.get_mut(program) {
+            program.session = session;
+            if gone.is_none() {
+                for (_, there) in &mut program.statuses {
+                    *there = None;
+                }
+            }
+            forget(&mut self.things, program.speech, session, gone);
+        }
     }
 
     fn over(&mut self) {
-        self.session = None;
-        self.forget();
-    }
-
-    /// Nothing is known any more.
-    fn forget(&mut self) {
-        for thing in &mut self.things {
-            thing.heard.send_modify(|heard| {
-                heard.session = self.session;
-                heard.forget();
-            });
-            if !thing.is_lamp() {
-                thing.link.lost();
-            }
+        for program in &mut self.programs {
+            program.session = None;
+            forget(&mut self.things, program.speech, None, None);
         }
     }
 
     fn hear(&mut self, message: &Message) {
-        if message.topic == self.status_topic {
-            let payload = message.payload.as_deref();
-            // What makes no sense is no sign that it is there.
-            let there = payload.and_then(zigbee::read_status) == Some(true);
-            if self.there != Some(there) {
-                let what = if there { "it is there" } else { "it is gone" };
-                log(format_args!("zigbee2mqtt: {what}"));
-                self.there = Some(there);
-            }
-            if there {
-                for thing in &self.things {
+        let mut programs = self.programs.iter_mut().enumerate();
+        let status = programs.find_map(|(at, it)| Some((at, it.speech, it.hear(message)?)));
+        match status {
+            Some((_, speech, true)) => {
+                for thing in self.things.iter().filter(|thing| thing.speech == speech) {
                     thing.heard.send_modify(|heard| heard.starts += 1);
                 }
-            } else {
-                // Not the end of it. The broker can say this late, when it is long back. So we go on
-                // asking, and what a device says after this counts again.
-                self.begin();
             }
-            return;
+            // Not the end of it. The broker can say this late, when the program is long back. So we go on
+            // asking, and what a device says after this counts again.
+            Some((at, _, false)) => self.begin(at, Some(Instant::now())),
+            None => {
+                for thing in &mut self.things {
+                    if thing.topic == message.topic {
+                        thing.hear(message);
+                    } else if thing.status_topic.as_ref() == Some(&message.topic) {
+                        thing.hear_reach(message);
+                    }
+                }
+            }
         }
-        let mut things = self.things.iter_mut();
-        if let Some(thing) = things.find(|thing| thing.topic == message.topic) {
-            thing.hear(message);
+    }
+}
+
+/// Nothing is known any more about the devices of this program.
+fn forget(things: &mut [Thing], speech: Speech, session: Option<Session>, gone: Option<Instant>) {
+    for thing in things.iter_mut().filter(|thing| thing.speech == speech) {
+        thing.heard.send_modify(|heard| heard.begin(session, gone));
+        if !thing.is_lamp() {
+            thing.link.lost();
         }
     }
 }
@@ -298,13 +391,17 @@ struct Thing {
     link: Link,
     kind: Kind,
     dimmable: bool,
+    speech: Speech,
     topic: String,
+    status_topic: Option<String>,
     /// For a light or a plug, its own task listens to this.
     heard: watch::Sender<Heard>,
     /// What the log said last about its messages. `None`: nothing is wrong with them.
     told: Option<Trouble>,
     /// Somebody was told that this sensor was wet some time ago.
     told_old_water: bool,
+    /// The last "wet" that the hub got. A program that remembers it sends it again.
+    told_water: Option<Timestamp>,
 }
 
 impl Thing {
@@ -313,12 +410,29 @@ impl Thing {
         matches!(self.kind, Kind::Light | Kind::Plug)
     }
 
+    /// The program says whether it reaches the device.
+    fn hear_reach(&self, message: &Message) {
+        // A message that was too long makes no sense either.
+        let payload = message.payload.as_deref().unwrap_or_default();
+        if let Reach::Dead(when) = zwave::read_reach(payload) {
+            self.heard
+                .send_modify(|heard| heard.died(when, Timestamp::now()));
+            if !self.is_lamp() && self.heard.borrow().sensor.is_none() {
+                self.link.lost();
+            }
+        }
+    }
+
     fn hear(&mut self, message: &Message) {
+        let read = match self.speech {
+            Speech::Zigbee => zigbee::read,
+            Speech::ZWave => zwave::read,
+        };
         let payload = message.payload.as_deref();
-        let said = payload.and_then(|it| zigbee::read(self.kind, self.dimmable, it));
+        let said = payload.and_then(|it| read(self.kind, self.dimmable, it));
         let wet = said.as_ref().and_then(|said| said.sensor) == Some(State::Leak(Leak::Wet));
-        if message.retained {
-            // The broker kept it, for nobody knows how long.
+        if message.retained && self.speech == Speech::Zigbee {
+            // The broker kept it. For Z-Wave, the value's own time says how old it is.
             if wet {
                 self.was_wet();
             }
@@ -327,12 +441,13 @@ impl Thing {
         let (now, clock) = (Instant::now(), Timestamp::now());
         let mut result = Err(Trouble::Odd);
         self.heard.send_modify(|heard| match &said {
-            Some(said) => result = heard.take(said, now, clock),
+            Some(said) => result = heard.take(said, self.speech, now, clock),
             None => heard.forget(),
         });
         if self.told != result.err() {
             self.told = result.err();
             if let Err(trouble) = result {
+                let trouble = trouble.with(self.speech);
                 log(format_args!("{}: {trouble}", self.link.name()));
             }
         }
@@ -341,12 +456,14 @@ impl Thing {
         }
         let known = {
             let heard = self.heard.borrow();
-            heard.sensor.zip(heard.at())
+            heard.sensor.zip(heard.at()).zip(heard.stamp())
         };
         match known {
+            Some((_, stamp)) if wet && self.told_water == Some(stamp) => {}
             // The hub knows what to do with an old one.
-            Some((state, at)) => {
+            Some(((state, at), stamp)) => {
                 self.told_old_water = false;
+                self.told_water = (state == State::Leak(Leak::Wet)).then_some(stamp);
                 self.link.report_at(state, Some(at));
             }
             None => {

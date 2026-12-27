@@ -1,7 +1,7 @@
 //! What is known about one device, and since when.
 //!
 //! A radio program sends what it remembers in the same way as what it just heard. So a message
-//! counts from the time at which the program last heard the device, which it has to say itself.
+//! counts from the time at which the program heard it from the device, which it has to say itself.
 
 use std::fmt;
 use std::time::Duration;
@@ -10,8 +10,10 @@ use jiff::Timestamp;
 use rules::{Level, State};
 use tokio::time::Instant;
 
+use crate::settings::Speech;
+
 /// Two clocks are never quite the same.
-const CLOCKS_DIFFER: Duration = Duration::from_secs(5);
+pub(super) const CLOCKS_DIFFER: Duration = Duration::from_secs(5);
 
 /// One message about a device, in our words. What it doesn't say is `None`.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -21,7 +23,8 @@ pub(super) struct Said {
     pub brightness: Option<Level>,
     /// Only for a sensor.
     pub sensor: Option<State>,
-    /// When the radio program last heard the device, by its own clock.
+    /// When the radio program heard this from the device, by its own clock. Zigbee2MQTT can only say
+    /// when it last heard anything at all from it.
     pub heard: Option<Timestamp>,
 }
 
@@ -35,15 +38,19 @@ pub(super) enum Trouble {
     Ahead,
 }
 
-impl fmt::Display for Trouble {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Odd => "what Zigbee2MQTT says about it makes no sense",
-            Self::NoTime => {
-                "Zigbee2MQTT doesn't say when it heard it. It needs `last_seen`, see docs/design.md"
-            }
-            Self::Ahead => "the clock of Zigbee2MQTT is ahead of ours",
-        })
+impl Trouble {
+    pub fn with(self, speech: Speech) -> impl fmt::Display {
+        let (program, setting) = match speech {
+            Speech::Zigbee => ("Zigbee2MQTT", "`last_seen`"),
+            Speech::ZWave => ("Z-Wave JS UI", "the payload type \"JSON Time-Value\""),
+        };
+        match self {
+            Self::Odd => format!("what {program} says about it makes no sense"),
+            Self::NoTime => format!(
+                "{program} doesn't say when it heard it. It needs {setting}, see docs/design.md"
+            ),
+            Self::Ahead => format!("the clock of {program} is ahead of ours"),
+        }
     }
 }
 
@@ -57,6 +64,11 @@ pub(super) struct Heard {
     pub session: Option<Session>,
     /// How often the radio program said that it is there. Then it is worth asking again.
     pub starts: u64,
+    /// When it was said on this connection that the program is gone. What was true before that is no
+    /// sign that it is back.
+    pub gone: Option<Instant>,
+    /// When the program couldn't reach the device, by the program's clock.
+    dead: Option<Timestamp>,
     pub on: Option<bool>,
     pub brightness: Option<Level>,
     pub sensor: Option<State>,
@@ -74,13 +86,43 @@ struct Last {
 }
 
 impl Heard {
+    /// The connection to the program is a new one, or the program was said to be gone.
+    pub fn begin(&mut self, session: Option<Session>, gone: Option<Instant>) {
+        *self = Self {
+            session,
+            gone,
+            starts: self.starts,
+            ..Self::default()
+        };
+    }
+
     /// Nothing is known any more. From now on only something new counts.
     pub fn forget(&mut self) {
         *self = Self {
             session: self.session,
             starts: self.starts,
+            gone: self.gone,
+            dead: self.dead,
             ..Self::default()
         };
+    }
+
+    /// The program can't reach the device. Only what it hears after that counts.
+    pub fn died(&mut self, when: Option<Timestamp>, clock: Timestamp) {
+        // With a time from the future, nothing would count until then.
+        let when = when.filter(|when| {
+            when.duration_since(clock).unsigned_abs() <= CLOCKS_DIFFER || *when < clock
+        });
+        if when.is_none() || when >= self.stamp() {
+            self.forget();
+            self.dead = when.or(self.dead);
+        }
+    }
+
+    /// Whether the device spoke within `max_age`, and since the program was gone.
+    pub fn is_there(&self, max_age: Duration) -> bool {
+        let at = self.at().filter(|at| Some(*at) >= self.gone);
+        at.is_some_and(|at| at.elapsed() < max_age)
     }
 
     /// When the device was last heard, by the program's clock.
@@ -94,16 +136,24 @@ impl Heard {
     }
 
     /// Takes one message in. `now` and `clock` are the same moment.
-    pub fn take(&mut self, said: &Said, now: Instant, clock: Timestamp) -> Result<(), Trouble> {
+    pub fn take(
+        &mut self,
+        said: &Said,
+        speech: Speech,
+        now: Instant,
+        clock: Timestamp,
+    ) -> Result<(), Trouble> {
         let Some(stamp) = said.heard else {
             self.forget();
             return Err(Trouble::NoTime);
         };
-        if self.last.is_some_and(|last| stamp < last.stamp) {
+        if self.last.is_some_and(|last| stamp < last.stamp) || Some(stamp) <= self.dead {
             // Remembered from before what we know already.
             return Ok(());
         }
-        let by_order = self.last.and_then(|last| {
+        // Not for Z-Wave JS UI: without a broker it collects what it hears, and sends it all later.
+        let in_order = speech == Speech::Zigbee;
+        let by_order = self.last.filter(|_| in_order).and_then(|last| {
             if stamp > last.stamp {
                 // Heard again since that message, so not before it. That is true whatever the clocks
                 // say.
@@ -113,6 +163,11 @@ impl Heard {
             }
         });
         let at = by_clock(stamp, now, clock).max(by_order);
+        if at.is_none() && !in_order {
+            // Its clock may be set right, and then this mustn't be the newest any more.
+            self.forget();
+            return Err(Trouble::Ahead);
+        }
         self.last = Some(Last {
             stamp,
             at,

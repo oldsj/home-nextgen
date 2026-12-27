@@ -7,6 +7,7 @@ use jiff::Timestamp;
 use rules::{Door, Kind, Leak, Level, State};
 use serde_json::{Map, Value, json};
 
+use super::Topics;
 use super::heard::Said;
 
 /// A light's brightest.
@@ -27,21 +28,13 @@ pub(super) fn read_status(payload: &[u8]) -> Option<bool> {
     }
 }
 
-/// The topics of one device.
-pub(super) struct Topics {
-    pub state: String,
-    pub set: String,
-    pub ask: String,
-}
-
-impl Topics {
-    pub fn new(base: &str, device: &str) -> Self {
-        let state = format!("{base}/{device}");
-        Self {
-            set: format!("{state}/set"),
-            ask: format!("{state}/get"),
-            state,
-        }
+pub(super) fn topics(base: &str, device: &str) -> Topics {
+    let state = format!("{base}/{device}");
+    Topics {
+        set: format!("{state}/set"),
+        ask: Some(format!("{state}/get")),
+        status: None,
+        state,
     }
 }
 

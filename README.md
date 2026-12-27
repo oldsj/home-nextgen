@@ -2,7 +2,7 @@
 
 A small home automation service in Rust: lights, fans, plugs and a door lock, the few rules they follow, Apple Home, and short warnings on a phone. "home-nextgen" is a working title.
 
-**It is an experiment, and there is nothing to install.** The made-up house has only pretend devices. The drivers for real ones, for ceiling fans on a Bond and for lights, plugs and sensors on Zigbee, have only met pretend ones so far. Don't connect it to a real lock.
+**It is an experiment, and there is nothing to install.** The made-up house has only pretend devices. The drivers for real ones, for ceiling fans on a Bond and for lights, plugs and sensors on Zigbee and Z-Wave, have only met pretend ones so far. Don't connect it to a real lock.
 
 | Folder | What it holds |
 |---|---|

@@ -8,11 +8,12 @@ use rules::{Kind, Level, Light, Setting, State};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{Instant, sleep_until, timeout_at};
 
-use super::heard::{Heard, Session, near};
-use super::zigbee::{self, Question, Topics};
-use super::{Outgoing, Pace};
+use super::heard::{CLOCKS_DIFFER, Heard, Session, near};
+use super::zigbee::Question;
+use super::{Outgoing, Pace, Topics, zigbee, zwave};
 use crate::asked::Asked;
 use crate::hub::{Job, Link, Order, SendError};
+use crate::settings::Speech;
 
 /// What an order wants. `on` is `None` for a brightness alone, which never turns a light on.
 #[derive(Clone, Copy)]
@@ -27,7 +28,7 @@ enum Answer {
     Agrees,
     Differs,
     Silent,
-    /// The connection is over.
+    /// The connection is over, or nothing is known about the device any more.
     Gone,
 }
 
@@ -35,7 +36,10 @@ pub(super) struct Lamp {
     link: Link,
     kind: Kind,
     dimmable: bool,
+    speech: Speech,
     topics: Topics,
+    /// When it said nothing for this long, it isn't there.
+    max_age: Duration,
     jobs: mpsc::Receiver<Job>,
     heard: watch::Receiver<Heard>,
     out: mpsc::Sender<Outgoing>,
@@ -43,6 +47,8 @@ pub(super) struct Lamp {
     /// How often to ask, once it answers.
     look_every: Duration,
     asked: Asked,
+    /// How bright it was when it was on the last time.
+    last_on: Option<Level>,
     session: Option<Session>,
     starts: u64,
     /// What it was the last time. Something new may be only what the radio program assumes.
@@ -61,7 +67,7 @@ impl Lamp {
         link: Link,
         (kind, dimmable): (Kind, bool),
         jobs: mpsc::Receiver<Job>,
-        topics: Topics,
+        (speech, topics): (Speech, Topics),
         max_age: Duration,
         pace: Pace,
         (heard, out): (watch::Receiver<Heard>, mpsc::Sender<Outgoing>),
@@ -71,13 +77,16 @@ impl Lamp {
             link,
             kind,
             dimmable: dimmable && kind == Kind::Light,
+            speech,
             topics,
+            max_age,
             jobs,
             heard,
             out,
             pace,
             look_every: pace.look_every.min(max_age / 4),
             asked: Asked::default(),
+            last_on: None,
             session: None,
             starts: 0,
             was: None,
@@ -95,9 +104,16 @@ impl Lamp {
                 biased;
                 Some(job) = self.jobs.recv() => self.work(job).await,
                 Ok(()) = self.heard.changed() => self.pass_on(),
-                () = sleep_until(self.due), if self.session.is_some() => self.look(),
+                () = sleep_until(self.due), if self.session.is_some() && self.can_be_asked() => {
+                    self.look();
+                }
             }
         }
+    }
+
+    /// If not, the radio program does that by itself.
+    const fn can_be_asked(&self) -> bool {
+        self.topics.ask.is_some()
     }
 
     /// Asks how it is. The answer comes whenever it comes.
@@ -134,7 +150,10 @@ impl Lamp {
             self.starts = heard.starts;
             self.look_soon();
         }
-        let brightness = heard.brightness.filter(|_| self.dimmable);
+        let mut brightness = heard.brightness.filter(|_| self.dimmable);
+        if self.dimmable && self.speech == Speech::ZWave && heard.on == Some(false) {
+            brightness = Some(self.next_brightness());
+        }
         let (Some(on), Some(at)) = (heard.on, heard.at()) else {
             if self.was.is_some() {
                 self.lose();
@@ -149,6 +168,9 @@ impl Lamp {
         let state = if self.kind == Kind::Light {
             let shown =
                 brightness.map(|real| (self.asked).shown(on, real, |level| near(level, real)));
+            if on {
+                self.last_on = shown.or(self.last_on);
+            }
             State::Light(Some(Light {
                 on,
                 brightness: shown,
@@ -170,6 +192,13 @@ impl Lamp {
             self.due = self.due.min(soon);
         }
         self.was = Some(is);
+    }
+
+    /// How bright a Z-Wave dimmer that is off comes on from here. It doesn't tell how bright it was, and
+    /// an order has to say something. A light that wasn't on yet since we started comes on fully.
+    fn next_brightness(&self) -> Level {
+        const FULL: Level = Level::new(100).unwrap();
+        self.asked.waiting().or(self.last_on).unwrap_or(FULL)
     }
 
     async fn work(&mut self, job: Job) {
@@ -217,12 +246,14 @@ impl Lamp {
         leave_by: Instant,
         until: Instant,
     ) -> Result<(), SendError> {
-        // A device that never said whether it is on isn't there, or isn't a light or a plug. A wrong
+        // A device that didn't say whether it is on isn't there, or isn't a light or a plug. A wrong
         // name in the settings could be anything.
         let heard = self.heard.borrow_and_update().clone();
-        if heard.on.is_none() || heard.session != self.session {
+        let is_there = heard.on.is_some() && heard.is_there(self.max_age);
+        if !is_there || heard.session != self.session {
             return Err(SendError::Offline);
         }
+        let stamp = heard.stamp();
         match wish.on {
             None if wish.brightness.is_none() => return Ok(()),
             // Asked last, because somebody may just have turned it off.
@@ -230,12 +261,20 @@ impl Lamp {
                 self.asked.wait(wish.brightness);
                 return Ok(());
             }
+            Some(true) if self.dimmable && self.speech == Speech::ZWave => {
+                let level = wish.brightness.unwrap_or_else(|| self.next_brightness());
+                wish.brightness = Some(level);
+            }
             Some(true) => wish.brightness = wish.brightness.or(self.asked.waiting()),
             _ => {}
         }
         // Off is off, whatever the brightness.
         let sent = wish.brightness.filter(|_| wish.on != Some(false));
-        self.send(zigbee::order(wish.on, sent), leave_by).await?;
+        let order = match self.speech {
+            Speech::Zigbee => zigbee::order(wish.on, sent),
+            Speech::ZWave => zwave::order(self.dimmable, wish.on.unwrap_or(true), sent),
+        };
+        self.send(order, leave_by).await?;
         match (sent, wish.brightness) {
             (Some(level), _) => self.asked.done(level),
             (None, level) => self.asked.wait(level),
@@ -244,7 +283,12 @@ impl Lamp {
             on: wish.on,
             brightness: sent,
         };
-        self.confirm(wish, until).await
+        let until = until.min(Instant::now() + self.pace.confirm_within);
+        if self.can_be_asked() {
+            self.confirm(wish, until).await
+        } else {
+            self.wait_for(wish, stamp, until).await
+        }
     }
 
     /// Sends an order, once. Without an error it has left.
@@ -262,10 +306,13 @@ impl Lamp {
     }
 
     fn ask(&self, question: Question) {
+        let Some(topic) = self.topics.ask.clone() else {
+            return;
+        };
         // Not worth more than a try: it asks again.
         let _ = self.out.try_send(Outgoing {
             session: self.session,
-            topic: self.topics.ask.clone(),
+            topic,
             payload: zigbee::ask(question),
             by: Instant::now() + self.pace.first_look,
             sent: None,
@@ -283,7 +330,7 @@ impl Lamp {
         loop {
             {
                 let heard = self.heard.borrow_and_update();
-                if heard.session != self.session {
+                if heard.session != self.session || heard.stamp() < stamp {
                     return Answer::Gone;
                 }
                 if heard.stamp() > stamp {
@@ -301,8 +348,12 @@ impl Lamp {
         }
     }
 
-    /// Asks whether the light is on, before an order that depends on it.
+    /// Asks whether the light is on, before an order that depends on it. One that can't be asked was
+    /// heard not long ago.
     async fn is_on(&mut self, leave_by: Instant) -> Result<bool, SendError> {
+        if !self.can_be_asked() {
+            return self.heard.borrow().on.ok_or(SendError::Offline);
+        }
         let mut pause = self.pace.ask_again;
         loop {
             let stamp = self.heard.borrow().stamp();
@@ -319,19 +370,41 @@ impl Lamp {
         }
     }
 
+    /// Whether what is known is what an order wanted.
+    fn agrees(wish: Wish, heard: &Heard) -> bool {
+        let on = heard.on == Some(wish.on.unwrap_or(true));
+        on && (wish.brightness)
+            .is_none_or(|level| heard.brightness.is_some_and(|is| near(level, is)))
+    }
+
+    /// Waits until the device says that an order is done, when nobody can ask it. The radio program does
+    /// that after an order. It says how bright the light is on its way, or only the end.
+    async fn wait_for(
+        &mut self,
+        wish: Wish,
+        stamp: Option<Timestamp>,
+        until: Instant,
+    ) -> Result<(), SendError> {
+        // What was collected before the order says nothing about it, even when it comes after it.
+        let since = Instant::now().checked_sub(CLOCKS_DIFFER);
+        let wanted = |heard: &Heard| heard.at() >= since && Self::agrees(wish, heard);
+        match self.answer(stamp, until, wanted).await {
+            Answer::Agrees => return Ok(()),
+            Answer::Differs if self.heard.borrow().at() >= since => {}
+            // It may have worked, so what was known before isn't any more.
+            _ => self.lose(),
+        }
+        Err(SendError::NotConfirmed)
+    }
+
     /// Asks the device what came of an order.
     ///
     /// The radio program may say what an order should have done, without having heard it from the
     /// device. That looks like everything else that it says. So the first message that agrees is
     /// only the sign to ask, and what the device says after that question counts.
     async fn confirm(&mut self, wish: Wish, until: Instant) -> Result<(), SendError> {
-        let wanted = |heard: &Heard| {
-            let on = heard.on == Some(wish.on.unwrap_or(true));
-            on && (wish.brightness)
-                .is_none_or(|level| heard.brightness.is_some_and(|is| near(level, is)))
-        };
+        let wanted = |heard: &Heard| Self::agrees(wish, heard);
         let mut pause = self.pace.ask_again;
-        let until = until.min(Instant::now() + self.pace.confirm_within);
         let soon = until.min(Instant::now() + pause);
         let mut agreed = self.answer(None, soon, wanted).await == Answer::Agrees;
         // One at a time: the answer to the first still holds what is assumed about the second.

@@ -18,7 +18,7 @@ const SETTINGS: &str = r#"
 listen = "127.0.0.1:0"
 devices = [
     { name = "sea-lamp", kind = "light", dimmable = true, zigbee = "sea lamp" },
-    { name = "sea-plug", kind = "plug", zigbee = "hall/plug" },
+    { name = "sea-plug", kind = "plug", zigbee = "sea plug" },
     { name = "sea-window", kind = "door", silent_after_minutes = 60, zigbee = "sea-window" },
     { name = "sea-sink", kind = "leak", silent_after_minutes = 60, zigbee = "sea-sink" },
     { name = "sea-door", kind = "door", silent_after_minutes = 5 },
@@ -51,43 +51,49 @@ fn refuses_settings_that_make_no_sense_or_reach_too_far() {
     );
     changed("door = \"sea-door\"", "door = \"sea-window\"");
     // More than one device, or something that isn't one.
-    let topics = [
+    let names = [
         "+",
         "#",
         "hall/+",
         "hall/#",
+        "hall/plug",
         "$SYS",
         "$SYS/x",
         "",
         "/",
         "/hall",
         "hall/",
-        "hall//plug",
         "bridge",
         "bridge/request/restart",
         "bridge/state",
         "hall/bridge/x",
         "_CLIENTS",
-        "_CLIENTS/ZWAVE_GATEWAY-sea/api/writeValue",
+        "_CLIENTS/x",
+        "driver",
         "x/_CLIENTS/y",
         "bolt/set",
         "bolt/set/state",
         "bolt/get",
-        "sea-plug/availability",
-        "hall\\u0000plug",
-        "hall\\nplug",
+        "availability",
+        "a\\u0000b",
+        "a\\nb",
     ];
-    for topic in topics {
-        changed("zigbee = \"hall/plug\"", &format!("zigbee = \"{topic}\""));
+    for name in names {
+        changed("zigbee = \"sea plug\"", &format!("zigbee = \"{name}\""));
     }
-    for base in topics {
+    for base in names.into_iter().filter(|name| *name != "hall/plug") {
         let base = format!("zigbee2mqtt = \"{base}\"");
         changed("zigbee2mqtt = \"zigbee2mqtt\"", &base);
     }
-    changed("hall/plug", &"x".repeat(300));
-    changed("hall/plug", "sea lamp");
+    changed("sea plug", &"x".repeat(300));
+    changed("sea plug", "sea lamp");
     changed("kind = \"fan\"", "kind = \"fan\", zigbee = \"fan\"");
     changed("dimmable = true, ", "");
+    changed(
+        "zigbee = \"sea plug\"",
+        "zigbee = \"plug\", zwave = \"plug/on\"",
+    );
+    changed("zigbee = \"sea plug\"", "zwave = \"plug/on\"");
     changed("192.0.2.20", "8.8.8.8");
     changed("192.0.2.20", "sea-broker.local");
     changed("user = \"house\"", "user = \"\"");
@@ -98,6 +104,58 @@ fn refuses_settings_that_make_no_sense_or_reach_too_far() {
     changed("[mqtt]", "[warnings]");
     let none = SETTINGS.lines().filter(|line| !line.contains("zigbee ="));
     assert!(Settings::parse(&none.collect::<Vec<_>>().join("\n")).is_err());
+}
+
+#[test]
+fn refuses_what_isnt_one_value_of_one_device_on_z_wave() {
+    let settings = SETTINGS
+        .replace("zigbee = \"sea plug\"", "zwave = \"sea-plug/on\"")
+        .replace("zigbee = \"sea-sink\"", "zwave = \"sea-sink/water\"");
+    let settings = format!("{settings}zwave = {{ prefix = \"zwave\", name = \"sea\" }}\n");
+    assert!(Settings::parse(&settings).is_ok());
+    let changed = |from: &str, to: &str| {
+        let changed = settings.replacen(from, to, 1);
+        assert_ne!(changed, settings, "{from}");
+        assert!(Settings::parse(&changed).is_err(), "{to}");
+    };
+    for topic in [
+        "sea-plug",
+        "+/on",
+        "#",
+        "sea-plug/#",
+        "sea-plug/",
+        "/on",
+        "sea-plug/on/set",
+        "set/on",
+        "sea-plug/set",
+        "sea-bolt/98/0/targetMode",
+        "sea-bolt/door_lock/endpoint_0/targetMode",
+        "_CLIENTS/ZWAVE_GATEWAY-sea/api/writeValue",
+        "_CLIENTS/ZWAVE_GATEWAY-sea",
+        "driver/status",
+        "sea-plug/status",
+        "sea-plug/lastActive",
+        "null",
+        "$SYS/broker",
+        "sea-sink/water",
+    ] {
+        changed("sea-plug/on", topic);
+    }
+    for prefix in ["", "#", "_CLIENTS", "zigbee2mqtt", "zigbee2mqtt/x", "$SYS"] {
+        changed("prefix = \"zwave\"", &format!("prefix = \"{prefix}\""));
+    }
+    for name in ["", "+", "sea/api", "sea/#", "a b"] {
+        changed("name = \"sea\" }", &format!("name = \"{name}\" }}"));
+    }
+    changed(
+        "silent_after_minutes = 5 }",
+        "silent_after_minutes = 5, zwave = \"door/open\" }",
+    );
+    changed(
+        "door = \"sea-door\", silent_after_minutes = 5",
+        "door = \"sea-door\", silent_after_minutes = 5, zwave = \"bolt/mode\"",
+    );
+    changed("zwave = { prefix = \"zwave\", name = \"sea\" }", "");
 }
 
 #[tokio::test]
