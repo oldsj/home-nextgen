@@ -1083,3 +1083,103 @@ async fn a_quiet_sensor_is_told_once_however_often_its_last_word_is_sent_again()
     let back = (What::QuietSensor, true);
     assert_eq!(hour(None).await[..3], [back, quiet, back]);
 }
+
+/// A door on Z-Wave, as the hub sees it, with a clock that can be set.
+struct Set {
+    start: Instant,
+    clock: Timestamp,
+    heard: Heard,
+    hub: rules::lock::Latest<Door>,
+}
+
+impl Set {
+    const MINUTE: Duration = Duration::from_secs(60);
+
+    fn new() -> Self {
+        Self {
+            start: Instant::now(),
+            clock: Timestamp::now(),
+            heard: Heard::default(),
+            hub: rules::lock::Latest::new(Self::MINUTE * 60, Duration::ZERO),
+        }
+    }
+
+    /// The door says this so many minutes after the start, with a time that is `by_its_clock`
+    /// minutes after it. Our own clock is `back` minutes behind by then.
+    fn says(&mut self, door: Door, after: u32, by_its_clock: i64, back: u32) -> Door {
+        let passed = Self::MINUTE * after;
+        let said = heard::Said {
+            sensor: Some(State::Door(door)),
+            heard: Some(self.clock + jiff::SignedDuration::from_mins(by_its_clock)),
+            ..heard::Said::default()
+        };
+        let clock = self.clock + passed - Self::MINUTE * back;
+        let _ = (self.heard).take(&said, Speech::ZWave, self.start + passed, clock);
+        let state = self.heard.sensor.zip(self.heard.at());
+        if let Some((State::Door(value), at)) = state {
+            let at = at.duration_since(self.start);
+            self.hub.take(passed, rules::lock::Report { value, at });
+        } else {
+            self.hub.forget(passed);
+        }
+        self.hub.get(passed)
+    }
+}
+
+#[test]
+fn a_door_from_before_it_was_dead_isnt_closed_after_the_clocks_went_back() {
+    let mut set = Set::new();
+    assert_eq!(set.says(Door::Closed, 30, 30, 0), Door::Closed);
+    // Nobody reaches it any more, and then the clocks of both are set back by an hour.
+    let clock = set.clock + Set::MINUTE * 40;
+    set.heard.died(Some(clock), clock);
+    set.hub.forget(Set::MINUTE * 40);
+    set.hub.forget(Set::MINUTE * 41);
+    // The program sends what it remembers. By the new clock, that was a minute ago.
+    assert_eq!(set.says(Door::Closed, 91, 30, 60), Door::Unknown);
+    // The door itself is believed at once.
+    assert_eq!(set.says(Door::Open, 92, 32, 60), Door::Open);
+    assert_eq!(set.says(Door::Closed, 93, 33, 60), Door::Closed);
+}
+
+#[test]
+fn a_time_from_the_future_doesnt_count_until_then() {
+    let minute = Duration::from_secs(60);
+    let (start, clock) = (Instant::now(), Timestamp::now());
+    // The program's clock was ahead, or that of both, and is right again from the third minute on. In
+    // the last one, the device was dead in between.
+    for (speech, ours, dies) in [
+        (Speech::Zigbee, 0, false),
+        (Speech::Zigbee, 60, false),
+        (Speech::ZWave, 0, false),
+        (Speech::ZWave, 60, false),
+        (Speech::ZWave, 60, true),
+    ] {
+        let mut heard = Heard::default();
+        let mut unknown = Vec::new();
+        for at in 0..10 {
+            let wrong = at < 3;
+            let program = clock + minute * if wrong { at + 60 } else { at };
+            let clock = clock + minute * if wrong { at + ours } else { at };
+            let said = heard::Said {
+                on: Some(true),
+                heard: Some(program),
+                ..heard::Said::default()
+            };
+            let now = start + minute * at;
+            let _ = heard.take(&said, speech, now, clock);
+            if !wrong && !heard.at().is_some_and(|it| now - it < minute) {
+                unknown.push(at);
+            }
+            if dies && at == 2 {
+                heard.died(Some(clock), clock);
+            }
+        }
+        let first = if dies || (speech, ours) == (Speech::ZWave, 0) {
+            vec![]
+        } else {
+            vec![3]
+        };
+        assert_eq!(unknown, first, "{speech:?} {ours} {dies}");
+    }
+}

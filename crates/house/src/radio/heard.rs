@@ -36,7 +36,7 @@ pub(super) enum Trouble {
     NoTime,
     /// The program heard the device later than now.
     Ahead,
-    /// It says something else than before, and that it heard it earlier.
+    /// It heard it earlier than what it said before.
     Back,
 }
 
@@ -53,7 +53,7 @@ impl Trouble {
             ),
             Self::Ahead => format!("the clock of {program} is ahead of ours"),
             Self::Back => format!(
-                "{program} says something else than before, with an older time. Was its clock set back?"
+                "{program} says that it heard it earlier than what it said before. Was a clock set back?"
             ),
         }
     }
@@ -120,9 +120,7 @@ impl Heard {
     /// that it said before: its clock may have been set back.
     pub fn died(&mut self, when: Option<Timestamp>, clock: Timestamp) {
         // With a time from the future, nothing would count until then.
-        let when = when.filter(|when| {
-            when.duration_since(clock).unsigned_abs() <= CLOCKS_DIFFER || *when < clock
-        });
+        let when = when.filter(|when| !is_ahead(*when, clock));
         self.dead = self.dead.max(self.stamp()).max(when);
         self.forget();
     }
@@ -162,17 +160,30 @@ impl Heard {
             self.forget();
             return Err(Trouble::NoTime);
         };
-        if self.last.is_some_and(|last| stamp < last.stamp) {
+        if let Some(last) = self.last
+            && stamp < last.stamp
+        {
             // Remembered from before what we know already. Or it is new, and the program's clock was set
-            // back: nobody can tell.
-            if self.agrees(said) {
+            // back: nobody can tell. If it says the same, only a last time that is still to come shows
+            // that.
+            //
+            // This one isn't believed yet, but the next one can be. That is no way for an old "closed": a
+            // program remembers only the newest, and that is at least this one.
+            if self.agrees(said) && !is_ahead(last.stamp, clock) {
                 return Ok(());
             }
             self.forget();
             return Err(Trouble::Back);
         }
-        if Some(stamp) <= self.dead {
-            return Ok(());
+        if let Some(dead) = self.dead
+            && stamp <= dead
+        {
+            // From before it was dead. When that time is still to come, the clocks were set back. Then
+            // what the program remembers can look new, and only what was heard just now is new.
+            if !is_ahead(dead, clock) || !is_now(stamp, clock) {
+                return Ok(());
+            }
+            self.dead = None;
         }
         // Not for Z-Wave JS UI: without a broker it collects what it hears, and sends it all later.
         let in_order = speech == Speech::Zigbee;
@@ -206,11 +217,21 @@ impl Heard {
     }
 }
 
+/// As far as two clocks can tell.
+fn is_now(stamp: Timestamp, clock: Timestamp) -> bool {
+    stamp.duration_since(clock).unsigned_abs() <= CLOCKS_DIFFER
+}
+
+/// Nothing can have been heard then, so a clock was wrong or was set back.
+fn is_ahead(stamp: Timestamp, clock: Timestamp) -> bool {
+    stamp > clock && !is_now(stamp, clock)
+}
+
 fn by_clock(stamp: Timestamp, now: Instant, clock: Timestamp) -> Option<Instant> {
     let age = clock.duration_since(stamp);
     match Duration::try_from(age) {
         Ok(age) => now.checked_sub(age),
-        Err(_) => (age.unsigned_abs() <= CLOCKS_DIFFER).then_some(now),
+        Err(_) => is_now(stamp, clock).then_some(now),
     }
 }
 
