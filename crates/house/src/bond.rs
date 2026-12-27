@@ -263,7 +263,8 @@ impl Bond {
         if let Some(light) = &self.light {
             let known = switch(state, "light").and_then(|on| {
                 let brightness = if self.dimmable {
-                    let real = Level::new(number(state, "brightness")?)?;
+                    // A light can be at 0. Our least is 1, and 0 would make it unknown.
+                    let real = Level::new(number(state, "brightness")?.max(1))?;
                     Some(self.brightness.shown(on, real, |level| level == real))
                 } else {
                     None

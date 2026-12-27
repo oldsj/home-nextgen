@@ -244,7 +244,7 @@ impl PretendBond {
                 let mut world = self.world.lock().unwrap();
                 world.looks += 1;
                 let nonsense =
-                    json!({ "power": "maybe", "speed": 99, "light": 1, "brightness": 0 });
+                    json!({ "power": "maybe", "speed": 99, "light": 1, "brightness": 101 });
                 let state = world.state.clone();
                 let state = if mood == Mood::Nonsense {
                     nonsense

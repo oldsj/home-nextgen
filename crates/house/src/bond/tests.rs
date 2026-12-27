@@ -182,6 +182,20 @@ async fn a_light_shows_a_brightness_only_if_it_can_dim() {
 }
 
 #[tokio::test]
+async fn a_light_at_brightness_0_is_known() {
+    let house = House::ready(ONLY_PUSH).await;
+    let light = |on| {
+        let brightness = Level::new(1);
+        State::Light(Some(Light { on, brightness }))
+    };
+    house.bond.change("brightness", 0);
+    until(|| house.state("sea-lamp") == light(false)).await;
+    assert_eq!(house.light(Some(true), None).await, Ok(()));
+    assert_eq!(house.state("sea-lamp"), light(true));
+    assert_eq!(house.bond.orders(), ["TurnLightOn"]);
+}
+
+#[tokio::test]
 async fn nothing_is_known_while_a_bond_is_gone_silent_or_odd() {
     let house = House::ready(NO_PUSH_NEEDED).await;
     for mood in [Mood::Gone, Mood::Stuck, Mood::Refuses, Mood::Nonsense] {
