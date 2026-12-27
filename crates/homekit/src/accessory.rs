@@ -47,6 +47,7 @@ pub enum Kind {
     Outlet,
     Switch,
     ContactSensor,
+    LeakSensor,
     Lock {
         /// Only take a new target when it comes within the time its sender gave, so that a request that got
         /// stuck can't open the door later. Say `true` for a real lock: Apple's own example lock does, and
@@ -63,6 +64,9 @@ pub enum Property {
     Active,
     Speed,
     Contact,
+    Leak,
+    Working,
+    Fault,
     Lock,
     LockTarget,
 }
@@ -79,17 +83,31 @@ pub enum State {
     /// Percent.
     Speed(u8),
     Contact(Contact),
+    Leak(Leak),
+    /// A sensor that works. Apple's "Status Active": false when nobody hears from it. It can still be read
+    /// then, unlike what the sensor says.
+    Working(bool),
+    /// A sensor with a fault that may keep it from doing its job. Apple's "Status Fault".
+    Fault(bool),
     /// Where the bolt is.
     Lock(LockState),
     /// Where the bolt should go.
     LockTarget(LockTarget),
 }
 
-/// `HomeKit` has no word for "don't know" here. Answer [`Refusal::Unreachable`](crate::Refusal) instead.
+/// `HomeKit` has no word for "don't know" here. Answer [`Refusal::Unreachable`](crate::Refusal) instead, and
+/// tell it with [`State::Working`] and [`State::Fault`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Contact {
     Closed,
     Open,
+}
+
+/// The same goes for "don't know" here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Leak {
+    Dry,
+    Wet,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -115,6 +133,9 @@ impl State {
             Self::Active(_) => Property::Active,
             Self::Speed(_) => Property::Speed,
             Self::Contact(_) => Property::Contact,
+            Self::Leak(_) => Property::Leak,
+            Self::Working(_) => Property::Working,
+            Self::Fault(_) => Property::Fault,
             Self::Lock(_) => Property::Lock,
             Self::LockTarget(_) => Property::LockTarget,
         }
@@ -122,11 +143,11 @@ impl State {
 
     pub(crate) fn to_json(self) -> Value {
         match self {
-            Self::On(on) => on.into(),
+            Self::On(on) | Self::Working(on) => on.into(),
             Self::Brightness(percent) | Self::Speed(percent) => percent.min(100).into(),
-            Self::Active(active) => u8::from(active).into(),
-            Self::Contact(Contact::Closed) => 0.into(),
-            Self::Contact(Contact::Open) => 1.into(),
+            Self::Active(flag) | Self::Fault(flag) => u8::from(flag).into(),
+            Self::Contact(Contact::Closed) | Self::Leak(Leak::Dry) => 0.into(),
+            Self::Contact(Contact::Open) | Self::Leak(Leak::Wet) => 1.into(),
             Self::Lock(LockState::Unlocked) | Self::LockTarget(LockTarget::Unlocked) => 0.into(),
             Self::Lock(LockState::Locked) | Self::LockTarget(LockTarget::Locked) => 1.into(),
             Self::Lock(LockState::Jammed) => 2.into(),
@@ -161,7 +182,11 @@ impl State {
             Property::Speed => Self::Speed(percent()?),
             Property::LockTarget if flag()? => Self::LockTarget(LockTarget::Locked),
             Property::LockTarget => Self::LockTarget(LockTarget::Unlocked),
-            Property::Contact | Property::Lock => return None,
+            Property::Contact
+            | Property::Leak
+            | Property::Working
+            | Property::Fault
+            | Property::Lock => return None,
         })
     }
 }
@@ -366,6 +391,9 @@ fn service(kind: Kind) -> Service {
         source: Source::Live(property),
     };
     let on = |id| live(id, "25", "bool", None, CONTROL, Property::On);
+    // Whether a sensor can be believed. What it says is an error when nobody hears from it, but these aren't.
+    let working = |id| live(id, "75", "bool", None, SENSE, Property::Working);
+    let fault = |id| live(id, "77", "uint8", Some(1), SENSE, Property::Fault);
     let (id, kind, characteristics) = match kind {
         Kind::Light { dimmable } => {
             let brightness = live(12, "8", "int", Some(100), CONTROL, Property::Brightness);
@@ -405,7 +433,20 @@ fn service(kind: Kind) -> Service {
         Kind::ContactSensor => (
             50,
             "80",
-            vec![live(51, "6A", "uint8", Some(1), SENSE, Property::Contact)],
+            vec![
+                live(51, "6A", "uint8", Some(1), SENSE, Property::Contact),
+                working(52),
+                fault(53),
+            ],
+        ),
+        Kind::LeakSensor => (
+            70,
+            "83",
+            vec![
+                live(71, "70", "uint8", Some(1), SENSE, Property::Leak),
+                working(72),
+                fault(73),
+            ],
         ),
         Kind::Lock { timed } => {
             let perms = if timed { TIMED } else { CONTROL };

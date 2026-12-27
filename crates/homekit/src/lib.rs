@@ -64,7 +64,7 @@ use std::{
 use tokio::{net::TcpListener, task::JoinHandle};
 use zeroize::Zeroizing;
 
-pub use accessory::{Accessory, Contact, Info, Kind, LockState, LockTarget, Property, State};
+pub use accessory::{Accessory, Contact, Info, Kind, Leak, LockState, LockTarget, Property, State};
 pub use announce::{Announce, Announcement, announce_on, can_announce};
 
 use accessory::Database;

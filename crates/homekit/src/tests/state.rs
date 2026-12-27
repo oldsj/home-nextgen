@@ -179,6 +179,11 @@ fn ids_never_change() {
         info: info("Switch"),
         kind: crate::Kind::Switch,
     });
+    all.push(crate::Accessory {
+        id: 8,
+        info: info("Leak"),
+        kind: crate::Kind::LeakSensor,
+    });
     let list = Database::new(&info("Bridge"), &all)
         .unwrap()
         .to_json(|_| serde_json::Value::Null);
@@ -198,10 +203,11 @@ fn ids_never_change() {
         "1: {same} 8=A2 9=37\n\
          2: {same} 10=43 11=25 12=8\n\
          3: {same} 20=B7 21=B0 22=29\n\
-         4: {same} 50=80 51=6A\n\
+         4: {same} 50=80 51=6A 52=75 53=77\n\
          5: {same} 60=45 61=1D 62=1E\n\
          6: {same} 30=47 31=25 32=26\n\
-         7: {same} 40=49 41=25\n"
+         7: {same} 40=49 41=25\n\
+         8: {same} 70=83 71=70 72=75 73=77\n"
     );
     assert_eq!(ids, wanted);
 }

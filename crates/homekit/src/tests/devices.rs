@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use tokio::time::{sleep, timeout};
 
 use super::{CODE, DOOR, FAN, LIGHT, LOCK, Mood, Rig, controller::Person};
-use crate::{Contact, LockState, LockTarget, Property, Refusal, State, server::Limits};
+use crate::{Contact, Leak, LockState, LockTarget, Property, Refusal, State, server::Limits};
 
 const LIGHT_ON: (u64, u64) = (LIGHT, 11);
 const LOCK_TARGET: (u64, u64) = (LOCK, 62);
@@ -221,6 +221,10 @@ fn every_state_has_its_own_number() {
         (State::LockTarget(LockTarget::Locked), 1),
         (State::Contact(Contact::Closed), 0),
         (State::Contact(Contact::Open), 1),
+        (State::Leak(Leak::Dry), 0),
+        (State::Leak(Leak::Wet), 1),
+        (State::Fault(false), 0),
+        (State::Fault(true), 1),
     ];
     for (state, number) in numbers {
         assert_eq!(state.to_json(), json!(number), "{state:?}");

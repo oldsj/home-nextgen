@@ -132,12 +132,19 @@ class Check:
             "lock.target": (S.LOCK_MECHANISM, C.LOCK_MECHANISM_TARGET_STATE),
             "lock.current": (S.LOCK_MECHANISM, C.LOCK_MECHANISM_CURRENT_STATE),
         }
+        maybe = {
+            "contact.active": (S.CONTACT_SENSOR, C.STATUS_ACTIVE),
+            "contact.fault": (S.CONTACT_SENSOR, C.STATUS_FAULT),
+            "leak": (S.LEAK_SENSOR, C.LEAK_DETECTED),
+            "leak.active": (S.LEAK_SENSOR, C.STATUS_ACTIVE),
+            "leak.fault": (S.LEAK_SENSOR, C.STATUS_FAULT),
+        }
         kinds = set()
         for accessory in accessories:
             for service in accessory["services"]:
                 kinds.add(service["type"])
                 for char in service["characteristics"]:
-                    for name, pair in wanted.items():
+                    for name, pair in (wanted | maybe).items():
                         if (service["type"], char["type"]) == pair:
                             self.ids.setdefault(name, (accessory["aid"], char["iid"]))
                             if name == "lock.target":
@@ -151,7 +158,10 @@ class Check:
         got = {name: await self.value(name) for name in self.ids}
         expect(got["light.on"] in (0, 1, False, True), f"light.on is {got['light.on']!r}")
         expect(0 <= got["light.brightness"] <= 100, f"light.brightness is {got['light.brightness']!r}")
-        expect(got["contact"] in (0, 1), f"contact is {got['contact']!r}")
+        for sensor in ("contact", "leak"):  # not every server has these
+            expect(got.get(sensor, 0) in (0, 1), f"{sensor} is {got.get(sensor)!r}")
+            status = got.get(f"{sensor}.active", True), got.get(f"{sensor}.fault", 0)
+            expect(status == (True, 0), f"{sensor} answers, but its status is {status}")
         expect(got["lock.target"] in (0, 1), f"lock.target is {got['lock.target']!r}")
         expect(got["lock.current"] in (0, 1, 2, 3), f"lock.current is {got['lock.current']!r}")
 

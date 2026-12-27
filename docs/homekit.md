@@ -29,6 +29,7 @@ Memory is resident memory on 64-bit ARM Linux in a container (`experiments/homek
 - The cryptography comes from maintained crates (RustCrypto and dalek). The one part that is ours is SRP, the exchange that proves someone knows the setup code: about 100 lines on top of a big-number crate.
 - A lock takes only timed orders, so one that got stuck on its way can't open the door later.
 - What isn't known is an error for whoever asks, and Apple Home then says that the device doesn't respond.
+- A door or leak sensor that goes silent is also a change that we send: "Status Active" becomes false and "Status Fault" becomes 1. Both go back when it is heard again. What the sensor said before isn't repeated or changed, and asking for it is still an error. In Apple's words, the first says that an accessory "is active and is functioning without any errors", and the second that a fault "may be interfering with its intended functionality". That is from Apple's own [HomeKitADK](https://github.com/apple/HomeKitADK/blob/master/HAP/HAPCharacteristicTypes.h), which names the specification's sections.
 - The announcement on the network runs as a process of its own (`crates/house/src/announcer.rs`). It is the only part that listens to everybody before they have shown who they are. It knows nothing but what it announces, remembers nothing that it hears, goes behind the rules in the queue for the processor, and on Linux it gets 32 MB of memory at most. When it ends, it is started again, and the rules don't notice.
 - The announcement itself is ours too (`crates/homekit/src/announce.rs`), not a library: one bridge, always told in full. It goes out over IPv4 and IPv6, and whoever asks for a direct answer gets one. A home hub needs that on a network where Wi-Fi drops some of what is sent to everyone: without it the bridge can be paired, but then nothing responds.
 - Only its own computer can use it, unless the settings name a network (`announce_on`). Then it listens at the computer's address on that network, and announces itself there and nowhere else. The settings are refused when Apple Home would see anything but lights and fans there. The computer needs a fixed address: after a change the service has to be started again. The made-up house doesn't use this.
@@ -36,7 +37,8 @@ Memory is resident memory on 64-bit ARM Linux in a container (`experiments/homek
 Limits we know of:
 
 - The announcement doesn't check whether another device on the network has the same name. Give each bridge its own.
-- **Apple Home isn't told when a device goes silent, a door sensor included.** It shows the last state, such as "closed", until it asks again. The rules aren't fooled: for them the door is unknown.
+- **We don't know whether the Home app shows that a sensor went silent.** We send it, see above, but nobody has looked at it on an iPhone. The app may go on showing the last state, such as "closed" or "no leak", until it asks again. The rules aren't fooled: for them the door is unknown.
+- **Apple Home isn't told when a light, a fan or a plug goes silent.** HomeKit has no such status for them. It shows the last state until it asks again.
 - **Before the first pairing**, someone on the same network can keep the owner waiting, or use up the 100 tries at the setup code. Then nobody can pair until the owner resets it at the computer (`house forget-controllers`, as the user that the service runs as). They can't get in that way.
 - A flood of connections can't end the session of a controller that is paired. It costs some processor time and slows down connecting. From one computer it can't keep anybody from connecting either. All strangers together get at most 100 answers a second, which is what the 10 ms are for.
 - When the disk is full, removing a controller fails, with an error, and that controller keeps its access. When only the very last step of saving fails, there is an error too, but the controller is out. A power cut could then bring it back.
@@ -55,7 +57,7 @@ Before a real door or lock, all of these:
 1. A review of the pairing code by a person who knows cryptography.
 2. A test pairing with a real iPhone, the Home app and a home hub, with pretend devices only.
 3. A few weeks of lights or fans without surprises.
-4. A way to tell Apple Home that a door sensor or a lock has gone silent.
+4. Proof on a real iPhone that the Home app shows it when a door sensor or a lock has gone silent. We send both, but that alone doesn't say what a person sees.
 5. Pairing that is only open for a few minutes, when the owner asks for it.
 6. A removed controller loses its access at once, even when that can't be saved.
 7. HomeKit apart from the rules, so that trouble in one can't stop the other. The announcement already is. When HomeKit can't start, such as with a broken state file or no network, the rules already go on without it. A slow disk can still hold them up.

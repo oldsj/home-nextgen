@@ -353,6 +353,11 @@ int main(int argc, char **argv) {
     BOOL ok = YES;
     ok &= get(@"light on", @"43/25");
     ok &= get(@"door contact", @"80/6A");
+    if (known[@"80/75"]) ok &= get(@"door sensor works", @"80/75");
+    if (known[@"80/77"]) ok &= get(@"door sensor fault", @"80/77");
+    if (known[@"83/70"]) ok &= get(@"leak", @"83/70");
+    if (known[@"83/75"]) ok &= get(@"leak sensor works", @"83/75");
+    if (known[@"83/77"]) ok &= get(@"leak sensor fault", @"83/77");
     ok &= get(@"lock target", @"45/1E");
     ok &= set(@"light on", @"43/25", @YES, NO);
     if (known[@"43/8"]) ok &= set(@"light brightness", @"43/8", @42, NO);

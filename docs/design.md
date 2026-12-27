@@ -105,7 +105,7 @@ Each caller has its own key and its own list: read, control, lock, unlock. Nothi
 
 We speak HomeKit's own protocol, with our own small server in Rust. [homekit.md](homekit.md) has the comparison, the numbers and what isn't proven yet.
 
-Apple Home has no word for a door that nobody hears from. Whoever asks gets an error, but nothing can be sent to who only listens, so there the last known state stays until it asks again. For the bolt there is a word, and it is sent.
+Apple Home has no word for a door that nobody hears from. Whoever asks gets an error. Who only listens is told that the sensor doesn't work, and the same goes for a leak sensor. Whether the Home app shows that, we don't know yet: it may keep showing the last known state until it asks again. For the bolt there is a word, and it is sent.
 
 ## The cloud: only warnings
 
@@ -141,4 +141,4 @@ What the lock still needs:
 - **Door reports that are new, and come when they are needed.** An old "open" that keeps coming back would hold auto-lock off for good, without an alert. And after a sleep, or a clock that was set, the hub has to be able to ask: until the sensor speaks again, the door is unknown, and a person can lock it while it is open.
 - **Two door reports with the same time.** The last to arrive wins, so "closed" can beat an "open" that is really newer. A driver that passes on a device's own rough times would need "open" to win.
 - **An alert when the bolt goes out while the door opens.** The person who gave the order hears about it, but nobody else does.
-- **A silent door sensor in Apple Home**, and HomeKit apart from the rules. See [homekit.md](homekit.md).
+- **A silent door sensor that people can see in Apple Home**, and HomeKit apart from the rules. See [homekit.md](homekit.md).
