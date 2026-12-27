@@ -635,13 +635,23 @@ impl Reader<'_> {
 mod tests {
     use super::*;
 
-    const LOOPBACK: &str = if cfg!(target_os = "linux") {
+    /// The tests use a network that leads nowhere. A Mac's loopback will do. Linux's can't tell everyone anything
+    /// over IPv6, so CI makes up a network card.
+    const MADE_UP: bool = option_env!("MADE_UP_NETWORK").is_some();
+    const HAS_IPV6: bool = MADE_UP || cfg!(target_os = "macos");
+    const NETWORK: &str = if MADE_UP {
+        "made-up0"
+    } else if cfg!(target_os = "linux") {
         "lo"
     } else {
         "lo0"
     };
-    /// The loopback of a Mac has the IPv6 address that this needs. On Linux, CI adds one.
-    const HAS_IPV6: bool = cfg!(target_os = "macos") || option_env!("IPV6_ON_LOOPBACK").is_some();
+    const OWN: Ipv4Addr = if MADE_UP {
+        Ipv4Addr::new(192, 0, 2, 7)
+    } else {
+        Ipv4Addr::LOCALHOST
+    };
+
     const NOT: Asked = Asked {
         openly: false,
         directly: false,
@@ -658,7 +668,7 @@ mod tests {
     fn bridge(paired: bool) -> Announcement {
         Announcement {
             name: "Tide Cottage".into(),
-            address: Ipv4Addr::LOCALHOST.into(),
+            address: OWN.into(),
             port: 7118,
             device_id: "02:00:00:00:00:07".into(),
             config_number: 1,
@@ -745,7 +755,7 @@ mod tests {
 
     #[tokio::test]
     async fn only_the_network_it_is_on_gets_answers() {
-        let network = Network::find(LOOPBACK, Ipv4Addr::LOCALHOST.into()).unwrap();
+        let network = Network::find(NETWORK, OWN.into()).unwrap();
         let near = |voice: &Voice, from: &str| voice.is_near(from.parse().unwrap());
         let own = vec![([192, 0, 2, 7].into(), [255, 255, 255, 0].into())];
         let v4 = Voice::v4(&network, Near::V4(own), 0).unwrap();
@@ -771,26 +781,26 @@ mod tests {
     /// A cable that was out, or a network that got IPv6 late.
     #[tokio::test]
     async fn it_starts_again_when_the_network_is_back() {
-        let (here, elsewhere) = ([127, 0, 0, 1].into(), [192, 0, 2, 7].into());
+        let (here, elsewhere) = (OWN.into(), [192, 0, 2, 8].into());
         let mut voices = Voices::default();
-        assert!(voices.look(LOOPBACK, here, 0));
-        assert!(!voices.look(LOOPBACK, here, 0));
+        assert!(voices.look(NETWORK, here, 0));
+        assert!(!voices.look(NETWORK, here, 0));
         assert_eq!(voices.v6.is_some(), HAS_IPV6);
-        assert!(!voices.look(LOOPBACK, elsewhere, 0));
+        assert!(!voices.look(NETWORK, elsewhere, 0));
         assert_eq!(voices.all().count(), 0);
-        assert!(voices.look(LOOPBACK, here, 0));
+        assert!(voices.look(NETWORK, here, 0));
         assert_eq!(voices.v6.is_some(), HAS_IPV6);
         voices.v4 = None;
-        assert!(voices.look(LOOPBACK, here, 0));
+        assert!(voices.look(NETWORK, here, 0));
         assert!(voices.v4.is_some());
     }
 
     #[test]
     fn the_named_network_must_have_the_address() {
-        let on = |address: Ipv4Addr| can_announce(LOOPBACK, address.into());
-        assert!(on(Ipv4Addr::LOCALHOST).is_ok());
-        assert!(on(Ipv4Addr::new(192, 0, 2, 7)).is_err());
-        assert!(can_announce("no-such-network", Ipv4Addr::LOCALHOST.into()).is_err());
+        let on = |address: Ipv4Addr| can_announce(NETWORK, address.into());
+        assert!(on(OWN).is_ok());
+        assert!(on(Ipv4Addr::new(192, 0, 2, 8)).is_err());
+        assert!(can_announce("no-such-network", OWN.into()).is_err());
     }
 
     /// Over IPv4 and, where this computer has it, over IPv6: it says that it is here, tells of a change, answers
@@ -802,12 +812,12 @@ mod tests {
         let port = free.local_addr().unwrap().port();
         drop(free);
         let mut hubs = Voices::default();
-        hubs.look(LOOPBACK, Ipv4Addr::LOCALHOST.into(), port);
+        hubs.look(NETWORK, OWN.into(), port);
         let hubs: Vec<_> = [hubs.v4, hubs.v6].into_iter().flatten().collect();
         assert_eq!(hubs.len(), if HAS_IPV6 { 2 } else { 1 });
 
         let (say, latest) = watch::channel(Some(bridge(false)));
-        let running = tokio::spawn(run(LOOPBACK, port, latest));
+        let running = tokio::spawn(run(NETWORK, port, latest));
         let [new, paired] = [false, true].map(|it| Records::of(&bridge(it)).unwrap());
         assert_ne!(new.here, paired.here);
         for hub in &hubs {
@@ -820,8 +830,8 @@ mod tests {
 
         // A direct answer comes to this one's own address, and what is for everyone doesn't.
         let alone = socket(Domain::IPV4).unwrap();
-        alone.set_multicast_if_v4(&Ipv4Addr::LOCALHOST).unwrap();
-        let own = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        alone.set_multicast_if_v4(&OWN).unwrap();
+        let own = SocketAddr::from((OWN, port));
         alone.bind(&own.into()).unwrap();
         let alone = UdpSocket::from_std(alone.into()).unwrap();
         let ask = question(&["_hap", "_tcp", "local"], PTR, INTERNET | TOP_BIT);
