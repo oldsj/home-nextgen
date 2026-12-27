@@ -184,7 +184,11 @@ async fn a_light_does_what_it_is_told_and_keeps_the_number_that_was_asked_for() 
     // One question about each is enough when it answers in time.
     let before = house.radio.questions().len();
     assert_eq!(house.light(Some(true), Some(40)).await, Ok(()));
-    assert_eq!(house.radio.questions().len(), before + 2);
+    let mut asked = house.radio.questions().split_off(before);
+    // Its regular question is about both, and the plug has one too.
+    asked.retain(|it| it.starts_with("sea lamp") && !it.contains(','));
+    let once = [r#"sea lamp {"state":""}"#, r#"sea lamp {"brightness":""}"#];
+    assert_eq!(asked, once);
     let orders = [
         json!({ "state": "ON", "brightness": 102 }),
         json!({ "state": "OFF" }),
