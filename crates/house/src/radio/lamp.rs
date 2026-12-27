@@ -22,6 +22,26 @@ struct Wish {
     brightness: Option<Level>,
 }
 
+/// How it was right before an order.
+struct Before {
+    /// When the device was last heard. What was known then is no sign that the order worked.
+    stamp: Option<Timestamp>,
+    /// Right after an order, Zigbee2MQTT can say twice how the device is without having asked it: how
+    /// it was, and how it should be now. When both are what the order wants, nothing shows whether the
+    /// second is an answer. So up to this many messages aren't.
+    echoes: u64,
+}
+
+impl Before {
+    fn new(heard: &Heard, wish: Wish) -> Self {
+        let echoes = if Lamp::agrees(wish, heard) { 2 } else { 0 };
+        Self {
+            stamp: heard.stamp(),
+            echoes: heard.messages + echoes,
+        }
+    }
+}
+
 /// What came of a question.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Answer {
@@ -253,7 +273,6 @@ impl Lamp {
         if !is_there || heard.session != self.session {
             return Err(SendError::Offline);
         }
-        let stamp = heard.stamp();
         match wish.on {
             None if wish.brightness.is_none() => return Ok(()),
             // Asked last, because somebody may just have turned it off.
@@ -274,20 +293,22 @@ impl Lamp {
             Speech::Zigbee => zigbee::order(wish.on, sent),
             Speech::ZWave => zwave::order(self.dimmable, wish.on.unwrap_or(true), sent),
         };
-        self.send(order, leave_by).await?;
-        match (sent, wish.brightness) {
-            (Some(level), _) => self.asked.done(level),
-            (None, level) => self.asked.wait(level),
-        }
+        let level = wish.brightness;
         let wish = Wish {
             on: wish.on,
             brightness: sent,
         };
+        let before = Before::new(&self.heard.borrow(), wish);
+        self.send(order, leave_by).await?;
+        match (sent, level) {
+            (Some(level), _) => self.asked.done(level),
+            (None, level) => self.asked.wait(level),
+        }
         let until = until.min(Instant::now() + self.pace.confirm_within);
         if self.can_be_asked() {
-            self.confirm(wish, until).await
+            self.confirm(wish, before, until).await
         } else {
-            self.wait_for(wish, stamp, until).await
+            self.wait_for(wish, before.stamp, until).await
         }
     }
 
@@ -402,21 +423,33 @@ impl Lamp {
     /// The radio program may say what an order should have done, without having heard it from the
     /// device. That looks like everything else that it says. So the first message that agrees is
     /// only the sign to ask, and what the device says after that question counts.
-    async fn confirm(&mut self, wish: Wish, until: Instant) -> Result<(), SendError> {
+    async fn confirm(
+        &mut self,
+        wish: Wish,
+        before: Before,
+        until: Instant,
+    ) -> Result<(), SendError> {
         let wanted = |heard: &Heard| Self::agrees(wish, heard);
         let mut pause = self.pace.ask_again;
         let soon = until.min(Instant::now() + pause);
-        let mut agreed = self.answer(None, soon, wanted).await == Answer::Agrees;
+        let mut agreed = self.answer(before.stamp, soon, wanted).await == Answer::Agrees;
+        // Up to this many messages can be something else than an answer.
+        let mut others = self.heard.borrow().messages.max(before.echoes);
         // One at a time: the answer to the first still holds what is assumed about the second.
         let questions = if wish.brightness.is_some() {
             &[Question::On, Question::Brightness][..]
         } else {
             &[Question::On]
         };
+        let mut asked = 0;
         for &question in questions {
+            // The answers to the last question can come late, and they say nothing about this one.
+            others += std::mem::take(&mut asked);
+            let wanted = |heard: &Heard| heard.messages > others && wanted(heard);
             loop {
                 let stamp = self.heard.borrow().stamp();
                 self.ask(question);
+                asked += 1;
                 let soon = until.min(Instant::now() + pause);
                 let answer = self.answer(stamp, soon, wanted).await;
                 match answer {
@@ -424,7 +457,7 @@ impl Lamp {
                     Answer::Agrees => agreed = true,
                     Answer::Gone => return Err(SendError::NotConfirmed),
                     Answer::Differs | Answer::Silent if Instant::now() >= until => {
-                        if answer == Answer::Silent {
+                        if answer == Answer::Silent || self.heard.borrow().messages <= others {
                             // What was said last may be only assumed.
                             self.lose();
                         }

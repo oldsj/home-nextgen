@@ -971,6 +971,79 @@ async fn water_after_dry_is_always_told_and_water_from_before_only_once() {
     assert_eq!(count, 1);
 }
 
+/// The plug is off, and we believe that it is on.
+async fn believed_on(way: Way) -> House {
+    let house = House::ready().await;
+    house.radio.say("sea plug", json!({ "state": "ON" }));
+    until(|| house.state("sea-plug") == State::Plug(Some(true))).await;
+    // The questions of the driver itself are answered.
+    sleep(Duration::from_millis(150)).await;
+    let off = json!({ "state": "OFF" });
+    house.radio.change_quietly("sea plug", off);
+    house.radio.way("sea plug", way);
+    house
+}
+
+#[tokio::test]
+async fn an_order_for_what_is_believed_already_isnt_done_by_an_echo() {
+    // Zigbee2MQTT says once or twice how the plug should be, and the plug says nothing.
+    let echoes = async |after: &[u64]| {
+        let house = believed_on(Way::Deaf).await;
+        let (sent, ()) = tokio::join!(house.plug(true), async {
+            until(|| !house.radio.orders().is_empty()).await;
+            for &pause in after {
+                sleep(Duration::from_millis(pause)).await;
+                let echo = json!({ "state": "ON", "last_seen": millis() }).to_string();
+                house.radio.send("zigbee2mqtt/sea plug", &echo);
+            }
+        });
+        assert_eq!(sent, Err(SendError::NotConfirmed), "{after:?}");
+        assert!(house.state("sea-plug").is_unknown(), "{after:?}");
+    };
+    tokio::join!(echoes(&[60]), echoes(&[60, 60]), echoes(&[60, 2000]));
+
+    // When it does work, nobody waits for that.
+    let house = believed_on(Way::Fine).await;
+    assert_eq!(house.plug(true).await, Ok(()));
+    assert_eq!(house.state("sea-plug"), State::Plug(Some(true)));
+}
+
+#[tokio::test]
+async fn a_late_answer_about_the_state_says_nothing_about_the_brightness() {
+    let house = House::ready().await;
+    house.radio.way("sea lamp", Way::Deaf);
+    let before = house.radio.questions().len();
+    let assumed = || json!({ "state": "ON", "brightness": 229, "last_seen": millis() }).to_string();
+    let light = async {
+        until(|| !house.radio.orders().is_empty()).await;
+        sleep(Duration::from_millis(30)).await;
+        house.radio.send("zigbee2mqtt/sea lamp", &assumed());
+        // It takes 150 ms for each question about its state, and never says a brightness.
+        let mut seen = before;
+        loop {
+            let questions = house.radio.questions();
+            for question in questions.iter().skip(seen) {
+                if question.starts_with("sea lamp") && question.contains("state") {
+                    let radio = house.radio.clone();
+                    tokio::spawn(async move {
+                        sleep(Duration::from_millis(150)).await;
+                        let message =
+                            json!({ "state": "ON", "brightness": 229, "last_seen": millis() });
+                        radio.send("zigbee2mqtt/sea lamp", &message.to_string());
+                    });
+                }
+            }
+            seen = questions.len();
+            sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let sent = tokio::select! {
+        sent = house.light(Some(true), Some(90)) => sent,
+        () = light => unreachable!(),
+    };
+    assert_eq!(sent, Err(SendError::NotConfirmed));
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_quiet_sensor_is_told_once_however_often_its_last_word_is_sent_again() {
     let settings = r#"

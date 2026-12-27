@@ -78,6 +78,8 @@ pub(super) struct Heard {
     pub brightness: Option<Level>,
     pub sensor: Option<State>,
     last: Option<Last>,
+    /// How many messages were taken in, ever.
+    pub messages: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -97,6 +99,7 @@ impl Heard {
             session,
             gone,
             starts: self.starts,
+            messages: self.messages,
             ..Self::default()
         };
     }
@@ -108,6 +111,7 @@ impl Heard {
             starts: self.starts,
             gone: self.gone,
             dead: self.dead,
+            messages: self.messages,
             ..Self::default()
         };
     }
@@ -186,6 +190,7 @@ impl Heard {
             self.forget();
             return Err(Trouble::Ahead);
         }
+        self.messages += 1;
         self.last = Some(Last {
             stamp,
             at,
