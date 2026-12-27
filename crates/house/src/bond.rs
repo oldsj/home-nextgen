@@ -26,7 +26,8 @@ use client::{Client, Problem, Token};
 /// How often to ask, and how long to wait.
 #[derive(Clone, Copy)]
 pub(crate) struct Pace {
-    /// A push can get lost, so it also asks this often.
+    /// Some pushes get lost and some never come, so this is how late a tile can be after somebody
+    /// used the wall or Bond's own app.
     look_every: Duration,
     /// The same while something is wrong.
     try_again: Duration,
@@ -34,7 +35,7 @@ pub(crate) struct Pace {
 }
 
 pub(crate) const PACE: Pace = Pace {
-    look_every: Duration::from_secs(30),
+    look_every: Duration::from_secs(10),
     try_again: Duration::from_secs(5),
     answer_within: Duration::from_secs(4),
 };

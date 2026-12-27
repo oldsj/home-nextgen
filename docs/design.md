@@ -39,7 +39,7 @@ The driver (`crates/house/src/bond.rs`) speaks Bond's [Local API](https://docs-l
 
 **What is known.** The Bond's own answer to "how are you" is the only source of state.
 
-- We ask every 30 seconds, after every order, and when the Bond pushes a change (over UDP, which Bond calls beta). A push only makes us ask. So a lost one costs at most half a minute, and a forged one can't change what we believe.
+- We ask every 10 seconds, after every order, and when the Bond pushes a change (over UDP, which Bond calls beta). A push only makes us ask. So one that never comes costs at most ten seconds, and a forged one can't change what we believe.
 - When a Bond is silent for 4 seconds, can't be reached, or refuses the token, its fan and light are unknown, and we try again every 5 seconds. An answer that makes no sense, such as speed 9 of 6, is unknown too.
 - An order drops a question that is still open, so an answer from before the order can't undo what came of it.
 
