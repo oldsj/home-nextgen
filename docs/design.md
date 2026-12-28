@@ -216,7 +216,7 @@ Five things need a person, wherever they are. Each is one short text, sent throu
 | An "off" at a set time | It gave up on a fan, a light or a plug. Or nobody was there at that time, and a plug that a rule turns on is still on. The same text comes when a plug that heats again didn't turn off | "Gull fan may still be on. A rule couldn't turn it off." |
 | Screen time | [The app](#telling-a-screen-time-app-about-a-tv) hasn't taken the state of a TV for ten minutes | "Screen time may be wrong. The app doesn't hear from the house." |
 
-**No text says who is home.** So there is none about a door, none that says whether it is locked, and none when something is over, because then somebody was there. When a warning comes can still say a little: a bolt that jams was moving, and with the one about screen time, some TV went on or off or was heard again. It doesn't say which.
+**No text says who is home.** So there is none about a door, none that says whether it is locked, and none when something is over, because then somebody was there. When a warning comes can still say a little: a bolt that jams was moving, and with the one about screen time, some TV went on or off, went silent or was heard again. It doesn't say which.
 
 **A text stays until it is delivered.** After trouble it tries again every 30 seconds, the most urgent first. One about the lock, a quiet sensor or screen time is dropped when that is over before it went out. After it was delivered, the same text about the same device waits for ten minutes, later and not never. So a sensor that changes all the time gives a text every ten minutes at most, and it never holds up or pushes out one about something else. When the service takes a text but its answer gets lost, the text comes again. A restart forgets what was waiting: a wet sensor and a jam are noticed again, something that a rule couldn't turn off isn't, apart from a plug that a rule turns on. It also gives a quiet leak sensor its whole time again, as does a jump of the clock.
 
@@ -239,11 +239,11 @@ A screen-time app counts a child's minutes while a TV is on. `[screen_time]` in 
 - After a report arrived, the next one about the same TV waits for five seconds. So a TV that changes all the time sends a few, and always its last.
 - A call that got no answer in ten seconds may still arrive, and then after a newer one. So a minute after the newest arrived, it is sent once more. An "on" that arrives even later than that would stay the app's last word until the TV changes again.
 
-**"Not known" is never sent,** neither as "off" nor as anything else. For the minutes that means:
+**When nobody has known a TV for a minute, the app is told "off",** unless that was the last thing that arrived. A shorter gap sends nothing. For the minutes that means:
 
-- When a TV was on and then nobody hears from it, **the app goes on counting** until the state is known again. We can't tell a TV without power from one that is still on, and nobody gets a warning. So the app needs a limit of its own, or whatever learns the state has to know what silence means for that TV.
-- An "on" that hasn't arrived by then is dropped, because no minutes should start without knowing. An "off" still goes out: it was true, and without it the minutes would run on.
-- While this service is down, the app hears nothing. After the start it gets the state as soon as that is known.
+- A TV without power stops them after about a minute. A TV that is on but can't be heard gives a child some free minutes. That is the smaller mistake of the two.
+- An "on" that hasn't arrived when the state becomes unknown is dropped at once, because no minutes should start without knowing. An "off" still goes out.
+- While this service is down, the app hears nothing, and an "on" from before goes on counting. After the start it gets the state as soon as that is known, or "off" after a minute.
 
 **When nothing got through about a TV for ten minutes,** that is one [warning](#warnings-on-a-phone) for all TVs together. It is over when nothing waits any more.
 
@@ -270,7 +270,7 @@ Apple Home has no word for a door that nobody hears from. Whoever asks gets an e
 Lights and the lock never depend on it. These rules hold for whatever goes there:
 
 - The house only calls out. Nothing in the cloud can command the house, and no answer from it is ever read as an order.
-- Nothing that shows who is home or when. That includes the state of doors, lights and the lock, and their history. **There is one exception,** and only when the settings ask for it: [a screen-time app](#telling-a-screen-time-app-about-a-tv) hears when a TV goes on or off, and that does show when somebody is there. Whoever runs that app knows it.
+- Nothing that shows who is home or when. That includes the state of doors, lights and the lock, and their history. This rule stands. A [screen-time app](#telling-a-screen-time-app-about-a-tv) gets reports about a TV, which do show when somebody is there, only when the owner of the house has decided so, by putting it in the settings.
 
 Only [warnings](#warnings-on-a-phone), "still here" and those reports go out, and only when the settings say where. A status page or history isn't worth it: it would show when people are home.
 

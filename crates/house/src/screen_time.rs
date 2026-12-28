@@ -20,7 +20,7 @@ use tokio::time::{Instant, sleep, sleep_until};
 
 use crate::outside::{Address, Failing, Outside, Problem, Trouble, bearer};
 use crate::settings::{self, BadSettings};
-use crate::warnings::{News, Unread, What};
+use crate::warnings::{News, Unread, What, until};
 use crate::{log, secrets};
 
 /// How often a pretend TV looks into its file.
@@ -40,6 +40,8 @@ pub(crate) struct Pace {
     /// A call that got no answer may still arrive, after a newer one. So this long after the newest
     /// arrived, it is said once more.
     pub once_more: Duration,
+    /// A TV that nobody has known for this long counts as off, because the app would go on counting.
+    pub silent_after: Duration,
     pub stuck_after: Duration,
 }
 
@@ -50,6 +52,7 @@ pub(crate) const PACE: Pace = Pace {
     longest_pause: Duration::from_secs(30),
     refused_pause: Duration::from_secs(2 * 60),
     once_more: Duration::from_secs(60),
+    silent_after: Duration::from_secs(60),
     stuck_after: Duration::from_secs(10 * 60),
 };
 
@@ -110,10 +113,11 @@ pub(crate) struct Tv {
     more: Notify,
 }
 
-#[derive(Default)]
 struct Said {
     /// Whether it is on. `None`: not known.
     now: Option<bool>,
+    /// When that began.
+    since: Instant,
     waiting: Option<Report>,
     /// How many reports there were.
     count: u64,
@@ -137,7 +141,12 @@ impl Tv {
     pub fn new(name: Arc<str>) -> Self {
         Self {
             name,
-            said: Mutex::default(),
+            said: Mutex::new(Said {
+                now: None,
+                since: Instant::now(),
+                waiting: None,
+                count: 0,
+            }),
             more: Notify::new(),
         }
     }
@@ -150,6 +159,7 @@ impl Tv {
         if before == on {
             return;
         }
+        said.since = Instant::now();
         if before.is_none() || on.is_none() {
             let is = if on.is_some() { "is" } else { "isn't" };
             let more = if on.is_some() { "" } else { " any more" };
@@ -160,8 +170,8 @@ impl Tv {
         }
         match on {
             Some(on) => said.wait(on),
-            // Nobody knows any more whether it is on, so no minutes start now. But an "off" was true, and
-            // without it the app would go on counting.
+            // Nobody knows any more whether it is on, so no minutes start now. But an "off" was true. If
+            // the app still has an "on", `silent` ends that.
             None => said.waiting = said.waiting.filter(|report| !report.on),
         }
         self.more.notify_one();
@@ -176,6 +186,20 @@ impl Tv {
     fn arrived(&self, report: Report) {
         let mut said = self.said.lock().unwrap_or_else(PoisonError::into_inner);
         said.waiting = said.waiting.filter(|waiting| *waiting != report);
+    }
+
+    /// When it has been unknown for so long that the app has to hear "off". `None`: it is known.
+    fn silent_at(&self, after: Duration) -> Option<Instant> {
+        let said = self.said.lock().unwrap_or_else(PoisonError::into_inner);
+        said.now.is_none().then(|| said.since + after)
+    }
+
+    /// Says "off", if it is still unknown for so long.
+    fn silent(&self, after: Duration) {
+        let mut said = self.said.lock().unwrap_or_else(PoisonError::into_inner);
+        if said.now.is_none() && said.waiting.is_none() && said.since.elapsed() >= after {
+            said.wait(false);
+        }
     }
 
     /// Says it again, if it is still the newest and still holds.
@@ -196,21 +220,24 @@ async fn run(app: Arc<App>, id: String, tv: Arc<Tv>, alarm: Arc<Alarm>) {
     // A call that got no answer may still arrive. See `Pace::once_more`.
     let mut is_unsure = false;
     let mut again: Option<(Report, Instant)> = None;
+    // "Off" was the last thing that arrived, and no "on" went out since that may have arrived too. After
+    // a start nobody knows what the app heard before.
+    let mut has_off = false;
     let mut not_before = Instant::now();
     loop {
         sleep_until(not_before).await;
         let Some(report) = tv.waiting() else {
             // Nothing is late any more, such as an "on" of a TV that nobody hears from now.
             alarm.set(&tv.name, false);
-            match again {
-                None => tv.more.notified().await,
-                Some((report, at)) => tokio::select! {
-                    () = tv.more.notified() => {}
-                    () = sleep_until(at) => {
-                        again = None;
+            let silent_at = tv.silent_at(pace.silent_after).filter(|_| !has_off);
+            tokio::select! {
+                () = tv.more.notified() => {}
+                () = until(silent_at) => tv.silent(pace.silent_after),
+                () = until(again.map(|(_, at)| at)) => {
+                    if let Some((report, _)) = again.take() {
                         tv.once_more(report);
                     }
-                },
+                }
             }
             continue;
         };
@@ -219,6 +246,7 @@ async fn run(app: Arc<App>, id: String, tv: Arc<Tv>, alarm: Arc<Alarm>) {
         trouble.say(format_args!("screen_time: {}", tv.name), result);
         let Err(problem) = result else {
             tv.arrived(report);
+            has_off = !report.on;
             let late = is_unsure || again.is_some();
             again = late.then(|| (report, now + pace.once_more));
             is_unsure = false;
@@ -228,7 +256,10 @@ async fn run(app: Arc<App>, id: String, tv: Arc<Tv>, alarm: Arc<Alarm>) {
             not_before = now + pace.rest;
             continue;
         };
-        is_unsure |= problem == Problem::NoAnswer;
+        if problem == Problem::NoAnswer {
+            is_unsure = true;
+            has_off &= !report.on;
+        }
         failing.failed(now);
         if failing.too_long(now) {
             alarm.set(&tv.name, true);

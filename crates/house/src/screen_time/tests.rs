@@ -23,6 +23,7 @@ const FAST: Pace = Pace {
     longest_pause: Duration::from_millis(40),
     refused_pause: Duration::from_millis(80),
     once_more: Duration::from_millis(400),
+    silent_after: Duration::from_millis(600),
     stuck_after: Duration::from_millis(500),
 };
 
@@ -220,6 +221,94 @@ async fn the_first_state_after_a_start_or_a_gap_is_always_said() {
     house.tvs[0].is(OFF);
     let all = ["lagoon-tv on", "lagoon-tv on", "lagoon-tv off"];
     assert_eq!(taken(&app, 3).await, all);
+}
+
+#[tokio::test]
+async fn a_silent_tv_is_off_after_a_while_and_once() {
+    let app = PretendApp::start(0, KEY).await;
+    // The second one is never known. The app may still have an "on" from before the start.
+    let house = House::new(&app, &["lagoon-tv", "grotto-tv"]);
+    let [lagoon, _] = house.tvs.as_slice() else {
+        panic!()
+    };
+    lagoon.is(ON);
+    sleep(FAST.silent_after / 2).await;
+    // A short gap sends nothing, and the time starts over after it.
+    lagoon.is(None);
+    sleep(FAST.silent_after / 3).await;
+    assert_eq!(app.heard().taken, ["lagoon-tv on"]);
+    lagoon.is(ON);
+    let all = ["lagoon-tv on", "lagoon-tv on", "grotto-tv off"];
+    assert_eq!(taken(&app, 3).await, all);
+    let silent = Instant::now();
+    lagoon.is(None);
+    soon(app.until(|heard| heard.taken.len() > 3)).await;
+    assert!(silent.elapsed() >= FAST.silent_after);
+    // Once is enough, for both.
+    sleep(FAST.silent_after * 2).await;
+    let mut all = [&all[..], &["lagoon-tv off"]].concat();
+    assert_eq!(app.heard().taken, all);
+    lagoon.is(ON);
+    all.push("lagoon-tv on");
+    assert_eq!(taken(&app, 5).await, all);
+
+    // "Off" has arrived already, so there is nothing to say.
+    lagoon.is(OFF);
+    all.push("lagoon-tv off");
+    assert_eq!(taken(&app, 6).await, all);
+    lagoon.is(None);
+    sleep(FAST.silent_after * 2).await;
+    assert_eq!(app.heard().taken, all);
+}
+
+#[tokio::test]
+async fn a_tv_that_goes_silent_while_the_app_is_away_is_off() {
+    let app = PretendApp::start(0, KEY).await;
+    let house = House::new(&app, &["lagoon-tv"]);
+    let [tv] = house.tvs.as_slice() else { panic!() };
+    tv.is(ON);
+    assert_eq!(taken(&app, 1).await, ["lagoon-tv on"]);
+    app.mood(Mood::Busy);
+    // The "off" is replaced, and the "on" is dropped. What the app has is still the first "on".
+    for on in [OFF, ON, None] {
+        tv.is(on);
+        sleep(FAST.rest).await;
+    }
+    let off = |heard: &pretend_app::Heard| {
+        let last = heard.turned_away.last();
+        last.is_some_and(|it| it == "lagoon-tv off")
+    };
+    sleep(FAST.silent_after).await;
+    soon(app.until(off)).await;
+    app.mood(Mood::Fine);
+    let all = ["lagoon-tv on", "lagoon-tv off"];
+    assert_eq!(taken(&app, 2).await, all);
+    sleep(FAST.silent_after * 2).await;
+    assert_eq!(app.heard().taken, all);
+}
+
+#[tokio::test]
+async fn after_an_on_without_an_answer_a_silent_tv_ends_as_off() {
+    let app = PretendApp::start(0, KEY).await;
+    let house = House::new(&app, &["lagoon-tv"]);
+    let [tv] = house.tvs.as_slice() else { panic!() };
+    tv.is(OFF);
+    assert_eq!(taken(&app, 1).await, ["lagoon-tv off"]);
+    // This "on" arrives only after the "off" of the silence.
+    app.mood(Mood::Late(FAST.silent_after + FAST.answer_within * 3 / 2));
+    tv.is(ON);
+    sleep(FAST.answer_within / 2).await;
+    tv.is(None);
+    app.mood(Mood::Fine);
+    let all = [
+        "lagoon-tv off",
+        "lagoon-tv off",
+        "lagoon-tv on",
+        "lagoon-tv off",
+    ];
+    assert_eq!(taken(&app, 4).await, all);
+    sleep(FAST.silent_after * 2).await;
+    assert_eq!(app.heard().taken, all);
 }
 
 #[tokio::test]

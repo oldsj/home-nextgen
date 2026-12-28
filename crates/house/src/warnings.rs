@@ -326,7 +326,7 @@ fn not_well(hub: &Hub, queue: &Queue) -> Option<impl fmt::Display> {
     }
 }
 
-async fn until(at: Option<Instant>) {
+pub(crate) async fn until(at: Option<Instant>) {
     match at {
         Some(at) => sleep_until(at).await,
         None => std::future::pending().await,
