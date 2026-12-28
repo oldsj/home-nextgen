@@ -5,8 +5,8 @@
 use vstd::prelude::*;
 
 use crate::history::{
-    History, Moment, Order, about_bolt, about_door, goal, has_rule_order, is_person_order,
-    is_rule_order, larger,
+    History, Moment, Order, about_bolt, about_door, fails_to_lock, goal, has_rule_order,
+    is_person_order, is_rule_order, larger,
 };
 use crate::keeper::{Memory, Sent};
 use crate::latest::{Latest, Report};
@@ -25,20 +25,42 @@ pub(crate) open spec fn passed(from: u64, now: u64) -> int {
     }
 }
 
+/// A sum that stays at the largest number instead of getting larger.
+pub(crate) open spec fn added(time: u64, more: int) -> u64 {
+    capped(time + more)
+}
+
+pub(crate) open spec fn capped(time: int) -> u64 {
+    if time <= u64::MAX {
+        time as u64
+    } else {
+        u64::MAX
+    }
+}
+
 impl Memory {
     pub(crate) open spec fn known_door(self) -> Option<Door> {
         self.door.says(self.now as int)
+    }
+
+    pub(crate) open spec fn known_locked(self) -> bool {
+        self.known_door() == Some(Door::Closed) && self.known_bolt() == Some(Bolt::Locked) && !self.may_lean
     }
 
     pub(crate) open spec fn known_bolt(self) -> Option<Bolt> {
         self.bolt.says(self.now as int)
     }
 
+    /// Nothing failed in this step yet.
+    pub(crate) open spec fn fresh(self) -> Self {
+        Memory { failed: false, ..self }
+    }
+
     pub(crate) open spec fn starts(self, now: u64) -> (Self, Seq<Act>) {
         let (keeper, acts) = if now < self.now {
-            self.forgets(now, seq![])
+            self.fresh().forgets(now, seq![])
         } else {
-            (self, seq![])
+            (self.fresh(), seq![])
         };
         (Memory { now, ..keeper }, acts)
     }
@@ -58,7 +80,8 @@ impl Memory {
 
     pub(crate) open spec fn steps(self, now: u64, event: Event) -> (Self, Seq<Act>) {
         let (keeper, acts) = self.just_after(now, event);
-        keeper.counts_tries().locks(acts)
+        let (keeper, acts) = keeper.counts_tries().locks(acts);
+        (keeper.counts_time(passed(self.now, now), self.starts(now).0.known_locked()), acts)
     }
 
     pub(crate) open spec fn hears(self, now: u64, event: Event, acts: Seq<Act>) -> (Self, Seq<Act>) {
@@ -121,10 +144,32 @@ impl Memory {
 
     pub(crate) open spec fn ends(self, outcome: Outcome, acts: Seq<Act>) -> (Self, Seq<Act>) {
         if self.sent is Some {
-            (Memory { sent: None, ..self }, acts.push(Act::End(outcome)))
+            let failed = self.failed || self.sent->0.fails(outcome);
+            (Memory { sent: None, failed, ..self }, acts.push(Act::End(outcome)))
         } else {
             (self, acts)
         }
+    }
+
+    pub(crate) open spec fn leans(self) -> Self {
+        let is_out_in_open_door = self.known_door() == Some(Door::Open) && self.known_bolt() == Some(Bolt::Locked);
+        Memory { may_lean: self.known_bolt() != Some(Bolt::Unlocked) && (self.may_lean || is_out_in_open_door), ..self }
+    }
+
+    pub(crate) open spec fn counts_time(self, passed: int, was_locked: bool) -> Self {
+        let keeper = self.leans();
+        let locked_for = if was_locked && keeper.known_locked() && !self.failed {
+            added(self.locked_for, passed)
+        } else {
+            0
+        };
+        let surely = keeper.known_locked() && locked_for >= self.limits.believe_after;
+        let not_locked_for = if surely {
+            0
+        } else {
+            added(self.not_locked_for, passed)
+        };
+        Memory { locked_for, not_locked_for, in_vain: self.failed || self.in_vain && !surely, ..keeper }
     }
 
     pub(crate) open spec fn waits(self) -> Self {
@@ -225,6 +270,12 @@ impl Memory {
     }
 }
 
+impl Sent {
+    pub(crate) open spec fn fails(self, outcome: Outcome) -> bool {
+        self.turn is Lock && !self.by_rule && !(outcome is Done) && !(outcome is Replaced)
+    }
+}
+
 // ---------------------------------------------------------------------------------------------------------------------------
 // What is remembered agrees with the history
 // ---------------------------------------------------------------------------------------------------------------------------
@@ -271,6 +322,7 @@ impl Memory {
         &&& self.taken_agrees(history) && self.order_is_open()
         &&& self.waiting_agrees(history)
         &&& self.tries_agree(history)
+        &&& self.time_agrees(history)
     }
 
     pub(crate) open spec fn order_agrees(self, history: History) -> bool {
@@ -324,6 +376,13 @@ impl Memory {
             history.rule_orders()
         }
         &&& 0 <= history.rule_orders() <= self.limits.tries
+    }
+
+    pub(crate) open spec fn time_agrees(self, history: History) -> bool {
+        &&& self.failed == history.a_lock_failed() && self.in_vain == history.was_asked_in_vain()
+        &&& self.may_lean == history.may_lean_on_bolt()
+        &&& 0 <= history.locked_for() && self.locked_for == capped(history.locked_for())
+        &&& 0 <= history.not_locked_for() && self.not_locked_for == capped(history.not_locked_for())
     }
 
     pub(crate) open spec fn sensors_agree(self, history: History) -> bool {
@@ -430,6 +489,7 @@ impl Memory {
             self.door == (Latest { value: None::<Door>, at: self.now, max_age: self.limits.door_max_age }),
             self.bolt == (Latest { value: None::<Bolt>, at: self.now, max_age: self.limits.bolt_max_age }),
             self.waiting_since is None && self.sent is None && self.tries == 0 && self.alert is None && self.good_at == self.now,
+            self.locked_for == 0 && self.not_locked_for == 0 && !self.failed && !self.in_vain && !self.may_lean,
         ensures
             self.agrees(),
             self.history@.keeps_every_promise(),
@@ -456,6 +516,13 @@ impl Memory {
         assert forall|s: int| !#[trigger] history.waited(s) by {
             assert(!history.is_calm_since(s));
         }
+        assert(!history.a_lock_failed());
+        assert(!history.bolt_known(history.now(), Bolt::Locked) && !history.before().may_lean_on_bolt());
+        assert(!history.may_lean_on_bolt() && !history.is_locked(history.now()));
+        assert(history.before().not_locked_for() == 0 && !history.before().was_asked_in_vain());
+        assert(history.not_locked_for() == 0 && !history.was_asked_in_vain());
+        assert(self.time_agrees(history));
+        history.follows_11();
     }
 
     pub(crate) proof fn knows_the_door(self)
@@ -712,6 +779,50 @@ proof fn sent_still_agrees(keeper: Memory, old: History, new: History)
     }
 }
 
+/// An end is one more act, and only a person's order to lock can fail by it.
+proof fn fails_next(before: History, now: u64, event: Event, acts: Seq<Act>, act: Act, seen: Seen)
+    requires
+        before.moments.len() > 0,
+    ensures
+        ({
+            let old = before.plus(Moment { now, event, acts });
+            let new = before.plus(Moment { now, event, acts: acts.push(act) });
+            new.a_lock_failed() <==> old.a_lock_failed() || (act matches Act::End(outcome) && old.on_its_way() matches Some(order)
+                && fails_to_lock(order, outcome))
+        }),
+{
+    let old = before.plus(Moment { now, event, acts });
+    let new = before.plus(Moment { now, event, acts: acts.push(act) });
+    let last = acts.len() as int;
+    one_more_act(before, now, event, acts, act, seen);
+    assert(new.last().acts[last] == act && new.order_after(last) == old.on_its_way());
+    assert forall|k: int, order: Order, outcome: Outcome| k < last implies #[trigger] new.ends(k, order, outcome) == old.ends(
+        k,
+        order,
+        outcome,
+    ) by {
+        if 0 <= k {
+            assert(new.last().acts[k] == old.last().acts[k]);
+            assert(new.order_after(k) == old.order_after(k));
+        }
+    }
+    if old.a_lock_failed() {
+        let (k, order, outcome) = choose|k: int, order: Order, outcome: Outcome| #[trigger]
+            old.ends(k, order, outcome) && fails_to_lock(order, outcome);
+        assert(new.ends(k, order, outcome));
+    }
+    if act matches Act::End(outcome) && old.on_its_way() matches Some(order) && fails_to_lock(order, outcome) {
+        assert(new.ends(last, old.on_its_way()->0, act->End_0));
+    }
+    if new.a_lock_failed() {
+        let (k, order, outcome) = choose|k: int, order: Order, outcome: Outcome| #[trigger]
+            new.ends(k, order, outcome) && fails_to_lock(order, outcome);
+        if k < last {
+            assert(old.ends(k, order, outcome));
+        }
+    }
+}
+
 impl Memory {
     /// When the order is over, there is a reason, and it is that one.
     proof fn reasons_are_true(self, history: History, seen: Seen)
@@ -754,6 +865,7 @@ pub(crate) open spec fn so_far(
     let history = before.plus(Moment { now, event, acts });
     &&& keeper.sent_agrees(history)
     &&& history.acts_are_right(seen)
+    &&& keeper.failed == history.a_lock_failed()
 }
 
 proof fn ends_right(keeper: Memory, before: History, now: u64, event: Event, acts: Seq<Act>, outcome: Outcome, seen: Seen)
@@ -774,6 +886,7 @@ proof fn ends_right(keeper: Memory, before: History, now: u64, event: Event, act
         let old = before.plus(Moment { now, event, acts });
         let new = before.plus(Moment { now, event, acts: acts.push(Act::End(outcome)) });
         one_more_act(before, now, event, acts, Act::End(outcome), seen);
+        fails_next(before, now, event, acts, Act::End(outcome), seen);
         still_true(old, new, old.on_its_way()->0, outcome, seen);
         assert(new.act_is_right(acts.len() as int, seen));
     }
@@ -791,6 +904,7 @@ proof fn moves_right(keeper: Memory, before: History, now: u64, event: Event, ac
 {
     let new = before.plus(Moment { now, event, acts: acts.push(Act::Move(sent.turn)) });
     one_more_act(before, now, event, acts, Act::Move(sent.turn), seen);
+    fails_next(before, now, event, acts, Act::Move(sent.turn), seen);
     assert(new.act_is_right(acts.len() as int, seen));
 }
 
@@ -872,11 +986,13 @@ impl Memory {
         earlier_moments_stay(before, empty.last());
         assert(empty.on_its_way() == before.on_its_way());
         assert(empty.went_back(empty.end()) == (now < self.now));
-        sent_still_agrees(self, before, empty);
-        assert(so_far(self, before, now, event, none, seen));
+        let fresh = self.fresh();
+        sent_still_agrees(fresh, before, empty);
+        assert(!empty.a_lock_failed());
+        assert(so_far(fresh, before, now, event, none, seen));
         let (one, acts) = self.starts(now);
         if now < self.now {
-            ends_right(self, before, now, event, none, Outcome::Forgotten, seen);
+            ends_right(fresh, before, now, event, none, Outcome::Forgotten, seen);
         } else {
             let two = one.waits();
             if two.sent is Some && two.is_over(two.sent->0) is Some {
@@ -927,6 +1043,7 @@ impl Memory {
             Event::Person(turn) => {
                 if turn is Lock && self.known_door() == Some(Door::Open) {
                     one_more_act(before, now, event, acts, Act::Refuse, seen);
+                    fails_next(before, now, event, acts, Act::Refuse, seen);
                     let new = acts.push(Act::Refuse);
                     let history = before.plus(Moment { now, event, acts: new });
                     assert(history.act_is_right(acts.len() as int, seen));
@@ -1140,6 +1257,17 @@ impl Memory {
     {
     }
 
+    /// Counting the time changes nothing that the bolt's orders depend on.
+    proof fn only_counts(self, passed: int, was_locked: bool)
+        ensures
+            ({
+                let after = self.counts_time(passed, was_locked);
+                &&& after.same_sensors(self) && after.same_tries(self)
+                &&& after.sent == self.sent && after.failed == self.failed && after.waiting_since == self.waiting_since
+            }),
+    {
+    }
+
     proof fn events_change_sensors(self, now: u64, event: Event, acts: Seq<Act>)
         requires
             self.now == now,
@@ -1169,6 +1297,7 @@ impl Memory {
         hide(Memory::hears);
         hide(Memory::counts_tries);
         hide(Memory::locks);
+        hide(Memory::counts_time);
         let (one, acts) = self.starts(now);
         one.only_events_change_sensors(acts);
         one.waits().only_events_change_sensors(acts);
@@ -1180,6 +1309,9 @@ impl Memory {
         let (four, acts) = three.waits().looks_after_order(acts);
         four.only_events_change_sensors(acts);
         four.counts_tries().only_events_change_sensors(acts);
+        let six = four.counts_tries().locks(acts).0;
+        six.only_counts(passed(self.now, now), one.known_locked());
+        assert(self.after(now, event).same_sensors(six));
     }
 
     proof fn sensors_stay(self, now: u64, event: Event, acts: Seq<Act>)
@@ -1207,16 +1339,33 @@ impl Memory {
                 &&& forall|k: int, l: int| #[trigger]
                     is_rule_order(after.history@.last(), k) && #[trigger] is_rule_order(after.history@.last(), l) ==> k == l
                 &&& has_answer(after.history@.last(), after.known_door() == Some(Door::Open))
+                &&& after.failed == after.history@.a_lock_failed()
             }),
     {
         hide(History::known_since);
+        hide(History::a_lock_failed);
+        hide(History::door_known);
+        hide(History::bolt_known);
+        hide(Memory::is_over);
+        hide(Memory::hears);
+        hide(Memory::counts_tries);
+        hide(Memory::locks);
+        hide(Memory::counts_time);
+        let (one, _) = self.starts(now);
         let (two, acts) = self.just_before(now);
         self.starts_right(now, event);
+        assert(two.now == now && two.limits == self.limits);
+        two.events_change_sensors(now, event, acts);
         two.hears_right(self.history@, now, event, acts, self.seen(now, event));
         let (three, acts) = two.hears(now, event, acts);
         self.sensors_next(now, event);
         three.only_events_change_sensors(acts);
         three.finishes_right(self.history@, now, event, acts, self.seen(now, event));
+        let (four, acts) = three.waits().looks_after_order(acts);
+        let (six, acts) = four.counts_tries().locks(acts);
+        six.only_counts(passed(self.now, now), one.known_locked());
+        let after = self.after(now, event);
+        assert(after.sent == six.sent && after.failed == six.failed);
     }
 
     // ---- What the code does with the order, the wait and the tries, in short.
@@ -1257,6 +1406,22 @@ impl Memory {
         hide(Memory::is_over);
     }
 
+    /// Up to the event: an order that is still on its way is the one from before, and nothing has ended it.
+    proof fn order_before(self, now: u64)
+        requires
+            self.order_agrees_on_turns(),
+        ensures
+            ({
+                let (two, acts) = self.just_before(now);
+                &&& two.now == now && two.limits == self.limits && two.order_agrees_on_turns()
+                &&& two.sent is Some ==> {
+                    &&& two.sent == self.sent && self.now <= now && acts.len() == 0
+                    &&& two.door == self.door && two.bolt == self.bolt && two.is_over(two.sent->0) is None
+                }
+            }),
+    {
+    }
+
     proof fn order_next(self, now: u64, event: Event)
         requires
             self.order_agrees_on_turns(),
@@ -1294,6 +1459,11 @@ impl Memory {
                 }
             }),
     {
+        hide(Memory::counts_time);
+        hide(Memory::just_before);
+        self.order_before(now);
+        let (three, acts) = self.just_after(now, event);
+        self.after_the_tries(now, event);
     }
 
     proof fn moves_next(self, now: u64, event: Event)
@@ -1317,6 +1487,23 @@ impl Memory {
             self.waits().same_tries(self),
             self.looks_after_order(acts).0.same_tries(self),
     {
+    }
+
+    /// What comes after the tries changes nothing about them.
+    proof fn after_the_tries(self, now: u64, event: Event)
+        ensures
+            ({
+                let after = self.after(now, event);
+                let six = self.decides(now, event).locks(self.just_after(now, event).1).0;
+                after.same_tries(six) && after.sent == six.sent && after.same_sensors(six)
+            }),
+    {
+        hide(Memory::just_after);
+        hide(Memory::counts_tries);
+        hide(Memory::locks);
+        hide(Memory::counts_time);
+        let six = self.decides(now, event).locks(self.just_after(now, event).1).0;
+        six.only_counts(passed(self.now, now), self.starts(now).0.known_locked());
     }
 
     proof fn tries_next(self, now: u64, event: Event)
@@ -1370,8 +1557,10 @@ impl Memory {
                 }
             }),
     {
+        hide(Memory::steps);
         hide(Memory::waits);
         hide(Memory::looks_after_order);
+        self.after_the_tries(now, event);
         let (one, acts1) = self.starts(now);
         let (two, acts2) = one.waits().looks_after_order(acts1);
         let (three, acts3) = two.hears(now, event, acts2);
@@ -1406,7 +1595,8 @@ impl Memory {
         if let Some(alert) = self.alert {
             assert(alert == Alert::Jammed || alert == Alert::NotLocking);
         }
-        assert(after == Memory { history: after.history, ..five.locks(acts4).0 });
+        let six = five.locks(acts4).0;
+        assert(after.same_tries(six) && after.sent == six.sent);
     }
 }
 
@@ -1735,6 +1925,10 @@ impl Memory {
         hide(History::known_since);
         hide(History::jammed);
         hide(History::gave_up);
+        hide(Memory::time_agrees);
+        hide(Memory::waiting_agrees);
+        hide(Memory::order_is_open);
+        hide(Memory::taken_agrees);
         let before = self.history@;
         let after = self.after(now, event);
         let next = after.history@;
@@ -1747,6 +1941,54 @@ impl Memory {
         gave_up_next(before, next.last());
         assert(next.went_back(next.end()) == (now < self.now));
         assert(after.good_at == next.good_at());
+    }
+
+    /// Promise 11: the time and the orders that failed.
+    proof fn time_stays(self, now: u64, event: Event)
+        requires
+            self.agrees(),
+        ensures
+            self.after(now, event).time_agrees(self.after(now, event).history@),
+    {
+        hide(History::door_known);
+        hide(History::bolt_known);
+        hide(History::a_lock_failed);
+        hide(Memory::just_after);
+        let before = self.history@;
+        let after = self.after(now, event);
+        let next = after.history@;
+        self.knows_after(now, event);
+        self.knows_the_door();
+        self.knows_the_bolt();
+        self.order_stays(now, event);
+        self.sensors_next(now, event);
+        earlier_moments_stay(before, next.last());
+        assert(next.went_back(next.end()) == (now < self.now));
+        assert(next.just_passed() == passed(self.now, now));
+        assert(after.known_door() == Some(Door::Open) <==> next.door_known(next.now(), Door::Open));
+        assert(after.known_bolt() == Some(Bolt::Unlocked) <==> next.bolt_known(next.now(), Bolt::Unlocked));
+        let was_locked = self.starts(now).0.known_locked();
+        assert(was_locked == (now >= self.now && before.is_locked(now as int)));
+        let (six, _) = self.decides(now, event).locks(self.just_after(now, event).1);
+        assert(after == Memory { history: after.history, ..six.counts_time(passed(self.now, now), was_locked) });
+        self.time_is_kept(now, event);
+        assert(six.limits == self.limits && six.known_door() == after.known_door() && six.known_bolt() == after.known_bolt());
+        assert(after.may_lean == next.may_lean_on_bolt());
+        assert(after.known_locked() == next.is_locked(next.now()));
+        assert(before.moments.len() == 1 ==> before.locked_for() == 0);
+    }
+
+    /// Nothing else changes them.
+    proof fn time_is_kept(self, now: u64, event: Event)
+        ensures
+            ({
+                let decides = self.decides(now, event);
+                let six = decides.locks(self.just_after(now, event).1).0;
+                &&& six.locked_for == self.locked_for && six.not_locked_for == self.not_locked_for
+                &&& six.in_vain == self.in_vain && six.may_lean == self.may_lean
+            }),
+    {
+        hide(Memory::is_over);
     }
 
     proof fn stays(self, now: u64, event: Event)
@@ -1771,6 +2013,8 @@ impl Memory {
         self.tries_stay(now, event);
         self.tries_next(now, event);
         self.sensors_next(now, event);
+        self.time_stays(now, event);
+        history.follows_11();
         history.follows_1(self.seen(now, event));
         self.follows_5(now, event);
         self.follows_9(now, event);
@@ -1837,6 +2081,48 @@ impl History {
         }
     }
 
+    proof fn follows_11(self)
+        requires
+            self.moments.len() > 0,
+        ensures
+            self.somebody_hears(),
+    {
+        assert forall|s: int| #[trigger] self.not_locked_since(s) && self.now() - self.moments[s].now >= self.limits.too_long
+            implies self.needs_a_look().too_long by {
+            self.time_adds_up(s);
+        }
+    }
+
+    /// The time since moment `s` was counted, and more only where the clock was set back.
+    proof fn time_adds_up(self, s: int)
+        requires
+            self.not_locked_since(s),
+        ensures
+            self.not_locked_for() >= self.now() - self.moments[s].now,
+        decreases self.moments.len(),
+    {
+        self.time_is_never_negative();
+        if s < self.end() {
+            let before = self.before();
+            assert(self.moments.take(self.end() + 1) =~= self.moments);
+            assert(!self.until(self.end()).is_surely_locked());
+            assert forall|n: int| s < n <= before.end() implies !(#[trigger] before.until(n)).is_surely_locked() by {
+                assert(before.moments.take(n + 1) =~= self.moments.take(n + 1));
+                assert(!self.until(n).is_surely_locked());
+            }
+            before.time_adds_up(s);
+        }
+    }
+
+    proof fn time_is_never_negative(self)
+        ensures
+            self.not_locked_for() >= 0,
+        decreases self.moments.len(),
+    {
+        if self.moments.len() > 0 {
+            self.before().time_is_never_negative();
+        }
+    }
 }
 
 impl Memory {

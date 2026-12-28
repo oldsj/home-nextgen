@@ -7,7 +7,7 @@ use crate::history::History;
 #[cfg(verus_keep_ghost)]
 use crate::history::Moment;
 use crate::latest::Latest;
-use crate::words::{Act, Alert, Bolt, Door, Event, Limits, Outcome, Turn};
+use crate::words::{Act, Alert, Bolt, Door, Event, Limits, Look, Outcome, Turn};
 
 verus! {
 
@@ -46,6 +46,16 @@ pub(crate) struct Memory {
     /// The newest report that the bolt is locked or the door open. A jam before that is over. One from later still alerts, even
     /// if the door stayed open after that report: rather too often than too rarely.
     pub(crate) good_at: u64,
+    /// For how long the door has been known to be locked, without a break.
+    pub(crate) locked_for: u64,
+    /// How much time has passed since that was last long enough to believe it.
+    pub(crate) not_locked_for: u64,
+    /// A person's order to lock failed in this step.
+    pub(crate) failed: bool,
+    /// One did, and since then the door wasn't surely locked.
+    pub(crate) in_vain: bool,
+    /// The bolt was out in an open door, and since then it wasn't known to be unlocked.
+    pub(crate) may_lean: bool,
     /// Everything that happened, for the proof. It isn't in the program.
     pub(crate) history: Ghost<History>,
 }
@@ -79,6 +89,11 @@ impl Keeper {
             tries: 0,
             alert: None,
             good_at: now,
+            locked_for: 0,
+            not_locked_for: 0,
+            failed: false,
+            in_vain: false,
+            may_lean: false,
             history: Ghost(History { limits, moments: seq![Moment { now, event: Event::Forget, acts: seq![] }] }),
         };
         proof {
@@ -131,6 +146,28 @@ impl Keeper {
         self.memory.alert
     }
 
+    /// Whether somebody should look at the door, because it isn't known to be locked.
+    pub fn needs_a_look(&self) -> (look: Look)
+        ensures
+            look == self.history().needs_a_look(),
+    {
+        proof {
+            use_type_invariant(self);
+        }
+        Look { lock_failed: self.memory.in_vain, too_long: self.memory.not_locked_for >= self.memory.limits.too_long }
+    }
+
+    /// Whether the bolt was out in an open door, and wasn't known to be unlocked since then. A closed door may only lean on it.
+    pub fn may_lean_on_bolt(&self) -> (may_lean: bool)
+        ensures
+            may_lean == self.history().may_lean_on_bolt(),
+    {
+        proof {
+            use_type_invariant(self);
+        }
+        self.memory.may_lean
+    }
+
     /// How many orders auto-lock has given since the bolt was last locked or the door open. After a jam: all it had.
     pub fn tries(&self) -> (tries: u8)
         ensures
@@ -179,25 +216,50 @@ impl Memory {
     {
         hide(Memory::agrees);
         hide(History::keeps_every_promise);
+        // Each part does what the proof says it does. Here only their order matters.
+        hide(Memory::forgets);
+        hide(Memory::known_locked);
+        hide(Memory::waits);
+        hide(Memory::looks_after_order);
+        hide(Memory::hears);
+        hide(Memory::counts_tries);
+        hide(Memory::locks);
+        hide(Memory::counts_time);
         let mut acts: Vec<Act> = Vec::new();
+        let passed = now.saturating_sub(self.now);
+        self.failed = false;
         if now < self.now {
             // The ages of all reports are wrong now.
             self.forget(now, &mut acts);
         }
         self.now = now;
+        proof {
+            assert((*self, acts@) == old(self).starts(now));
+        }
+        let was_locked = self.is_locked();
         // First what the time alone changed. Otherwise a report that ends a long silence would hide that there was one, and an
         // answer that comes too late would still count.
         self.check_waiting();
         self.check_sent(&mut acts);
+        proof {
+            assert((*self, acts@) == old(self).just_before(now));
+        }
         self.hear(now, event, &mut acts);
         self.check_waiting();
         self.check_sent(&mut acts);
+        proof {
+            assert((*self, acts@) == old(self).just_after(now, event));
+        }
         self.check_tries();
         self.auto_lock(&mut acts);
+        self.check_locked(passed, was_locked);
+        proof {
+            assert((*self, acts@) == old(self).steps(now, event));
+        }
         self.history = Ghost(
             History {
-                limits: self.history@.limits,
-                moments: self.history@.moments.push(Moment { now, event, acts: acts@ }),
+                limits: old(self).history@.limits,
+                moments: old(self).history@.moments.push(Moment { now, event, acts: acts@ }),
             },
         );
         proof {
@@ -282,10 +344,53 @@ impl Memory {
         ensures
             (*final(self), final(acts)@) == old(self).ends(outcome, old(acts)@),
     {
-        if self.sent.is_some() {
+        if let Some(sent) = self.sent {
+            if matches!(sent.turn, Turn::Lock) && !sent.by_rule && !matches!(outcome, Outcome::Done | Outcome::Replaced) {
+                self.failed = true;
+            }
             self.sent = None;
             acts.push(Act::End(outcome));
         }
+    }
+
+    /// Whether the door is locked, and not only the bolt out.
+    fn is_locked(&self) -> (is_locked: bool)
+        ensures
+            is_locked == self.known_locked(),
+    {
+        matches!(self.door.get(self.now), Some(Door::Closed)) && matches!(self.bolt.get(self.now), Some(Bolt::Locked))
+            && !self.may_lean
+    }
+
+    fn check_lean(&mut self)
+        ensures
+            *final(self) == old(self).leans(),
+    {
+        let bolt = self.bolt.get(self.now);
+        let is_out_in_open_door = matches!(self.door.get(self.now), Some(Door::Open)) && matches!(bolt, Some(Bolt::Locked));
+        self.may_lean = !matches!(bolt, Some(Bolt::Unlocked)) && (self.may_lean || is_out_in_open_door);
+    }
+
+    /// Counts the time in which the door isn't known to be locked. It only starts over when the door is, for long enough: a driver
+    /// that repeats an old "locked" right before each "unlocked" would hold off the alert for good otherwise.
+    fn check_locked(&mut self, passed: u64, was_locked: bool)
+        ensures
+            *final(self) == old(self).counts_time(passed as int, was_locked),
+    {
+        self.check_lean();
+        let is_locked = self.is_locked();
+        self.locked_for = if was_locked && is_locked && !self.failed {
+            self.locked_for.saturating_add(passed)
+        } else {
+            0
+        };
+        let surely = is_locked && self.locked_for >= self.limits.believe_after;
+        self.not_locked_for = if surely {
+            0
+        } else {
+            self.not_locked_for.saturating_add(passed)
+        };
+        self.in_vain = self.failed || self.in_vain && !surely;
     }
 
     fn check_waiting(&mut self)

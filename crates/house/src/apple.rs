@@ -301,7 +301,9 @@ const fn refusal(error: SendError) -> Refusal {
         | SendError::WrongKind
         | SendError::DoorOpen
         | SendError::Jammed
-        | SendError::Replaced => Refusal::NotNow,
+        | SendError::Replaced
+        | SendError::AskAgain
+        | SendError::UnlockFirst => Refusal::NotNow,
         SendError::NoSuchDevice | SendError::Offline | SendError::Failed => Refusal::Unreachable,
         SendError::NotConfirmed => Refusal::TimedOut,
     }
@@ -507,7 +509,7 @@ mod tests {
         listen = "127.0.0.1:0"
         devices = [
             { name = "sea-door", kind = "door", silent_after_minutes = 5, homekit_id = 2 },
-            { name = "sea-bolt", kind = "lock", door = "sea-door", silent_after_minutes = 5, homekit_id = 3 },
+            { name = "sea-bolt", kind = "lock", door = "sea-door", silent_after_minutes = 5, homekit_id = 3, pretend = true },
         ]
         callers = [
             { name = "homekit", may = ["read", "lock"] },
@@ -698,6 +700,36 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn an_open_door_is_never_locked_and_may_lean_on_its_bolt_when_it_closes() {
+        const IS_LOCKED: Shown = Shown::Lock(LockState::Locked);
+        const IS_UNLOCKED: Shown = Shown::Lock(LockState::Unlocked);
+        let (house, mut listener, captain) = house("homekit");
+        sleep(Duration::from_secs(2)).await;
+        assert_eq!(listener.hear(&house).await, [IS_LOCKED, LOCKED]);
+        let unlocked = Pretend::Bolt(BoltMove::Unlocked);
+        let locked = Pretend::Bolt(BoltMove::Locked);
+        for (device, change, shows) in [
+            (
+                "sea-door",
+                Pretend::Door(DoorMove::Open),
+                [IS_UNLOCKED, UNLOCKED],
+            ),
+            (
+                "sea-door",
+                Pretend::Door(DoorMove::Closed),
+                [IS_UNLOCKED, UNLOCKED],
+            ),
+            ("sea-bolt", unlocked, [IS_UNLOCKED, UNLOCKED]),
+            ("sea-bolt", locked, [IS_LOCKED, LOCKED]),
+        ] {
+            captain.pretend(device, change).unwrap();
+            sleep(Duration::from_secs(1)).await;
+            assert_eq!(listener.hear(&house).await, shows);
+            assert_eq!(read_bolt(&house).await, shows);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn an_accepted_order_that_fails_or_is_replaced_goes_back_to_what_is() {
         const IS_LOCKED: Shown = Shown::Lock(LockState::Locked);
         const IS_UNLOCKED: Shown = Shown::Lock(LockState::Unlocked);
@@ -752,9 +784,14 @@ mod tests {
         assert_eq!(house.write(BOLT, UNLOCKED).await, Ok(()));
         // The door is open. The bolt may still unlock.
         assert_eq!(house.write(BOLT, LOCKED).await, Err(Refusal::NotNow));
-        let unlocking = [Shown::Lock(LockState::Locked), UNLOCKED];
-        assert_eq!(read_bolt(&house).await, unlocking);
-        assert_eq!(listener.hear(&house).await, unlocking);
+        // Closed again, it may lean on its bolt, so that doesn't look locked either.
+        for door in [DoorMove::Open, DoorMove::Closed] {
+            captain.pretend("sea-door", Pretend::Door(door)).unwrap();
+            sleep(Duration::from_secs(1)).await;
+            let unlocking = [Shown::Lock(LockState::Unlocked), UNLOCKED];
+            assert_eq!(read_bolt(&house).await, unlocking);
+            assert_eq!(listener.hear(&house).await, unlocking);
+        }
     }
 
     #[tokio::test(start_paused = true)]

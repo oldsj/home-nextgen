@@ -18,9 +18,10 @@ use std::time::Duration;
 use jiff::Timestamp;
 use rules::{Kind, Leak, State};
 use tokio::sync::{mpsc, oneshot, watch};
+use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep, sleep_until};
 
-use crate::hub::{Driver, Link, SendError};
+use crate::hub::{Driver, Link, SendError, drive};
 use crate::log;
 use crate::settings::{self, Speech};
 use heard::{Heard, Said, Session, Trouble, Watts};
@@ -114,6 +115,8 @@ pub(crate) async fn run(
     // One sender stays here, so it never closes.
     let (out, outgoing) = mpsc::channel(WAITING);
     let mut things = Vec::new();
+    // They stop when this one does.
+    let mut lamps = JoinSet::new();
     let mut turn = Duration::ZERO;
     for driver in drivers {
         let mut all = settings.devices.iter();
@@ -150,10 +153,11 @@ pub(crate) async fn run(
             let ends = (hears, out.clone());
             let light = (kind, dimmable);
             let topics = (speech, topics);
+            let driver_link = link.clone();
             let mut lamp = Lamp::new(link, light, jobs, topics, device.max_age, pace, ends);
             lamp.turn = turn;
             turn += APART;
-            tokio::spawn(lamp.run());
+            lamps.spawn(drive(vec![driver_link], lamp.run()));
         }
     }
     let mut radio = Radio {

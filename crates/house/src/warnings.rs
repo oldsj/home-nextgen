@@ -31,7 +31,8 @@ const AGAIN_AFTER: Duration = Duration::from_secs(10 * 60);
 pub(crate) enum What {
     /// A leak sensor is wet.
     Water,
-    /// The bolt jammed, or auto-lock gave up.
+    /// The bolt jammed, or auto-lock gave up. Or the door isn't known to be locked, for too long or
+    /// although a person asked for it.
     Lock,
     /// Nobody has heard from a leak sensor for too long, so it wouldn't warn either.
     QuietSensor,
@@ -319,6 +320,8 @@ pub(crate) async fn run(phone: Phone, unread: Arc<Unread>, hub: Hub, pace: Pace)
 fn not_well(hub: &Hub, queue: &Queue) -> Option<impl fmt::Display> {
     if !hub.is_ticking() {
         Some("the rules stand still")
+    } else if hub.has_broken_driver() {
+        Some("a driver broke")
     } else if queue.is_stuck(Instant::now()) {
         Some("a warning can't be delivered")
     } else {

@@ -18,4 +18,4 @@ mod words;
 
 pub use keeper::Keeper;
 pub use latest::{Latest, Report};
-pub use words::{Act, Alert, Bolt, Door, Event, Limits, Outcome, Turn};
+pub use words::{Act, Alert, Bolt, Door, Event, Limits, Look, Outcome, Turn};

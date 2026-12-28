@@ -22,7 +22,7 @@ devices = [
     { name = "sea-window", kind = "door", silent_after_minutes = 60, zigbee = "sea-window" },
     { name = "sea-sink", kind = "leak", silent_after_minutes = 60, zigbee = "sea-sink" },
     { name = "sea-door", kind = "door", silent_after_minutes = 5 },
-    { name = "sea-bolt", kind = "lock", door = "sea-door", silent_after_minutes = 5 },
+    { name = "sea-bolt", kind = "lock", door = "sea-door", silent_after_minutes = 5, pretend = true },
     { name = "sea-fan", kind = "fan" },
 ]
 [mqtt]

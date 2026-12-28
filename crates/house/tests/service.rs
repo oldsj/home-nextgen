@@ -98,6 +98,26 @@ async fn starts_from_the_example_and_answers() {
     assert!(fan.contains(r#""state":{"on":false,"speed":25}"#), "{fan}");
     let bolt = service.ask(&key, "GET /devices/barnacle-bolt", "").await;
     assert!(bolt.contains(r#""state":"unlocked""#), "{bolt}");
+    assert!(!bolt.contains("may_not_hold_door"), "{bolt}");
+
+    // Somebody opens the door, and turns the bolt by hand.
+    for (request, body) in [
+        ("POST /pretend/driftwood-door", r#"{"door": "open"}"#),
+        ("POST /pretend/barnacle-bolt", r#"{"bolt": "locked"}"#),
+    ] {
+        assert_eq!(status(&service.ask(&key, request, body).await), "204");
+    }
+    let is_out = r#""bolt":"may_not_hold_door""#;
+    let mut bolt = String::new();
+    for _ in 0..50 {
+        bolt = service.ask(&key, "GET /devices/barnacle-bolt", "").await;
+        if bolt.contains(is_out) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(bolt.contains(is_out), "{bolt}");
+    assert!(bolt.contains(r#""state":"unlocked""#), "{bolt}");
 }
 
 #[tokio::test]
@@ -205,6 +225,10 @@ fn refuses_settings_that_make_no_sense() {
         ("delay_minutes = 10", "delay_minutes = 0"),
         ("delay_minutes = 10", "delay_minutes = 100000"),
         ("delay_minutes = 10", "delay_minutes = 10\ndelay_hours = 1"),
+        // With a lock, somebody has to hear that it isn't locked, and in time.
+        ("alert_after_minutes = 130", "alert_after_minutes = 19"),
+        ("alert_after_minutes = 130", "alert_after_minutes = 716"),
+        ("kind = \"fan\"", "kind = \"fan\"\npretend = true"),
         ("lock = \"barnacle-bolt\"", "lock = \"barnacle-blot\""),
         ("lock = \"barnacle-bolt\"", "lock = \"driftwood-door\""),
         ("door = \"driftwood-door\"", "door = \"gull-fan\""),
@@ -286,6 +310,70 @@ fn refuses_settings_that_make_no_sense() {
         assert_ne!(changed, EXAMPLE, "{from}");
         assert!(Settings::parse(&changed).is_err(), "{to}");
     }
+}
+
+/// A real lock would quietly be a pretend one, because there is no driver for it.
+#[test]
+fn only_a_pretend_lock_works_with_warnings_or_without() {
+    let warnings = "[warnings]\nsend_to = \"https://phone.example/tide-cottage\"\nkey_file = \"key\"\nstill_here_file = \"here\"\n";
+    let why = |settings: &str| Settings::parse(settings).err().map(|why| why.to_string());
+    let real = EXAMPLE.replace("pretend = true\n", "");
+    assert!(why(&real).unwrap().contains("[warnings]"));
+    let real = format!("{real}\n{warnings}");
+    assert!(why(&real).unwrap().contains("no driver"));
+    assert_eq!(why(&format!("{EXAMPLE}\n{warnings}")), None);
+}
+
+/// A lock or a sensor that is silent is believed for a while, and that counts too.
+#[test]
+fn the_longest_time_until_somebody_hears_is_twelve_hours() {
+    let is_fine = |alert: &str, delay: u32, lock: u32, door: u32| {
+        Settings::parse(&format!(
+            r#"
+            listen = "127.0.0.1:0"
+            devices = [
+                {{ name = "sea-door", kind = "door", silent_after_minutes = {door} }},
+                {{ name = "sea-bolt", kind = "lock", door = "sea-door", silent_after_minutes = {lock}, pretend = true{alert} }},
+            ]
+            auto_lock = [{{ lock = "sea-bolt", delay_minutes = {delay} }}]
+            "#
+        ))
+        .is_ok()
+    };
+    let after_700 = ", alert_after_minutes = 700";
+    assert!(is_fine(after_700, 10, 20, 20));
+    assert!(!is_fine(after_700, 10, 21, 20) && !is_fine(after_700, 10, 20, 21));
+    // Without it, it is the delay and two hours.
+    assert!(is_fine("", 240, 5, 360) && !is_fine("", 240, 5, 361));
+}
+
+/// So no order waits.
+#[tokio::test]
+async fn a_connection_too_many_is_closed_at_once() {
+    let captain = new_key().unwrap();
+    let service = Service::start(&[("captain", &captain, r#"["read"]"#)]).await;
+    let mut idle = Vec::new();
+    for _ in 0..32 {
+        idle.push(TcpStream::connect(service.address).await.unwrap());
+    }
+    let mut one_more = TcpStream::connect(service.address).await.unwrap();
+    let closed = tokio::time::timeout(Duration::from_secs(2), one_more.read_u8()).await;
+    assert!(closed.unwrap().is_err());
+    // As soon as there is room, it answers again.
+    drop(idle);
+    for _ in 0..100 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let mut stream = TcpStream::connect(service.address).await.unwrap();
+        let _ = stream
+            .write_all(b"GET /devices HTTP/1.1\r\nhost: house\r\n\r\n")
+            .await;
+        let mut answer = String::new();
+        let _ = stream.read_to_string(&mut answer).await;
+        if status(&answer) == "401" {
+            return;
+        }
+    }
+    panic!("it never answered again");
 }
 
 #[test]
