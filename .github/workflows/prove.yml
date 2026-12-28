@@ -8,6 +8,7 @@ on:
       - "**/Cargo.*"
       - rust-toolchain.toml
       - tools/prover/**
+      - Makefile
       - .github/workflows/prove.yml
   push:
     branches: [main]

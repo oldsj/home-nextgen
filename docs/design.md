@@ -168,7 +168,7 @@ Four details:
 - `rules::lock`, the way in. It only turns times into numbers and orders into `BoltOrder`s and back. Without a person's order it can't make an unlock, whatever `crates/bolt` says.
 - The prover itself, and the compiler.
 
-**To change the code there:** change it, then the same step in `proof.rs`, and run `make prove`. When it says no, the line it names is the promise or the step that doesn't hold any more. A stricter promise is always fine. A weaker one is the owner's decision, never a way to get a proof through. Nothing may be assumed or switched off: `tools/prover/prove` refuses that. Only `step` may change a keeper. Another function that spoils what it remembers is refused, but one that starts it anew isn't. Somebody who didn't write it reads every changed line in `history.rs`. More is in [tools/prover/README.md](../tools/prover/README.md).
+**To change the code there:** change it, then the same step in `proof.rs`, and run `make prove`. When it says no, the line it names is the promise or the step that doesn't hold any more. A stricter promise is always fine. A weaker one is the owner's decision, never a way to get a proof through. Nothing may be assumed or switched off: `tools/prover/prove` refuses that. Only `step` may change a keeper. Another function that spoils what it remembers is refused. One that starts it anew, or makes up an event, isn't, so a reviewer has to catch that. Somebody who didn't write it reads every changed line in `history.rs`. More is in [tools/prover/README.md](../tools/prover/README.md).
 
 ## Warnings on a phone
 
