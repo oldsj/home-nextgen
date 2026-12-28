@@ -8,7 +8,8 @@ use rules::{Door, Kind, Leak, Level, State};
 use serde_json::{Map, Value, json};
 
 use super::Topics;
-use super::heard::Said;
+use super::heard::{Said, Watts};
+use crate::settings::MAX_WATTS;
 
 /// A light's brightest.
 const MAX: u16 = 254;
@@ -91,6 +92,10 @@ pub(super) fn read(kind: Kind, dimmable: bool, payload: &[u8]) -> Option<Said> {
             if dimmable && kind == Kind::Light {
                 said.brightness = part(&message, "brightness", level)?;
             }
+            if kind == Kind::Plug {
+                // An odd one says nothing against the rest of the message.
+                said.watts = message.get("power").map(watts);
+            }
         }
         Kind::Door => {
             let closed = part(&message, "contact", Value::as_bool)?;
@@ -124,6 +129,17 @@ fn on(state: &Value) -> Option<bool> {
         "ON" => Some(true),
         "OFF" => Some(false),
         _ => None,
+    }
+}
+
+/// `null`, text and less than nothing are odd: before the first measurement, some meters say the lowest
+/// number that they have.
+fn watts(power: &Value) -> Watts {
+    let power = power.as_f64().map(f64::round);
+    match power.filter(|power| (0.0..=f64::from(MAX_WATTS)).contains(power)) {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        Some(power) => Watts::Known(power as u32),
+        None => Watts::Odd,
     }
 }
 

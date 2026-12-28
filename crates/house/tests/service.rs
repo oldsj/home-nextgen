@@ -227,6 +227,21 @@ fn refuses_settings_that_make_no_sense() {
         // On and off at the same time, or nearly.
         ("at = \"07:20\"", "at = \"06:40\""),
         ("at = \"07:20\"", "at = \"06:49\""),
+        // A plug that heats again.
+        ("plug = \"whale-kettle\"", "plug = \"gull-fan\""),
+        ("plug = \"whale-kettle\"", "plug = \"barnacle-bolt\""),
+        ("plug = \"whale-kettle\"", "plug = \"nothing-here\""),
+        ("has_meter = true\n\n", "\n"),
+        ("homekit_id = 6\n", "homekit_id = 6\nhas_meter = true\n"),
+        ("watts = 700", "watts = 0"),
+        ("watts = 700", "watts = 70000"),
+        ("seconds = 20", "seconds = 0"),
+        ("after_minutes = 25", "after_minutes = 0"),
+        ("name = \"kettle-again\"", "name = \"kettle-on\""),
+        (
+            "[[heats_again]]\n",
+            "[[heats_again]]\nname = \"kettle-more\"\nplug = \"whale-kettle\"\nwatts = 700\nseconds = 20\nafter_minutes = 25\n[[heats_again]]\n",
+        ),
         // On without an off later that day.
         ("at = \"07:20\"", "at = \"06:20\""),
         (

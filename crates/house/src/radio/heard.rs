@@ -23,9 +23,19 @@ pub(super) struct Said {
     pub brightness: Option<Level>,
     /// Only for a sensor.
     pub sensor: Option<State>,
+    /// What a plug uses. A message can leave it out.
+    pub watts: Option<Watts>,
     /// When the radio program heard this from the device, by its own clock. Zigbee2MQTT can only say
     /// when it last heard anything at all from it.
     pub heard: Option<Timestamp>,
+}
+
+/// What a plug says about the watts that it uses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Watts {
+    Known(u32),
+    /// It says something that makes no sense.
+    Odd,
 }
 
 /// Why a message isn't believed.
