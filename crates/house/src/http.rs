@@ -49,8 +49,6 @@ pub async fn serve(listener: TcpListener, hub: Hub) -> io::Result<()> {
     }
     let places = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     loop {
-        // When all places are taken, new connections wait outside.
-        let place = Arc::clone(&places).acquire_owned().await;
         let stream = match listener.accept().await {
             Ok((stream, _)) => stream,
             Err(error) => {
@@ -58,6 +56,10 @@ pub async fn serve(listener: TcpListener, hub: Hub) -> io::Result<()> {
                 sleep(Duration::from_secs(1)).await;
                 continue;
             }
+        };
+        // When all places are taken, it is closed at once, so no order waits here.
+        let Ok(place) = Arc::clone(&places).try_acquire_owned() else {
+            continue;
         };
         let hub = hub.clone();
         tokio::spawn(async move {
@@ -106,6 +108,14 @@ impl From<SendError> for Problem {
             SendError::Forbidden => Self(StatusCode::FORBIDDEN, "you may not do that"),
             SendError::DoorOpen => Self(StatusCode::CONFLICT, "the door is open"),
             SendError::Replaced => Self(StatusCode::CONFLICT, "there was a newer order"),
+            // Not 503: some programs then ask again by themselves, whenever they like.
+            SendError::AskAgain => {
+                Self(StatusCode::CONFLICT, "it stood still until now: ask again")
+            }
+            SendError::UnlockFirst => Self(
+                StatusCode::CONFLICT,
+                "the bolt was out in an open door: unlock it once, then lock again",
+            ),
             SendError::Offline => Self(StatusCode::BAD_GATEWAY, "the device is not connected"),
             SendError::Failed => Self(StatusCode::BAD_GATEWAY, "the device failed"),
             SendError::Jammed => Self(StatusCode::BAD_GATEWAY, "the bolt is jammed"),
@@ -233,6 +243,19 @@ fn view(device: &Device) -> Value {
             Alert::NotLocking => "not_locking",
         };
         view.insert("alert".into(), json!(alert));
+    }
+    let look = device.look;
+    let reasons = [
+        (look.lock_failed, "lock_failed"),
+        (look.too_long, "not_locked_for_too_long"),
+    ];
+    let reasons = reasons.iter().filter(|(is_so, _)| *is_so);
+    let reasons: Vec<_> = reasons.map(|(_, why)| *why).collect();
+    if let (false, Some(view)) = (reasons.is_empty(), view.as_object_mut()) {
+        view.insert("needs_a_look".into(), json!(reasons));
+    }
+    if let (true, Some(view)) = (device.may_not_hold_door, view.as_object_mut()) {
+        view.insert("bolt".into(), json!("may_not_hold_door"));
     }
     view
 }

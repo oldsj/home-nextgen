@@ -1,6 +1,10 @@
 //! One connection: requests in, answers and events out, all in turn.
 
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
 
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -86,7 +90,36 @@ struct Known {
 /// A timed write that may come.
 struct Prepared {
     pid: u64,
-    until: Instant,
+    time: Time,
+}
+
+/// How long a timed write may take, from its promise on. The steady clock can stand still while the
+/// computer sleeps, and the wall clock can be set, so both have to agree that there is time left.
+#[derive(Clone, Copy)]
+struct Time {
+    steady: Instant,
+    wall: SystemTime,
+    lasts: Duration,
+}
+
+impl Time {
+    fn starts(lasts: Duration) -> Self {
+        Self {
+            steady: Instant::now(),
+            wall: SystemTime::now(),
+            lasts,
+        }
+    }
+
+    fn is_up(self) -> bool {
+        self.is_up_at(Instant::now(), SystemTime::now())
+    }
+
+    fn is_up_at(self, steady: Instant, wall: SystemTime) -> bool {
+        // An error: the wall clock was set back, and then nobody knows.
+        let wall = wall.duration_since(self.wall);
+        steady.duration_since(self.steady) > self.lasts || !wall.is_ok_and(|it| it <= self.lasts)
+    }
 }
 
 #[derive(Deserialize)]
@@ -502,11 +535,11 @@ async fn write<D: Devices>(
         pid,
     } = serde_json::from_slice(body).ok()?;
     // A timed write counts once, and only in time.
-    let mut until = None;
+    let mut time = None;
     let in_time = pid.map(|pid| {
         let prepared = session.prepared.take();
-        until = prepared.as_ref().map(|prepared| prepared.until);
-        prepared.is_some_and(|prepared| prepared.pid == pid && Instant::now() <= prepared.until)
+        time = prepared.as_ref().map(|prepared| prepared.time);
+        prepared.is_some_and(|prepared| prepared.pid == pid && !prepared.time.is_up())
     });
     let mut statuses = Vec::with_capacity(characteristics.len());
     let mut states: BTreeMap<u64, Vec<(usize, Place, State)>> = BTreeMap::new();
@@ -528,7 +561,7 @@ async fn write<D: Devices>(
     }
 
     let now = shared.news.count();
-    let results = write_all(shared, &session.controller, until, states).await;
+    let results = write_all(shared, &session.controller, time, states).await;
     for (index, place, state, result) in results {
         session.known(place, now).told = result.is_ok().then_some(state);
         if let Some(status) = statuses.get_mut(index) {
@@ -591,11 +624,11 @@ fn check_write<D: Devices>(
 
 /// All accessories at once, but each one's own writes in order. One that had to wait for others isn't begun
 /// any more when that took too long, or when its sender was removed meanwhile: it could move a bolt minutes
-/// later. `until` is when the time of a timed write is up.
+/// later. `time` is the one of a timed write.
 async fn write_all<D: Devices>(
     shared: &Arc<Shared<D>>,
     by: &Pairing,
-    until: Option<Instant>,
+    time: Option<Time>,
     states: BTreeMap<u64, Vec<(usize, Place, State)>>,
 ) -> Vec<(usize, Place, State, Result<(), i32>)> {
     // Unless they answer. This also covers a bug that ends a task.
@@ -629,7 +662,7 @@ async fn write_all<D: Devices>(
                 let now = Instant::now();
                 let result = if !shared.access.knows(&by) {
                     Err(NOT_ALLOWED)
-                } else if until.is_some_and(|until| now > until) {
+                } else if time.is_some_and(Time::is_up) {
                     Err(INVALID)
                 } else if now > latest {
                     Err(Refusal::Busy.status())
@@ -657,7 +690,30 @@ async fn write_all<D: Devices>(
 
 fn prepare(session: &mut Session, body: &[u8], longest: Duration) -> Option<Response> {
     let PrepareRequest { pid, ttl } = serde_json::from_slice(body).ok()?;
-    let until = Instant::now() + Duration::from_millis(ttl).min(longest);
-    session.prepared = Some(Prepared { pid, until });
+    let time = Time::starts(Duration::from_millis(ttl).min(longest));
+    session.prepared = Some(Prepared { pid, time });
     Some(Response::json("200 OK", &json!({ "status": 0 })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_timed_write_runs_out_on_either_clock() {
+        let time = Time::starts(Duration::from_secs(5));
+        // Seconds later on the steady clock and on the wall clock.
+        for (steady, wall, is_up) in [
+            (0, 0, false),
+            (5, 5, false),
+            (6, 5, true),
+            (1, 3600, true), // it slept
+        ] {
+            let later = Duration::from_secs;
+            let now = (time.steady + later(steady), time.wall + later(wall));
+            assert_eq!(time.is_up_at(now.0, now.1), is_up, "{steady} {wall}");
+        }
+        let set_back = time.wall - Duration::from_secs(1);
+        assert!(time.is_up_at(time.steady, set_back));
+    }
 }

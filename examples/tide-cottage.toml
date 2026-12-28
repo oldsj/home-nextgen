@@ -77,6 +77,15 @@ kind = "lock"
 homekit_id = 9
 door = "driftwood-door"
 silent_after_minutes = 5
+# When the door wasn't known to be locked for this long, whatever the reason, that is a warning: a sensor
+# that broke, a lock that is silent, a door that stands open. It comes again every 12 hours. At least ten
+# minutes more than auto-lock's delay, and at most 12 hours together with the longer `silent_after_minutes`
+# of the lock and its door. Without this it is the delay and 120. A person's order to lock that fails is a
+# warning at once.
+alert_after_minutes = 130
+# There is no driver for a real lock yet, so a lock without this is refused. A real one will need [warnings]
+# too, or nobody would hear that it isn't locked.
+pretend = true
 
 [[devices]]
 name = "kelp-sink"

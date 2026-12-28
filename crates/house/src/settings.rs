@@ -24,6 +24,16 @@ use crate::outside::Address;
 const CONFIRM_WITHIN: Duration = Duration::from_secs(20);
 /// Auto-lock stops after this many orders in a row that didn't lock.
 const TRIES: u8 = 3;
+/// Somebody hears of it when the door wasn't known to be locked for auto-lock's delay and this many
+/// minutes, unless the settings say otherwise. Long enough for most of what people do at an open door.
+const ALERT_AFTER_MINUTES: u64 = 120;
+/// The least of that. After auto-lock's delay, this is enough for all its tries.
+const ALERT_AFTER_AT_LEAST: u64 = 10;
+/// The most, together with the time that a silent lock or door sensor is still believed. So no whole
+/// night goes by without it, whatever is wrong.
+const ALERT_AFTER_AT_MOST: u64 = 12 * 60;
+/// That time only starts over when the door is known to be locked for this long.
+const BELIEVE_AFTER: Duration = Duration::from_secs(60);
 /// A fan, a light or a plug that said nothing for this long is unknown, unless the settings say
 /// otherwise. A Bond is asked every 10 seconds, and a device on a radio every minute.
 const SILENT_AFTER: Duration = Duration::from_secs(5 * 60);
@@ -49,7 +59,7 @@ pub struct Settings {
     pub(crate) clock_is_set_file: Option<PathBuf>,
     /// Shows the house in Apple Home. See [`crate::apple`].
     pub apple: Option<Apple>,
-    /// Without this, warnings only reach the log.
+    /// Without this, warnings only reach the log, and only a pretend lock may be in the house.
     pub warnings: Option<Warnings>,
     /// Tells a screen-time app whether a TV is on. See [`crate::screen_time`].
     pub(crate) screen_time: Option<ScreenTime>,
@@ -274,6 +284,9 @@ struct DeviceEntry {
     kind: KindEntry,
     door: Option<String>,
     silent_after_minutes: Option<u64>,
+    alert_after_minutes: Option<u64>,
+    #[serde(default)]
+    pretend: bool,
     homekit_id: Option<u64>,
     dimmable: Option<bool>,
     #[serde(default)]
@@ -608,6 +621,30 @@ impl File {
                     Some(rule) => Some(minutes_between("auto_lock", rule.delay_minutes, 1, 240)?),
                     None => None,
                 };
+                if !entry.pretend {
+                    let why = match self.warnings {
+                        None => "a lock needs [warnings], or nobody hears that it isn't locked",
+                        Some(_) => "there is no driver for a real lock yet",
+                    };
+                    return bad(format!(
+                        "{name}: {why}. Only a pretend one with `pretend = true` works"
+                    ));
+                }
+                let delay_minutes = rule.map_or(0, |rule| rule.delay_minutes);
+                let too_long = minutes_between(
+                    &format!("{name}: alert_after_minutes"),
+                    entry
+                        .alert_after_minutes
+                        .unwrap_or(delay_minutes + ALERT_AFTER_MINUTES),
+                    delay_minutes + ALERT_AFTER_AT_LEAST,
+                    ALERT_AFTER_AT_MOST,
+                )?;
+                if too_long + max_age.max(door_max_age) > minutes(ALERT_AFTER_AT_MOST) {
+                    return bad(format!(
+                        "{name}: `alert_after_minutes` and the longer `silent_after_minutes` of the \
+                         lock and {door} may only be {ALERT_AFTER_AT_MOST} minutes together"
+                    ));
+                }
                 Role::Lock {
                     door: door.as_str().into(),
                     limits: Limits {
@@ -616,6 +653,8 @@ impl File {
                         bolt_max_age: max_age,
                         confirm_within: CONFIRM_WITHIN,
                         tries: TRIES,
+                        too_long,
+                        believe_after: BELIEVE_AFTER,
                     },
                 }
             }
@@ -638,6 +677,11 @@ impl File {
                 return bad(format!("{name}: only a lock has `door`"));
             }
         };
+        if entry.kind != KindEntry::Lock && (entry.alert_after_minutes.is_some() || entry.pretend) {
+            return bad(format!(
+                "{name}: only a lock has `alert_after_minutes` and `pretend`"
+            ));
+        }
         if entry.dimmable.is_some() && entry.kind != KindEntry::Light {
             return bad(format!("{name}: only a light has `dimmable`"));
         }

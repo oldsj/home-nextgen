@@ -9,7 +9,7 @@
 
 use std::time::Duration;
 
-use rules::lock::{Act, Alert, Event, Keeper, Limits, Outcome, Report};
+use rules::lock::{Act, Alert, Event, Keeper, Limits, Look, Outcome, Report};
 use rules::{Allowed, Bolt, BoltOrder, Caller, Command, Door, Kind, Permission, Turn};
 
 // Small numbers, so that short sequences reach everything. One unit is a second.
@@ -18,6 +18,8 @@ const DOOR_MAX_AGE: u64 = 2;
 const BOLT_MAX_AGE: u64 = 3;
 const CONFIRM: u64 = 2;
 const TRIES: u8 = 2;
+const LOOK: u64 = 7;
+const BELIEVE: u64 = 2;
 
 const fn wanted(turn: Turn) -> Bolt {
     match turn {
@@ -30,15 +32,20 @@ fn seconds(n: u64) -> Duration {
     Duration::from_secs(n)
 }
 
-fn keeper() -> Keeper {
-    let limits = Limits {
+fn limits() -> Limits {
+    Limits {
         delay: Some(seconds(DELAY)),
         door_max_age: seconds(DOOR_MAX_AGE),
         bolt_max_age: seconds(BOLT_MAX_AGE),
         confirm_within: seconds(CONFIRM),
         tries: TRIES,
-    };
-    Keeper::new(limits, seconds(START))
+        too_long: seconds(LOOK),
+        believe_after: seconds(BELIEVE),
+    }
+}
+
+fn keeper() -> Keeper {
+    Keeper::new(limits(), seconds(START))
 }
 
 /// Far enough from zero for late reports and a clock that goes back.
@@ -195,6 +202,21 @@ struct Witness {
     /// When the bolt was last locked or the door open: a jam from before that is over.
     good_at: u64,
     touched: u64,
+    lately: Lately,
+    /// The bolt was out in an open door, and since then it wasn't seen unlocked.
+    may_lean: bool,
+}
+
+/// When the door was last known to be locked, on a clock that only ever goes on.
+#[derive(Clone, Default)]
+struct Lately {
+    clock: u64,
+    /// Since when it is, without a break.
+    locked_from: Option<u64>,
+    /// When that had last been so for long enough to believe it.
+    believed: u64,
+    /// A person's order to lock failed after that.
+    in_vain: bool,
 }
 
 /// How often things happened, so that a test that checks nothing is noticed.
@@ -206,6 +228,9 @@ struct Seen {
     not_confirmed: u64,
     gave_up: u64,
     refused: u64,
+    in_vain: u64,
+    not_locked: u64,
+    leaned: u64,
 }
 
 impl Witness {
@@ -220,7 +245,14 @@ impl Witness {
             jammed: false,
             good_at: START,
             touched: START,
+            lately: Lately::default(),
+            may_lean: false,
         }
+    }
+
+    fn is_locked(&self, now: u64) -> bool {
+        let is_so = (self.door.now(now), self.bolt.now(now));
+        is_so == (Some(Door::Closed), Some(Bolt::Locked)) && !self.may_lean
     }
 
     fn start_over(&mut self) {
@@ -231,6 +263,15 @@ impl Witness {
 
     /// Does one step with the keeper and checks every promise.
     fn check(&mut self, keeper: &mut Keeper, step: Step, seen: &mut Seen) -> Result<(), String> {
+        // What was known before still has to count now. Otherwise there was a gap.
+        let mut goes_on = match step {
+            Step::Wait(time) => self.is_locked(self.now + time),
+            Step::ClockBack(time) => {
+                self.now - time >= self.told && self.is_locked(self.now - time)
+            }
+            _ => self.is_locked(self.now),
+        };
+        let mut failed = false;
         let mut asked = None;
         let event = match step {
             Step::Wait(time) => {
@@ -284,6 +325,7 @@ impl Witness {
             }
         };
         let acts = keeper.step(seconds(self.now), event);
+        self.lately.clock += self.now.saturating_sub(self.told);
         self.told = self.now;
         seen.steps += 1;
 
@@ -333,6 +375,8 @@ impl Witness {
                     self.check_end(order, *outcome, step)?;
                     seen.ended_by_door += u64::from(*outcome == Outcome::DoorNotClosed);
                     seen.not_confirmed += u64::from(*outcome == Outcome::NotConfirmed);
+                    let is_fine = matches!(outcome, Outcome::Done | Outcome::Replaced);
+                    failed |= order.turn == Turn::Lock && !order.by_rule && !is_fine;
                 }
                 Act::Refuse => {
                     seen.refused += 1;
@@ -364,6 +408,15 @@ impl Witness {
                 return Err("an order without an answer lives on".into());
             }
         }
+        goes_on &= !failed;
+        self.may_lean |= door == Door::Open && bolt == Bolt::Locked;
+        self.may_lean &= bolt != Bolt::Unlocked;
+        if keeper.may_lean_on_bolt() != self.may_lean {
+            return Err("the bolt was out in an open door, or it wasn't".into());
+        }
+        let closed_and_out = door == Door::Closed && bolt == Bolt::Locked;
+        seen.leaned += u64::from(closed_and_out && self.may_lean);
+        self.check_lately(keeper.needs_a_look(), goes_on, failed, seen)?;
         if self.jammed && keeper.alert() != Some(Alert::Jammed) {
             return Err("a jam without an alert".into());
         }
@@ -386,6 +439,42 @@ impl Witness {
         }
         seen.gave_up += u64::from(keeper.alert() == Some(Alert::NotLocking));
         Ok(())
+    }
+
+    /// Somebody hears of it when the door isn't known to be locked for too long, or when a person's
+    /// order to lock fails. And nobody hears of it for another reason.
+    fn check_lately(
+        &mut self,
+        look: Look,
+        goes_on: bool,
+        failed: bool,
+        seen: &mut Seen,
+    ) -> Result<(), String> {
+        let is_locked = self.is_locked(self.now);
+        let lately = &mut self.lately;
+        if !is_locked {
+            lately.locked_from = None;
+        } else if !goes_on || lately.locked_from.is_none() {
+            lately.locked_from = Some(lately.clock);
+        }
+        let believed = |from| lately.clock - from >= BELIEVE;
+        if lately.locked_from.is_some_and(believed) {
+            lately.believed = lately.clock;
+            lately.in_vain = false;
+        }
+        lately.in_vain |= failed;
+        let too_long = lately.clock - lately.believed >= LOOK;
+        seen.not_locked += u64::from(too_long);
+        seen.in_vain += u64::from(lately.in_vain);
+        let right = Look {
+            lock_failed: lately.in_vain,
+            too_long,
+        };
+        if look == right {
+            Ok(())
+        } else {
+            Err(format!("{look:?} should be {right:?}"))
+        }
     }
 
     /// What the lock says about this order. What it said before a person's order is no answer.
@@ -552,6 +641,10 @@ fn millions_of_random_steps() {
         seen.rule_orders > 1000 && seen.gave_up > 1000 && seen.refused > 100,
         "{seen:?}"
     );
+    assert!(
+        seen.in_vain > 1000 && seen.not_locked > 1000 && seen.leaned > 1000,
+        "{seen:?}"
+    );
 }
 
 /// The promises above also hold for a rule that never locks. This one does.
@@ -623,6 +716,8 @@ fn every_limit_holds_to_the_millisecond() {
             bolt_max_age: seconds(1),
             confirm_within: Duration::from_millis(50),
             tries: TRIES,
+            too_long: Duration::from_millis(400),
+            believe_after: Duration::from_millis(30),
         };
         let mut keeper = Keeper::new(limits, at(0));
         assert_eq!(keeper.step(at(0), closed(0)), []);
@@ -661,6 +756,198 @@ fn every_limit_holds_to_the_millisecond() {
         let acts = keeper.step(at(ms), bolt(Bolt::Locked, ms));
         assert_eq!(acts, [Act::End(outcome)]);
     }
+}
+
+/// A day with the usual limits: auto-lock after ten minutes, silent after five, and a look after two
+/// hours. `says` is what is heard in a second. Returns when somebody first should look, in minutes.
+fn first_look(delay: Option<u64>, says: impl Fn(u64) -> Vec<Event>) -> Option<u64> {
+    let minutes = |n| seconds(60 * n);
+    let limits = Limits {
+        delay: delay.map(minutes),
+        door_max_age: minutes(5),
+        bolt_max_age: minutes(5),
+        confirm_within: seconds(20),
+        tries: 3,
+        too_long: minutes(120),
+        believe_after: minutes(1),
+    };
+    let mut keeper = Keeper::new(limits, seconds(0));
+    (0..24 * 3600).find_map(|second| {
+        for event in says(second).into_iter().chain([Event::Tick]) {
+            keeper.step(seconds(second), event);
+        }
+        (keeper.needs_a_look() != Look::default()).then_some(second / 60)
+    })
+}
+
+#[test]
+fn whatever_keeps_the_door_from_being_locked_somebody_hears_of_it() {
+    let door = |value, now| {
+        let at = seconds(now);
+        Event::Door(Report { value, at })
+    };
+    let bolt = |value, now| {
+        let at = seconds(now);
+        Event::Bolt(Report { value, at })
+    };
+    type Says<'a> = Box<dyn Fn(u64) -> Vec<Event> + 'a>;
+    let each_minute = |a: Door, b: Bolt| -> Says<'_> {
+        Box::new(move |now| match now % 60 {
+            0 => vec![door(a, now), bolt(b, now)],
+            _ => vec![],
+        })
+    };
+    let days: [(&str, Option<u64>, Says<'_>); 10] = [
+        ("nothing is heard at all", Some(10), Box::new(|_| vec![])),
+        (
+            "auto-lock is off",
+            None,
+            each_minute(Door::Closed, Bolt::Unlocked),
+        ),
+        (
+            "the door is open",
+            Some(10),
+            each_minute(Door::Open, Bolt::Unlocked),
+        ),
+        (
+            "the bolt is out in an open door",
+            Some(10),
+            each_minute(Door::Open, Bolt::Locked),
+        ),
+        (
+            "the bolt was out in an open door, and now the door leans on it",
+            Some(10),
+            Box::new(|now| match (now, now % 60) {
+                (0, _) => vec![door(Door::Open, now), bolt(Bolt::Locked, now)],
+                (_, 0) => vec![door(Door::Closed, now), bolt(Bolt::Locked, now)],
+                _ => vec![],
+            }),
+        ),
+        (
+            "the door sensor is dead",
+            Some(10),
+            Box::new(|now| match now % 60 {
+                0 => vec![bolt(Bolt::Unlocked, now)],
+                _ => vec![],
+            }),
+        ),
+        (
+            "the lock is silent",
+            Some(10),
+            Box::new(|now| match now % 60 {
+                0 => vec![door(Door::Closed, now)],
+                _ => vec![],
+            }),
+        ),
+        (
+            "the door sensor speaks a little too seldom",
+            Some(10),
+            Box::new(|now| match (now % 60, now % 310) {
+                (_, 0) => vec![door(Door::Closed, now)],
+                (0, _) => vec![bolt(Bolt::Unlocked, now)],
+                _ => vec![],
+            }),
+        ),
+        (
+            "the clock jumps all the time",
+            Some(10),
+            Box::new(|now| match (now % 540, now % 60) {
+                (0, _) => vec![Event::Forget],
+                (_, 1) => vec![door(Door::Closed, now), bolt(Bolt::Unlocked, now)],
+                _ => vec![],
+            }),
+        ),
+        (
+            "each time, the old word comes before the new one",
+            None,
+            Box::new(|now| match now % 60 {
+                0 => vec![
+                    door(Door::Closed, now),
+                    bolt(Bolt::Locked, now),
+                    bolt(Bolt::Unlocked, now),
+                ],
+                _ => vec![],
+            }),
+        ),
+    ];
+    for (what, delay, says) in days {
+        assert_eq!(first_look(delay, says), Some(120), "{what}");
+    }
+}
+
+/// People come and go all day, each time the door stands open for a while, and auto-lock works.
+#[test]
+fn an_ordinary_day_is_quiet() {
+    let look = first_look(Some(10), |now| {
+        // Every hour it is open for half an hour, then closed, and ten minutes later locked.
+        let (value, bolt) = match now / 60 % 60 {
+            0..30 => (Door::Open, Bolt::Unlocked),
+            30..40 => (Door::Closed, Bolt::Unlocked),
+            _ => (Door::Closed, Bolt::Locked),
+        };
+        let at = seconds(now);
+        let bolt = Report { value: bolt, at };
+        match now % 60 {
+            0 => vec![Event::Door(Report { value, at }), Event::Bolt(bolt)],
+            _ => vec![],
+        }
+    });
+    assert_eq!(look, None);
+}
+
+/// A person who asks for the door to be locked may be gone before anybody knows that it failed.
+#[test]
+fn an_order_to_lock_that_fails_is_told_at_once_and_until_the_door_is_locked() {
+    let hear = |keeper: &mut Keeper, now: u64, door: Door, bolt: Bolt| {
+        let at = seconds(START + now);
+        keeper.step(at, Event::Door(Report { value: door, at }));
+        keeper.step(at, Event::Bolt(Report { value: bolt, at }));
+    };
+    let at = |now: u64| seconds(START + now);
+    let mut keeper = keeper();
+    hear(&mut keeper, 0, Door::Closed, Bolt::Unlocked);
+    keeper.step(at(0), Event::Person(person(Turn::Lock)));
+    keeper.step(at(1), Event::Taken);
+    assert_eq!(keeper.needs_a_look(), Look::default());
+    let acts = keeper.step(at(2), Event::Tick);
+    assert_eq!(acts, [Act::End(Outcome::NotConfirmed)]);
+    assert!(keeper.needs_a_look().lock_failed);
+    // It is no alert of the bolt, and hides none.
+    assert_eq!(keeper.alert(), None);
+    // Neither a sleep nor an open door ends it, and a locked one only when it stays so.
+    keeper.step(at(2), Event::Forget);
+    hear(&mut keeper, 3, Door::Open, Bolt::Unlocked);
+    assert!(keeper.needs_a_look().lock_failed);
+    hear(&mut keeper, 4, Door::Closed, Bolt::Locked);
+    hear(&mut keeper, 5, Door::Closed, Bolt::Locked);
+    assert!(keeper.needs_a_look().lock_failed);
+    hear(&mut keeper, 6, Door::Closed, Bolt::Locked);
+    assert_eq!(keeper.needs_a_look(), Look::default());
+}
+
+/// Nothing but an unlocked bolt shows that a door that was open can really close again.
+#[test]
+fn a_door_that_closed_on_its_bolt_is_only_locked_after_an_unlock() {
+    let mut keeper = keeper();
+    let mut hear = |now: u64, door: Door, bolt: Bolt| {
+        let at = seconds(START + now);
+        keeper.step(at, Event::Door(Report { value: door, at }));
+        keeper.step(at, Event::Bolt(Report { value: bolt, at }));
+        keeper.may_lean_on_bolt()
+    };
+    assert!(!hear(0, Door::Closed, Bolt::Locked));
+    assert!(hear(1, Door::Open, Bolt::Locked));
+    // Silence, a jam and a sensor that isn't sure change nothing.
+    for (now, door, bolt) in [
+        (2, Door::Closed, Bolt::Locked),
+        (20, Door::Unknown, Bolt::Unknown),
+        (21, Door::Closed, Bolt::Jammed),
+        (22, Door::Closed, Bolt::Locked),
+    ] {
+        assert!(hear(now, door, bolt), "{now}");
+    }
+    assert!(!hear(23, Door::Closed, Bolt::Unlocked));
+    assert!(!hear(24, Door::Closed, Bolt::Locked));
 }
 
 /// After a sleep, or when the clock was set back, nobody knows how old an order is. An unlock from

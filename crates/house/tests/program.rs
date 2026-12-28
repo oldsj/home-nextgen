@@ -104,7 +104,7 @@ fn every_order_to_a_bolt_is_in_the_log() {
         listen = "127.0.0.1:0"
         devices = [
             {{ name = "sea-door", kind = "door", silent_after_minutes = 5 }},
-            {{ name = "sea-bolt", kind = "lock", door = "sea-door", silent_after_minutes = 5 }},
+            {{ name = "sea-bolt", kind = "lock", door = "sea-door", silent_after_minutes = 5, pretend = true }},
         ]
         callers = [{{ name = "captain", key_hash = "{}", may = ["read", "lock", "unlock"] }}]
         "#,

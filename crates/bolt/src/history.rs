@@ -11,7 +11,7 @@ use vstd::prelude::*;
 use crate::latest::Report;
 use crate::words::{Act, Event, Limits, Turn};
 #[cfg(verus_keep_ghost)]
-use crate::words::{Alert, Bolt, Door, Outcome};
+use crate::words::{Alert, Bolt, Door, Look, Outcome};
 
 verus! {
 
@@ -369,6 +369,83 @@ impl History {
     }
 }
 
+// ---------------------------------------------------------------------------------------------------------------------------
+// The words: locked
+// ---------------------------------------------------------------------------------------------------------------------------
+impl History {
+    /// The bolt was known to be out while the door was known to be open, and since then it wasn't known to be unlocked. So when the
+    /// door is "closed", it may only lean on its own bolt. Nothing else ends that: no sleep, and no silence.
+    pub open spec fn may_lean_on_bolt(self) -> bool
+        decreases self.moments.len(),
+    {
+        self.moments.len() > 0 && !self.bolt_known(self.now(), Bolt::Unlocked) && (self.before().may_lean_on_bolt()
+            || self.door_known(self.now(), Door::Open) && self.bolt_known(self.now(), Bolt::Locked))
+    }
+
+    /// At this time, the door is known to be closed and the bolt to be locked, and the bolt holds the door. Nothing less will do: a
+    /// bolt can be out in an open door, and then the lock says "locked" too.
+    pub open spec fn is_locked(self, time: int) -> bool {
+        self.door_known(time, Door::Closed) && self.bolt_known(time, Bolt::Locked) && !self.may_lean_on_bolt()
+    }
+
+    /// For how long the door has been known to be locked by now, without a break: right after each moment, and all the time up to
+    /// the next. A person's order to lock that failed is a break too, because then nobody knows what the lock's word is worth.
+    pub open spec fn locked_for(self) -> int
+        decreases self.moments.len(),
+    {
+        if self.moments.len() <= 1 || self.went_back(self.end()) || !self.before().is_locked(self.now()) || !self.is_locked(
+            self.now(),
+        ) || self.a_lock_failed() {
+            0
+        } else {
+            self.before().locked_for() + self.just_passed()
+        }
+    }
+
+    /// The time from the moment before the last to the last. A clock that was set back doesn't say how long that was.
+    pub open spec fn just_passed(self) -> int {
+        if self.moments.len() <= 1 || self.went_back(self.end()) {
+            0
+        } else {
+            self.now() - self.before().now()
+        }
+    }
+
+    /// The door is known to be locked, and that lasts. A "locked" that comes and goes isn't worth much.
+    pub open spec fn is_surely_locked(self) -> bool {
+        self.is_locked(self.now()) && self.locked_for() >= self.limits.believe_after
+    }
+
+    /// How much time has passed since that was last so, or since the start. Nothing else starts it over: no sleep, no clock that is
+    /// set back, no silence, no open door and no short "locked".
+    pub open spec fn not_locked_for(self) -> int
+        decreases self.moments.len(),
+    {
+        if self.moments.len() == 0 || self.is_surely_locked() {
+            0
+        } else {
+            self.before().not_locked_for() + self.just_passed()
+        }
+    }
+
+    /// A person's order to lock ended just now, and it isn't known that the lock did it. If a person gave the next order, that one
+    /// counts.
+    pub open spec fn a_lock_failed(self) -> bool {
+        exists|k: int, order: Order, outcome: Outcome| #[trigger] self.ends(k, order, outcome) && fails_to_lock(order, outcome)
+    }
+
+    /// That was so at some moment, and since then the door wasn't surely locked.
+    pub open spec fn was_asked_in_vain(self) -> bool
+        decreases self.moments.len(),
+    {
+        self.moments.len() > 0 && (self.a_lock_failed() || !self.is_surely_locked() && self.before().was_asked_in_vain())
+    }
+}
+
+pub open spec fn fails_to_lock(order: Order, outcome: Outcome) -> bool {
+    order.turn is Lock && !order.by_rule && !(outcome is Done) && !(outcome is Replaced)
+}
+
 pub open spec fn larger(a: int, b: int) -> int {
     if a >= b {
         a
@@ -512,6 +589,26 @@ impl History {
         0 <= k < self.last().acts.len() && self.last().acts[k] is Refuse
     }
 
+    /// 11. Somebody hears of it when the door isn't known to be locked, whatever the reason. When it wasn't surely locked at any
+    /// moment after moment `s`, and that is `limits.too_long` ago, somebody should look. And at once when a person's order to
+    /// lock fails.
+    pub open spec fn somebody_hears(self) -> bool {
+        &&& forall|s: int| #[trigger] self.not_locked_since(s) && self.now() - self.moments[s].now >= self.limits.too_long
+            ==> self.needs_a_look().too_long
+        &&& self.a_lock_failed() ==> self.needs_a_look().lock_failed
+    }
+
+    pub open spec fn not_locked_since(self, s: int) -> bool {
+        &&& 0 <= s <= self.end()
+        &&& forall|n: int| s < n <= self.end() ==> !(#[trigger] self.until(n)).is_surely_locked()
+    }
+
+    /// Both for as long as 11 needs them, and no longer. [`Keeper::needs_a_look`](crate::Keeper::needs_a_look) always gives this.
+    /// The alert of 6 has no part in it.
+    pub open spec fn needs_a_look(self) -> Look {
+        Look { lock_failed: self.was_asked_in_vain(), too_long: self.not_locked_for() >= self.limits.too_long }
+    }
+
     pub open spec fn keeps_every_promise(self) -> bool {
         &&& self.unlocks_only_for_a_person()
         &&& self.a_rule_waits()
@@ -523,6 +620,7 @@ impl History {
         &&& self.no_order_outlives_a_sleep()
         &&& self.every_reason_is_true()
         &&& self.a_person_is_answered()
+        &&& self.somebody_hears()
     }
 }
 

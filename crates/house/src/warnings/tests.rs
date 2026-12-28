@@ -10,7 +10,7 @@ use rules::{Bolt, Command, Door, Fan, Leak, Level, State, Turn};
 use tokio::time::{advance, timeout};
 
 use super::*;
-use crate::hub::{Driver, Job};
+use crate::hub::{Driver, Job, drive};
 use crate::pretend::{LeakMove, Pretend};
 use crate::{Front, Settings};
 use pretend_phone::{Mood, PretendPhone};
@@ -23,7 +23,7 @@ const HOUSE: &str = r#"
     devices = [
         { name = "sea-fan", kind = "fan", silent_after_minutes = 60 },
         { name = "sea-door", kind = "door", silent_after_minutes = 60 },
-        { name = "sea-bolt", kind = "lock", door = "sea-door", silent_after_minutes = 60 },
+        { name = "sea-bolt", kind = "lock", door = "sea-door", silent_after_minutes = 60, alert_after_minutes = 600, pretend = true },
         { name = "kelp-sink", kind = "leak", silent_after_minutes = 120 },
     ]
     auto_lock = [{ lock = "sea-bolt", delay_minutes = 10 }]
@@ -174,6 +174,84 @@ async fn a_jam_and_a_rule_that_gave_up_are_told() {
         while house.fan.jobs.try_recv().is_ok() {}
     }
     assert_eq!(house.told(), ["StillOn sea-fan"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_door_that_isnt_known_to_be_locked_is_told() {
+    // Nobody hears from the door or the bolt at all, and the settings say 600 minutes.
+    let mut house = House::new();
+    house.sink.link.report(State::Leak(Leak::Dry));
+    house.wait(599 * MINUTE).await;
+    house.told();
+    house.wait(MINUTE).await;
+    assert_eq!(house.told(), ["Lock sea-bolt"]);
+    // One report isn't enough, but a minute without a doubt is.
+    house.all_is_well();
+    house.wait(MINUTE - Duration::from_secs(1)).await;
+    assert_eq!(house.told(), ["QuietSensor kelp-sink over"]);
+    house.wait(Duration::from_secs(1)).await;
+    assert_eq!(house.told(), ["Lock sea-bolt over"]);
+
+    // At once, when a person asked for it and the lock says nothing.
+    house.bolt.link.report(State::Lock(Bolt::Unlocked));
+    let front = house.front.clone();
+    let lock = Command::Turn(Turn::Lock);
+    let sent = tokio::spawn(async move { front.send("sea-bolt", lock).await });
+    house.wait(Duration::from_secs(19)).await;
+    assert_eq!(house.told(), [""; 0]);
+    house.wait(Duration::from_secs(2)).await;
+    assert!(sent.await.unwrap().is_err());
+    assert_eq!(house.told(), ["Lock sea-bolt"]);
+}
+
+/// The door is open all day. What goes wrong then is told all the same, each time.
+#[tokio::test(start_paused = true)]
+async fn nothing_that_stands_hides_what_comes_later() {
+    let mut house = House::new();
+    house.wait(600 * MINUTE).await;
+    let told = |house: &House| {
+        let mut told = house.told();
+        told.retain(|it| it.starts_with("Lock"));
+        told
+    };
+    assert_eq!(told(&house), ["Lock sea-bolt"]);
+    house.bolt.link.report(State::Lock(Bolt::Jammed));
+    assert_eq!(told(&house), ["Lock sea-bolt"]);
+    house.bolt.link.report(State::Lock(Bolt::Jammed));
+    house.wait(MINUTE).await;
+    assert_eq!(told(&house), [""; 0]);
+    // The jam is over, and the rest isn't.
+    house.bolt.link.report(State::Lock(Bolt::Unlocked));
+    house.door.link.report(State::Door(Door::Open));
+    house.door.link.report(State::Door(Door::Closed));
+    assert_eq!(told(&house), [""; 0]);
+    for _ in 0..2 {
+        let front = house.front.clone();
+        let lock = Command::Turn(Turn::Lock);
+        let sent = tokio::spawn(async move { front.send("sea-bolt", lock).await });
+        house.wait(Duration::from_secs(21)).await;
+        assert!(sent.await.unwrap().is_err());
+        assert_eq!(told(&house), ["Lock sea-bolt"]);
+    }
+    // Auto-lock tries three times, and gives up.
+    for _ in 0..40 {
+        house.door.link.report(State::Door(Door::Closed));
+        house.bolt.link.report(State::Lock(Bolt::Unlocked));
+        house.wait(MINUTE).await;
+    }
+    assert_eq!(told(&house), ["Lock sea-bolt"]);
+    // And then it comes again every 12 hours, until the door is known to be locked.
+    house.wait(11 * 60 * MINUTE).await;
+    assert_eq!(told(&house), [""; 0]);
+    house.wait(60 * MINUTE).await;
+    assert_eq!(told(&house), ["Lock sea-bolt"]);
+    house.wait(12 * 60 * MINUTE).await;
+    assert_eq!(told(&house), ["Lock sea-bolt"]);
+    house.all_is_well();
+    house.wait(MINUTE).await;
+    assert_eq!(told(&house), ["Lock sea-bolt over"]);
+    house.wait(MINUTE).await;
+    assert_eq!(told(&house), [""; 0]);
 }
 
 /// A sensor that is wet and dry all the time, and ends as wet.
@@ -492,7 +570,7 @@ async fn a_house_with_warnings_in_its_settings_sends_them() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn it_is_not_well_when_a_text_is_stuck_or_the_rules_are() {
+async fn it_is_not_well_when_a_text_is_stuck_or_the_rules_are_or_a_driver_broke() {
     let mut house = House::new();
     let mut queue = Queue::new(PACE);
     let why = |house: &House, queue: &Queue| not_well(&house.hub, queue).map(|it| it.to_string());
@@ -509,6 +587,10 @@ async fn it_is_not_well_when_a_text_is_stuck_or_the_rules_are() {
     assert_eq!(why(&house, &queue), None);
     advance(Duration::from_secs(11)).await;
     assert!(why(&house, &queue).unwrap().contains("rules"));
+    house.wait(MINUTE).await;
+    assert_eq!(why(&house, &queue), None);
+    drive(vec![house.fan.link.clone()], async {}).await;
+    assert!(why(&house, &queue).unwrap().contains("driver"));
 }
 
 #[test]

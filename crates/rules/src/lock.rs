@@ -12,7 +12,7 @@ use std::time::Duration;
 use crate::access::BoltOrder;
 use crate::device::{Bolt, Door, Turn};
 
-pub use bolt::{Alert, Outcome};
+pub use bolt::{Alert, Look, Outcome};
 
 /// Something a sensor said, with the time it was true, which can be before it arrived.
 /// All times here count from the same moment, such as the start of the service.
@@ -87,6 +87,12 @@ pub struct Limits {
     pub confirm_within: Duration,
     /// Auto-lock stops after this many orders in a row that didn't lock.
     pub tries: u8,
+    /// Somebody should look when the door wasn't known to be locked for this long, whatever the
+    /// reason.
+    pub too_long: Duration,
+    /// That time only starts over when the door is known to be locked for this long without a
+    /// break.
+    pub believe_after: Duration,
 }
 
 #[derive(Debug)]
@@ -132,6 +138,7 @@ impl fmt::Debug for Keeper {
             .field("bolt", &self.bolt())
             .field("tries", &self.tries())
             .field("alert", &self.alert())
+            .field("look", &self.needs_a_look())
             .finish_non_exhaustive()
     }
 }
@@ -146,6 +153,8 @@ impl Keeper {
             bolt_max_age: nanoseconds(limits.bolt_max_age),
             confirm_within: nanoseconds(limits.confirm_within),
             tries: limits.tries,
+            too_long: nanoseconds(limits.too_long),
+            believe_after: nanoseconds(limits.believe_after),
         };
         Self(bolt::Keeper::new(limits, nanoseconds(now)))
     }
@@ -163,6 +172,20 @@ impl Keeper {
     #[must_use]
     pub fn alert(&self) -> Option<Alert> {
         self.0.alert()
+    }
+
+    /// Whether the door hasn't been known to be locked for too long, or a person's order to lock
+    /// failed. That stands beside the alert.
+    #[must_use]
+    pub fn needs_a_look(&self) -> Look {
+        self.0.needs_a_look()
+    }
+
+    /// The bolt was out in an open door, and wasn't known to be unlocked since then. So a closed door
+    /// may only lean on it, and doesn't count as locked.
+    #[must_use]
+    pub fn may_lean_on_bolt(&self) -> bool {
+        self.0.may_lean_on_bolt()
     }
 
     /// How many orders auto-lock has given since the bolt was last locked or the door open. After

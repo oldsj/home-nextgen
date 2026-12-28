@@ -40,6 +40,10 @@ pub struct Limits {
     pub confirm_within: u64,
     /// Auto-lock stops after this many orders in a row that didn't lock.
     pub tries: u8,
+    /// When the door wasn't known to be locked for this long, somebody should look.
+    pub too_long: u64,
+    /// That time only starts over when the door is known to be locked for this long without a break.
+    pub believe_after: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -89,6 +93,16 @@ pub enum Alert {
     Jammed,
     /// Auto-lock used up its tries, and the door is still unlocked.
     NotLocking,
+}
+
+/// Why somebody should look at the door itself, whatever the reason. It stands beside the [`Alert`], and neither hides the other.
+/// It ends only when the door is known to be locked, and stays so for a moment.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Look {
+    /// A person asked for the door to be locked, and it didn't come to it.
+    pub lock_failed: bool,
+    /// It hasn't been known to be locked for too long.
+    pub too_long: bool,
 }
 
 } // verus!
