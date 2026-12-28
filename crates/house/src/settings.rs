@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
+use rules::heats_again::{self, HeatsAgain};
 use rules::lock::Limits;
 use rules::timed::{Days, Timed, WINDOW_SECONDS, Weekday};
 use rules::{Caller, Kind, Permission};
@@ -26,6 +27,8 @@ const TRIES: u8 = 3;
 /// A fan, a light or a plug that said nothing for this long is unknown, unless the settings say
 /// otherwise. A Bond is asked every 10 seconds, and a device on a radio every minute.
 const SILENT_AFTER: Duration = Duration::from_secs(5 * 60);
+/// More than any plug can take. A meter that says more is wrong.
+pub(crate) const MAX_WATTS: u32 = 20_000;
 /// Longer than any name that somebody gives a device.
 const MAX_TOPIC: usize = 200;
 
@@ -38,7 +41,9 @@ pub struct Settings {
     pub(crate) callers: Vec<Known>,
     /// The rules at a set time, each with its name.
     pub(crate) timed: Vec<(Arc<str>, Timed)>,
-    /// The time zone that they mean.
+    /// The rules for plugs that heat again, each with its name.
+    pub(crate) heats_again: Vec<(Arc<str>, HeatsAgain)>,
+    /// The time zone that the rules at a set time mean.
     pub(crate) zone: TimeZone,
     /// Until this file is there, the computer's clock can be wrong, and they don't run.
     pub(crate) clock_is_set_file: Option<PathBuf>,
@@ -130,6 +135,8 @@ pub(crate) struct OnRadio {
     pub topic: String,
     /// When it said nothing for this long, it is unknown.
     pub max_age: Duration,
+    /// Its watts matter to a rule.
+    pub measured: bool,
 }
 
 impl Apple {
@@ -206,6 +213,8 @@ struct File {
     #[serde(default)]
     timed: Vec<TimedEntry>,
     #[serde(default)]
+    heats_again: Vec<HeatsAgainEntry>,
+    #[serde(default)]
     auto_lock: Vec<AutoLockEntry>,
     #[serde(default)]
     callers: Vec<CallerEntry>,
@@ -230,6 +239,8 @@ struct DeviceEntry {
     silent_after_minutes: Option<u64>,
     homekit_id: Option<u64>,
     dimmable: Option<bool>,
+    #[serde(default)]
+    has_meter: bool,
     zigbee: Option<String>,
     zwave: Option<String>,
 }
@@ -372,6 +383,16 @@ struct TimedEntry {
     devices: Vec<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HeatsAgainEntry {
+    name: String,
+    plug: String,
+    watts: u32,
+    seconds: u64,
+    after_minutes: u64,
+}
+
 #[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum TurnEntry {
@@ -502,6 +523,7 @@ impl Settings {
             bonds: file.bonds()?,
             mqtt: file.mqtt(&devices)?,
             timed: file.timed(&zone)?,
+            heats_again: file.heats_again(&devices)?,
             zone,
             clock_is_set_file: file.clock_is_set_file.clone(),
             apple: file.apple(&devices, &callers)?,
@@ -575,6 +597,11 @@ impl File {
         };
         if entry.dimmable.is_some() && entry.kind != KindEntry::Light {
             return bad(format!("{name}: only a light has `dimmable`"));
+        }
+        if entry.has_meter && (entry.kind != KindEntry::Plug || entry.zwave.is_some()) {
+            return bad(format!(
+                "{name}: only a plug has a meter, and not on Z-Wave yet"
+            ));
         }
         Ok(DeviceSettings {
             name: name.as_str().into(),
@@ -694,6 +721,7 @@ impl File {
                 speech,
                 topic: topic.clone(),
                 max_age,
+                measured: self.heats_again.iter().any(|rule| rule.plug == *name),
             });
         }
         let Some(entry) = &self.mqtt else {
@@ -824,7 +852,11 @@ impl File {
     }
 
     fn timed(&self, zone: &TimeZone) -> Result<Vec<(Arc<str>, Timed)>, BadSettings> {
-        unique("timed", self.timed.iter().map(|entry| &entry.name))?;
+        let names = self.timed.iter().map(|entry| &entry.name);
+        unique(
+            "rule",
+            names.chain(self.heats_again.iter().map(|entry| &entry.name)),
+        )?;
         let mut rules: Vec<_> = (self.timed.iter())
             .map(|entry| Ok((entry.name.as_str().into(), self.timed_rule(entry)?)))
             .collect::<Result<_, _>>()?;
@@ -864,6 +896,46 @@ impl File {
             for name in &heaters {
                 rule.watch(name);
             }
+        }
+        Ok(rules)
+    }
+
+    fn heats_again(
+        &self,
+        devices: &[DeviceSettings],
+    ) -> Result<Vec<(Arc<str>, HeatsAgain)>, BadSettings> {
+        unique(
+            "heats_again for",
+            self.heats_again.iter().map(|rule| &rule.plug),
+        )?;
+        let mut rules = Vec::new();
+        for entry in &self.heats_again {
+            let place = format!("heats_again {}", entry.name);
+            let plug = self.find(&entry.plug, KindEntry::Plug, &place)?;
+            if !plug.has_meter {
+                return bad(format!(
+                    "{place}: {} has to say `has_meter = true`, and to have one",
+                    entry.plug
+                ));
+            }
+            if !(1..=MAX_WATTS).contains(&entry.watts) || !(1..=3600).contains(&entry.seconds) {
+                return bad(format!(
+                    "{place}: `watts` is 1 to {MAX_WATTS}, and `seconds` 1 to 3600"
+                ));
+            }
+            let role = devices.iter().find(|device| *device.name == *entry.plug);
+            let max_age = match role.map(|device| &device.role) {
+                Some(Role::Ordinary { max_age, .. }) => *max_age,
+                _ => SILENT_AFTER,
+            };
+            let limits = heats_again::Limits {
+                watts: entry.watts,
+                lasts: Duration::from_secs(entry.seconds),
+                after: minutes_between(&place, entry.after_minutes, 1, 24 * 60)?,
+                max_age,
+            };
+            let rule = HeatsAgain::new(entry.plug.as_str().into(), limits);
+            rules.push((entry.name.as_str().into(), rule));
         }
         Ok(rules)
     }

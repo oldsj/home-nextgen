@@ -60,6 +60,9 @@ homekit_id = 6
 name = "whale-kettle"
 kind = "plug"
 homekit_id = 7
+# It says how many watts it uses, and a rule below wants to know. Only on Zigbee, so as long as this is a
+# pretend plug, that rule has nothing to do.
+has_meter = true
 
 [[devices]]
 name = "driftwood-door"
@@ -151,6 +154,16 @@ name = "kettle-off"
 at = "07:20"
 turn = "off"
 devices = ["whale-kettle"]
+
+# Turn a plug off when what is behind it starts to heat again: at least so many `watts`, for so many
+# `seconds`, and only after the plug has been on for `after_minutes` without a break. That has to be longer
+# than the first heating takes, pauses included. The plug needs `has_meter = true`, and a real meter.
+[[heats_again]]
+name = "kettle-again"
+plug = "whale-kettle"
+watts = 700
+seconds = 20
+after_minutes = 25
 
 # Lock when the door has been closed and the bolt unlocked for this long.
 [[auto_lock]]

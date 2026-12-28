@@ -13,6 +13,7 @@ use std::time::{Duration, SystemTime};
 use jiff::civil::date;
 use jiff::tz::TimeZone;
 use jiff::{Timestamp, ZonedDateTime};
+use rules::heats_again::{Act as Heating, HeatsAgain};
 use rules::lock::{Act, Alert, Event, Keeper, Latest, Outcome, Report};
 use rules::timed::{self, LocalTime, Timed};
 use rules::{Allowed, BoltOrder, Caller, Command, Denied, Door, Kind, Leak, Permission};
@@ -195,6 +196,12 @@ impl Link {
         self.hub.report(&self.name, Some(state), at);
     }
 
+    /// How many watts a plug used at that time, or `None` when what it says makes no sense. Only a rule
+    /// hears of it: it is no part of the state, and no caller can see it.
+    pub fn measured(&self, watts: Option<u32>, at: Instant) {
+        self.hub.measured(&self.name, watts, at);
+    }
+
     /// This leak sensor was wet, and nobody knows when, or whether it still is. That is worth a warning,
     /// and it changes nothing that is known.
     pub fn was_wet(&self) {
@@ -241,6 +248,7 @@ struct Core {
     callers: Vec<Known>,
     /// The rules at a set time, each with its name.
     timed: Vec<(Arc<str>, Timed)>,
+    heats_again: Vec<(Arc<str>, HeatsAgain)>,
     /// The steady clock and the wall clock at the last event.
     last: (Instant, SystemTime),
     /// How often the computer slept, or its clock jumped.
@@ -439,6 +447,7 @@ impl Hub {
                     devices: slots,
                     callers: settings.callers,
                     timed: settings.timed,
+                    heats_again: settings.heats_again,
                     last: (start, wall_clock(start)),
                     sleeps: 0,
                     ticked: None,
@@ -547,6 +556,7 @@ impl Hub {
                 }
             }
             core.timed(now, local);
+            core.heats_again(now);
         });
     }
 
@@ -624,6 +634,20 @@ impl Hub {
         });
     }
 
+    fn measured(&self, name: &str, watts: Option<u32>, at: Instant) {
+        // From before the start, it says nothing.
+        let Some(at) = at.checked_duration_since(self.inner.start) else {
+            return;
+        };
+        self.with(|core, now| {
+            for (_, rule) in &mut core.heats_again {
+                if **rule.plug() == *name {
+                    rule.measured(at.min(now), watts);
+                }
+            }
+        });
+    }
+
     fn was_wet(&self, name: &str) {
         self.with(|core, _| {
             let Some(slot) = core.slot(name) else { return };
@@ -656,6 +680,7 @@ impl Hub {
             devices,
             warnings,
             timed,
+            heats_again,
             ..
         } = &mut *core;
         for slot in devices {
@@ -665,6 +690,11 @@ impl Hub {
                 slot.warn(&device, warnings);
                 for (_, rule) in &mut *timed {
                     rule.changed(&device.name, device.state.is_on());
+                }
+                for (_, rule) in &mut *heats_again {
+                    if *rule.plug() == device.name {
+                        rule.changed(now, device.state.is_on());
+                    }
                 }
                 // An error only means that nobody listens.
                 let _ = self.inner.changes.send(device.clone());
@@ -700,6 +730,9 @@ impl Core {
         for (_, rule) in &mut self.timed {
             rule.lose_sight();
         }
+        for (_, rule) in &mut self.heats_again {
+            rule.forget();
+        }
         for slot in &mut self.devices {
             if let Some(listening) = &mut slot.listening {
                 listening.heard = now;
@@ -724,13 +757,7 @@ impl Core {
             };
             let due = timed.tick(local, |name| {
                 let slot = self.devices.iter().find(|slot| *slot.name == *name)?;
-                let What::Ordinary(latest) = &slot.known else {
-                    return None;
-                };
-                Some(timed::Known {
-                    on: latest.get(now)?.is_on()?,
-                    age: now.saturating_sub(latest.at()),
-                })
+                slot.is_on(now)
             });
             let on = timed.turns_on();
             let (turn, is) = if on { ("on", "off") } else { ("off", "on") };
@@ -756,15 +783,32 @@ impl Core {
                 let Some(slot) = slots.find(|slot| slot.name == name) else {
                     continue;
                 };
-                let (answer, answered) = oneshot::channel();
-                let job = SetJob::new(setting, self.sleeps, answer);
-                let _ = slot.jobs.try_send(Job::Set(job));
-                let rule = Arc::clone(rule);
-                tokio::spawn(async move {
-                    if let Err(why) = wait(answered).await {
-                        log(format_args!("{rule}: {name} may still be {is}: {why}"));
-                    }
-                });
+                slot.obey(rule, setting, is, self.sleeps);
+            }
+        }
+    }
+
+    fn heats_again(&mut self, now: Duration) {
+        for (rule, heats) in &mut self.heats_again {
+            let name = Arc::clone(heats.plug());
+            let mut slots = self.devices.iter();
+            let Some(slot) = slots.find(|slot| slot.name == name) else {
+                continue;
+            };
+            match heats.tick(now, slot.is_on(now)) {
+                Some(Heating::Order(setting)) => {
+                    log(format_args!(
+                        "{rule}: turning off {name}: it started to heat again"
+                    ));
+                    slot.obey(rule, setting, "on", self.sleeps);
+                }
+                Some(Heating::GiveUp) => {
+                    log(format_args!(
+                        "{rule}: gave up on {name}: it wasn't seen to turn off"
+                    ));
+                    self.warnings.tell(Warning::StillOn, &name, false);
+                }
+                None => {}
             }
         }
     }
@@ -785,6 +829,30 @@ impl Slot {
             state,
             alert,
         }
+    }
+
+    /// Whether a fan, a light or a plug is on, and how old that is.
+    fn is_on(&self, now: Duration) -> Option<timed::Known> {
+        let What::Ordinary(latest) = &self.known else {
+            return None;
+        };
+        Some(timed::Known {
+            on: latest.get(now)?.is_on()?,
+            age: now.saturating_sub(latest.at()),
+        })
+    }
+
+    /// Sends a rule's order. `is`: how the device stays when it doesn't work.
+    fn obey(&self, rule: &Arc<str>, setting: Setting, is: &'static str, sleeps: u64) {
+        let (answer, answered) = oneshot::channel();
+        let job = SetJob::new(setting, sleeps, answer);
+        let _ = self.jobs.try_send(Job::Set(job));
+        let (rule, name) = (Arc::clone(rule), Arc::clone(&self.name));
+        tokio::spawn(async move {
+            if let Err(why) = wait(answered).await {
+                log(format_args!("{rule}: {name} may still be {is}: {why}"));
+            }
+        });
     }
 
     /// Something was heard from it. `true`: after it had been quiet for too long.
@@ -1004,6 +1072,13 @@ impl Front {
                         if timed.overruled(name) {
                             log(format_args!(
                                 "{rule}: leaving {name} alone today, because somebody gave it an order"
+                            ));
+                        }
+                    }
+                    for (rule, heats) in &mut core.heats_again {
+                        if **heats.plug() == *name && heats.overruled(now) {
+                            log(format_args!(
+                                "{rule}: leaving {name} alone, because somebody gave it an order"
                             ));
                         }
                     }
@@ -1726,6 +1801,91 @@ mod tests {
         }
         for driver in [&mut kettle, &mut pump, &mut fan] {
             assert!(driver.jobs.try_recv().is_err(), "no order");
+        }
+    }
+
+    /// A plug with a meter that said "on" and few watts for ten minutes, and a rule that wants that.
+    async fn warm_plug() -> (Hub, Driver) {
+        const PLUG: &str = r#"
+            listen = "127.0.0.1:0"
+            time_zone = "UTC"
+            devices = [{ name = "sea-kettle", kind = "plug", has_meter = true }]
+            heats_again = [
+                { name = "sea-warm", plug = "sea-kettle", watts = 800, seconds = 20, after_minutes = 10 },
+            ]
+            timed = [
+                { name = "sea-early", at = "12:00", turn = "on", devices = ["sea-kettle"] },
+                { name = "sea-late", at = "13:00", turn = "off", devices = ["sea-kettle"] },
+            ]
+            callers = [{ name = "captain", may = ["read", "control", "pretend"] }]
+        "#;
+        let (hub, drivers) = Hub::new(Settings::parse(PLUG).unwrap());
+        let mut plug = drivers.into_iter().next().unwrap();
+        plug.link.report(State::Plug(Some(true)));
+        assert_eq!(uses(&hub, &mut plug, 600, 50).await, 0);
+        (hub, plug)
+    }
+
+    /// The plug is on and says so with its watts, every second. Returns how many orders came.
+    async fn uses(hub: &Hub, plug: &mut Driver, seconds: u32, watts: u32) -> usize {
+        for _ in 0..seconds {
+            advance(TICK).await;
+            plug.link.report(State::Plug(Some(true)));
+            plug.link.measured(Some(watts), Instant::now());
+            hub.tick(LocalTime {
+                day: 1,
+                second: NOON.second - 60,
+            });
+        }
+        std::iter::from_fn(|| plug.jobs.try_recv().ok())
+            .map(|job| match job {
+                Job::Set(job) => assert_eq!(job.order.setting, OFF),
+                Job::Bolt(_) => panic!("there is no bolt"),
+            })
+            .count()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_plug_that_heats_again_goes_off_and_no_caller_hears_of_its_watts() {
+        let (hub, mut plug) = warm_plug().await;
+        let front = hub.front("captain").unwrap();
+        let mut changes = front.changes();
+        let on = State::Plug(Some(true));
+        assert_eq!(changes.next().await.state, on);
+        let before = front.devices();
+        assert_eq!(uses(&hub, &mut plug, 25, 900).await, 1);
+        assert_eq!(front.devices(), before);
+        assert!(timeout(TICK, changes.next()).await.is_err());
+
+        // A rule for a set time still turns it on when its time comes, and that isn't undone.
+        plug.link.report(State::Plug(Some(false)));
+        for second in [NOON.second - 1, NOON.second] {
+            hub.tick(LocalTime { day: 1, second });
+        }
+        let Ok(Job::Set(job)) = plug.jobs.try_recv() else {
+            panic!("no order")
+        };
+        assert_eq!(job.order.setting, ON);
+        assert_eq!(uses(&hub, &mut plug, 500, 900).await, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_person_and_a_sleep_start_the_time_of_a_plug_again() {
+        for sleeps in [true, false] {
+            let (hub, mut plug) = warm_plug().await;
+            if sleeps {
+                hub.core().last.1 -= Duration::from_secs(3600);
+            } else {
+                let front = hub.front("captain").unwrap();
+                let on = Command::Set(ON);
+                tokio::spawn(async move { front.send("sea-kettle", on).await });
+                tokio::task::yield_now().await;
+                assert!(plug.jobs.try_recv().is_ok());
+            }
+            assert_eq!(uses(&hub, &mut plug, 10, 50).await, 0);
+            assert_eq!(uses(&hub, &mut plug, 500, 900).await, 0, "{sleeps}");
+            assert_eq!(uses(&hub, &mut plug, 100, 50).await, 0);
+            assert_eq!(uses(&hub, &mut plug, 25, 900).await, 1, "{sleeps}");
         }
     }
 }

@@ -140,6 +140,21 @@ Not there yet: color, groups, a wall switch with two buttons, and fans on a radi
 
 Nothing is remembered over a restart. So in the night when an hour comes twice, a restart between the two makes an "on" in that hour possible a second time.
 
+**When a plug heats again** (`[[heats_again]]`). A machine with a warming plate heats once because somebody wants it, and later again and again, to keep warm what nobody drinks. The next time it starts, this rule turns its plug off. The plug has to say how many watts it uses, and the settings name three numbers: from how many watts it heats, for how many seconds that has to last, and for how many minutes the plug must have been on before a start counts.
+
+- Only a new start counts: the watts were known to be below the limit, and then weren't. So a first heating that takes longer than the minutes isn't cut off. But one with a pause in it is, when it goes on after the minutes are over. So they have to be longer than the whole first heating, pauses included.
+- Without knowing the plug and its watts, it gives no order. After a gap, a sleep, a restart, or an order from a person, the minutes start over. The time of day doesn't matter, so neither does a clock that isn't right yet.
+- It can only turn off, and only a plug. It tries up to five times, a minute apart, and then gives up with a [warning](#warnings-on-a-phone). It leaves the plug alone as soon as it is off, or a person gives it an order.
+- It can stand beside rules at a set time for the same plug. An "on" whose time comes after this "off" still turns the plug on, and the minutes start over.
+- **The watts stay inside.** Only this rule gets them. They aren't in the API, in Apple Home or in the log.
+
+It saves some power, and can't promise more. The watts come from Zigbee2MQTT, as `power`, and only for a plug that a rule names:
+
+- Every message holds the last watts that Zigbee2MQTT remembers, with a new time, whatever the message is about. So nobody can tell old watts from new ones that didn't change. Some plugs say them only after a change, some minutes late, and some only when Zigbee2MQTT asks. We don't ask: many can't be asked, and an answer about the watts would look like one about an order.
+- So a short heating can be missed. And when "the watts are low again" got lost, a short one looks long, and the plug goes off for that.
+- `null`, text, less than nothing and more than 20,000 are unknown. The plug itself stays known. A plug that never says its watts is never turned off, and nobody is told.
+- Not on Z-Wave: there the watts have a topic and a time of their own, and nothing here listens to that yet.
+
 **A clock that isn't right yet.** A small computer without a battery for its clock doesn't know the time after a power cut. It goes on from an old time, which looks fine, until it has asked the network. `clock_is_set_file` names a file that exists from then on, such as the one that systemd-timesyncd makes. Until it is there, no rule at a set time runs. The log says so once, and once more when they begin. Without the internet they never begin. Without the setting, the clock is trusted from the start.
 
 When the clock is set, it jumps, and that looks like a sleep. Everything is unknown until each device speaks again, orders on their way are dropped, auto-lock starts its delay again, and a leak sensor gets its whole quiet time again. An "off" still runs if its ten minutes aren't over, and an "on" whose time has passed is skipped. Before that, what a radio program says can come from "the future", and then it isn't believed. A warning may not get out either, because TLS needs the right date.
@@ -198,7 +213,7 @@ Four things need a person, wherever they are. Each is one short text, sent throu
 | Water | A leak sensor is wet | "Kelp sink: there is water." |
 | The lock | The bolt jammed, or auto-lock gave up | "Barnacle bolt needs a look." |
 | A quiet leak sensor | It has said nothing for as long as the settings allow. With an empty battery it wouldn't warn either | "Kelp sink went quiet. It wouldn't notice water now." |
-| An "off" at a set time | It gave up on a fan, a light or a plug. Or nobody was there at that time, and a plug that a rule turns on is still on | "Gull fan may still be on. A rule couldn't turn it off." |
+| An "off" at a set time | It gave up on a fan, a light or a plug. Or nobody was there at that time, and a plug that a rule turns on is still on. The same text comes when a plug that heats again didn't turn off | "Gull fan may still be on. A rule couldn't turn it off." |
 
 **No text says who is home.** So there is none about a door, none that says whether it is locked, and none when something is over, because then somebody was there. When a warning comes can still say a little: a bolt that jams was moving.
 

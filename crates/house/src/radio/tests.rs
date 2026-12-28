@@ -732,6 +732,30 @@ fn a_message_counts_from_when_the_device_was_heard() {
 }
 
 #[test]
+fn odd_watts_are_unknown_and_say_nothing_against_the_plug() {
+    let read = |kind, power: &str| {
+        let message = format!(r#"{{"state":"ON","last_seen":1000{power}}}"#);
+        let said = zigbee::read(kind, false, message.as_bytes()).unwrap();
+        assert_eq!(said.on, Some(true));
+        said.watts
+    };
+    for (power, watts) in [
+        ("0", Watts::Known(0)),
+        ("799.6", Watts::Known(800)),
+        ("null", Watts::Odd),
+        ("\"900\"", Watts::Odd),
+        ("-3276.8", Watts::Odd),
+        ("65535", Watts::Odd),
+        ("1e300", Watts::Odd),
+    ] {
+        let power = format!(r#","power":{power}"#);
+        assert_eq!(read(Kind::Plug, &power), Some(watts), "{power}");
+        assert_eq!(read(Kind::Light, &power), None);
+    }
+    assert_eq!(read(Kind::Plug, ""), None);
+}
+
+#[test]
 fn a_sensor_on_z_wave_says_it_in_numbers() {
     let read = |kind, value: Value| {
         let message = json!({ "time": 1, "value": value }).to_string();

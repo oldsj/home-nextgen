@@ -23,7 +23,7 @@ use tokio::time::{Instant, sleep, sleep_until};
 use crate::hub::{Driver, Link, SendError};
 use crate::log;
 use crate::settings::{self, Speech};
-use heard::{Heard, Session, Trouble};
+use heard::{Heard, Said, Session, Trouble, Watts};
 use lamp::Lamp;
 use mqtt::{Client, Event, Message, Problem};
 pub(crate) use mqtt::{Password, read_password};
@@ -137,6 +137,7 @@ pub(crate) async fn run(
             link: link.clone(),
             kind,
             dimmable,
+            measured: device.measured,
             speech,
             topic: topics.state.clone(),
             status_topic: topics.status.clone(),
@@ -391,6 +392,8 @@ struct Thing {
     link: Link,
     kind: Kind,
     dimmable: bool,
+    /// Its watts matter to a rule.
+    measured: bool,
     speech: Speech,
     topic: String,
     status_topic: Option<String>,
@@ -460,6 +463,11 @@ impl Thing {
             }
         }
         if self.is_lamp() {
+            if self.measured
+                && let Some(said) = said
+            {
+                self.pass_on_watts(&said);
+            }
             return;
         }
         let known = {
@@ -482,6 +490,19 @@ impl Thing {
                     self.was_wet(heard, message.retained);
                 }
             }
+        }
+    }
+
+    /// From here, not from the task of the plug: that one looks only at the newest message, and is busy
+    /// during an order. A rule has to see each time that the watts were low.
+    fn pass_on_watts(&self, said: &Said) {
+        let heard = self.heard.borrow();
+        // Otherwise it was an old message, or one that isn't believed.
+        let at = heard.at().filter(|_| heard.stamp() == said.heard);
+        match (said.watts, at) {
+            (Some(Watts::Known(watts)), Some(at)) => self.link.measured(Some(watts), at),
+            (Some(Watts::Odd), Some(at)) => self.link.measured(None, at),
+            _ => {}
         }
     }
 
