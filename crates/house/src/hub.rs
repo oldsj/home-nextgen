@@ -25,6 +25,7 @@ use crate::bond;
 use crate::keys::KeyHash;
 use crate::pretend::{self, Pretend};
 use crate::radio;
+use crate::screen_time::{self, App};
 use crate::settings::{BadSettings, Known, Role, Settings};
 use crate::warnings::{self, News, Phone, Unread, What as Warning};
 use crate::{log, record};
@@ -326,8 +327,8 @@ impl Hub {
     /// inside a Tokio runtime, and then keep [`Hub::run`] going.
     ///
     /// # Errors
-    /// When a file with a Bond's token, the broker's password, or one for the warnings, is missing or
-    /// wrong. Then nothing has started.
+    /// When a file with a Bond's token, the broker's password, or one for the warnings or for screen time,
+    /// is missing or wrong. Then nothing has started.
     pub fn start(settings: Settings) -> Result<Self, BadSettings> {
         Self::start_at(settings, bond::PACE, radio::PACE)
     }
@@ -347,10 +348,18 @@ impl Hub {
             .transpose()?;
         let phone = settings.warnings.take();
         let phone = phone.map(|it| Phone::open(&it)).transpose()?;
+        let app = settings.screen_time.take();
+        let app = app.map(|it| Ok((App::open(&it, screen_time::PACE)?, it.tvs)));
+        let app = app.transpose()?;
         let (hub, mut drivers) = Self::new(settings);
+        let mut unread = None;
         if let Some(phone) = phone {
             let news = hub.warn();
+            unread = Some(Arc::clone(&news));
             tokio::spawn(warnings::run(phone, news, hub.clone(), warnings::PACE));
+        }
+        if let Some((app, tvs)) = app {
+            screen_time::start(app, tvs, unread);
         }
         let mut take = |name: &str| {
             let mut all = drivers.iter();

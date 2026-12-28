@@ -2,8 +2,10 @@
 
 #![allow(clippy::unwrap_used)]
 
-use std::io::{BufRead as _, BufReader, Write as _};
+use std::fs::Permissions;
+use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::net::TcpStream;
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{Receiver, channel};
@@ -13,6 +15,10 @@ use std::time::Duration;
 use house::keys::{KeyHash, new_key};
 use jiff::tz::TimeZone;
 use jiff::{Timestamp, ZonedDateTime};
+use pretend_app::{Mood, PretendApp};
+
+#[path = "../examples/pretend-screen-time.rs"]
+mod pretend_app;
 
 /// The program with these settings, and what it logs.
 struct House {
@@ -127,4 +133,81 @@ fn every_order_to_a_bolt_is_in_the_log() {
                 .is_some_and(|it| it.ends_with("bolt"))
         );
     }
+}
+
+/// The whole way of a TV's state, and nobody else hears of it: no caller, and not the log.
+#[tokio::test]
+async fn only_the_app_hears_about_a_tv() {
+    let app_key = "made-up-pearl-key";
+    let app = PretendApp::start(0, app_key).await;
+    app.mood_for("grotto-id-8", Mood::Refuses);
+    let folder = std::env::temp_dir().join(format!("house-tvs-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let file = |name: &str, text: &str| {
+        let path = folder.join(name);
+        std::fs::write(&path, text).unwrap();
+        std::fs::set_permissions(&path, Permissions::from_mode(0o600)).unwrap();
+        path
+    };
+    let (key_file, lagoon) = (file("key", app_key), file("lagoon", "on"));
+    let grotto = file("grotto", "on");
+    let key = new_key().unwrap();
+    let settings = format!(
+        r#"
+        listen = "127.0.0.1:0"
+        devices = [{{ name = "sea-fan", kind = "fan" }}]
+        [[callers]]
+        name = "captain"
+        key_hash = "{}"
+        may = ["read", "control", "lock", "unlock", "pretend"]
+        [screen_time]
+        send_to = "http://{}/tv"
+        key_file = {key_file:?}
+        tvs = [
+            {{ name = "lagoon-tv", id = "lagoon-id-7", pretend_file = {lagoon:?} }},
+            {{ name = "grotto-tv", id = "grotto-id-8", pretend_file = {grotto:?} }},
+        ]
+        "#,
+        KeyHash::of(&key).to_hex(),
+        app.address
+    );
+    let house = House::start("tvs", &settings);
+    let wait = Duration::from_secs(20);
+    let first = app.until(|heard| !heard.taken.is_empty() && !heard.turned_away.is_empty());
+    let first = tokio::time::timeout(wait, first).await.unwrap();
+    assert_eq!(first.taken, ["lagoon-id-7 on"]);
+    std::fs::write(&lagoon, "off").unwrap();
+    let last = app.until(|heard| heard.taken.last().is_some_and(|it| it.ends_with(" off")));
+    tokio::time::timeout(wait, last).await.unwrap();
+
+    let mut log: Vec<_> = house.log.try_iter().collect();
+    let listens = log
+        .iter()
+        .find(|line| line.contains("listening on "))
+        .unwrap();
+    let mut stream = TcpStream::connect(listens.rsplit(' ').next().unwrap()).unwrap();
+    write!(
+        stream,
+        "GET /devices HTTP/1.1\r\nhost: house\r\nauthorization: Bearer {key}\r\nconnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut devices = String::new();
+    stream.read_to_string(&mut devices).unwrap();
+    assert!(
+        devices.contains("sea-fan") && !devices.contains("tv"),
+        "{devices}"
+    );
+
+    log.extend(house.log.try_iter());
+    let log = log.join("\n");
+    assert!(
+        log.contains("screen_time: grotto-tv: it refuses the key"),
+        "{log}"
+    );
+    for secret in [
+        app_key, "-id-", "tv on", "tv off", "is on", "is off", "entityId",
+    ] {
+        assert!(!log.contains(secret), "{log}");
+    }
+    std::fs::remove_dir_all(folder).unwrap();
 }

@@ -19,14 +19,12 @@ use tokio::time::{Instant, sleep_until};
 
 use crate::apple::title;
 use crate::hub::Hub;
-use crate::outside::{Address, Outside, Problem};
+use crate::outside::{Address, Failing, Outside, Problem, Trouble, bearer};
 use crate::settings::{self, BadSettings};
 use crate::{log, secrets};
 
 /// After a warning was delivered, the same one about the same device waits at least this long.
 const AGAIN_AFTER: Duration = Duration::from_secs(10 * 60);
-/// The same trouble, in the log.
-const SAY_AGAIN: Duration = Duration::from_secs(60 * 60);
 
 /// What a warning is about. The most urgent comes first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -39,11 +37,15 @@ pub(crate) enum What {
     QuietSensor,
     /// A rule at a set time didn't get it to turn off.
     StillOn,
+    /// The screen-time app hasn't heard from the house for too long.
+    ScreenTime,
 }
 
 impl What {
     /// What the phone shows. The lock's doesn't say whether the door is locked: whoever sees the
     /// phone, or runs a service on the way to it, has no business knowing.
+    ///
+    /// The one about screen time names no TV, because then somebody would be watching it.
     fn text(self, device: &str) -> String {
         let device = title(device);
         match self {
@@ -51,6 +53,9 @@ impl What {
             Self::Lock => format!("{device} needs a look."),
             Self::QuietSensor => format!("{device} went quiet. It wouldn't notice water now."),
             Self::StillOn => format!("{device} may still be on. A rule couldn't turn it off."),
+            Self::ScreenTime => {
+                "Screen time may be wrong. The app doesn't hear from the house.".into()
+            }
         }
     }
 
@@ -59,7 +64,7 @@ impl What {
         match self {
             Self::Water => "5",
             Self::Lock => "4",
-            Self::QuietSensor | Self::StillOn => "3",
+            Self::QuietSensor | Self::StillOn | Self::ScreenTime => "3",
         }
     }
 }
@@ -133,9 +138,9 @@ struct Queue {
     stuck_after: Duration,
     waiting: Vec<Waiting>,
     sent: Vec<(What, Arc<str>, Instant)>,
-    /// The first and the last time that sending failed, since it worked. It isn't about one text: when
-    /// each is over before it goes out, the way to the phone is broken all the same.
-    failing: Option<(Instant, Instant)>,
+    /// It isn't about one text: when each is over before it goes out, the way to the phone is broken
+    /// all the same.
+    failing: Failing,
 }
 
 impl Queue {
@@ -144,7 +149,7 @@ impl Queue {
             stuck_after: pace.stuck_after,
             waiting: Vec::new(),
             sent: Vec::new(),
-            failing: None,
+            failing: Failing::new(pace.stuck_after),
         }
     }
 
@@ -184,23 +189,16 @@ impl Queue {
         self.sent
             .retain(|(it, about, _)| *it != what || about != device);
         self.sent.push((what, Arc::clone(device), now));
-        self.failing = None;
-    }
-
-    /// The way to the phone still doesn't work, as far as anybody tried.
-    fn failing(&self, now: Instant) -> Option<(Instant, Instant)> {
-        self.failing
-            .filter(|(_, last)| now.saturating_duration_since(*last) < self.stuck_after)
+        self.failing.worked();
     }
 
     fn failed(&mut self, now: Instant) {
-        let since = self.failing(now).map_or(now, |(since, _)| since);
-        self.failing = Some((since, now));
+        self.failing.failed(now);
     }
 
     fn is_stuck(&self, now: Instant) -> bool {
         let too_long = |since| now.saturating_duration_since(since) >= self.stuck_after;
-        self.failing(now).is_some_and(|(since, _)| too_long(since))
+        self.failing.too_long(now)
             // One text can be refused while others get through.
             || self.waiting.iter().any(|waiting| too_long(waiting.due))
     }
@@ -231,8 +229,7 @@ impl Phone {
                 .map(|it| (it, bad(ADDRESS)))
         };
         let (key, not_a_key) = read(&settings.key_file)?;
-        let mut key = HeaderValue::from_str(&format!("Bearer {key}")).map_err(|_| not_a_key)?;
-        key.set_sensitive(true);
+        let key = bearer(&key).ok_or(not_a_key)?;
         let (still_here, not_an_address) = read(&settings.still_here_file)?;
         Ok(Self {
             outside: Outside::new(pace.answer_within)
@@ -274,26 +271,6 @@ impl Phone {
 
 const ADDRESS: &str = "it should hold one address, such as https://watcher.example/made-up";
 
-/// Says the same trouble once an hour, not every time.
-#[derive(Default)]
-struct Trouble(Option<(Problem, Instant)>);
-
-impl Trouble {
-    fn say(&mut self, who: &str, result: Result<(), Problem>) {
-        let Err(problem) = result else {
-            if self.0.take().is_some() {
-                log(format_args!("warnings: {who}: it works again"));
-            }
-            return;
-        };
-        let known = |(said, at): &(Problem, Instant)| *said == problem && at.elapsed() < SAY_AGAIN;
-        if !self.0.as_ref().is_some_and(known) {
-            log(format_args!("warnings: {who}: {problem}"));
-            self.0 = Some((problem, Instant::now()));
-        }
-    }
-}
-
 /// Runs as long as the house does.
 pub(crate) async fn run(phone: Phone, unread: Arc<Unread>, hub: Hub, pace: Pace) {
     let mut queue = Queue::new(pace);
@@ -313,13 +290,13 @@ pub(crate) async fn run(phone: Phone, unread: Arc<Unread>, hub: Hub, pace: Pace)
                 if let Some(why) = not_well(&hub, &queue) {
                     log(format_args!("warnings: no \"still here\" to the watcher: {why}"));
                 } else {
-                    watcher_trouble.say("the watcher", phone.say_still_here().await);
+                    watcher_trouble.say("warnings: the watcher", phone.say_still_here().await);
                 }
             }
             () = until(send_at) => {
                 for (what, device) in queue.due(Instant::now()) {
                     let result = phone.send(what.text(&device), what.priority()).await;
-                    phone_trouble.say("the phone", result);
+                    phone_trouble.say("warnings: the phone", result);
                     let Err(problem) = result else {
                         log(format_args!("warnings: {device}: sent"));
                         queue.sent(Instant::now(), what, &device);
