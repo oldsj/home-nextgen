@@ -662,3 +662,33 @@ fn every_limit_holds_to_the_millisecond() {
         assert_eq!(acts, [Act::End(outcome)]);
     }
 }
+
+/// After a sleep, or when the clock was set back, nobody knows how old an order is. An unlock from
+/// before must not open the door an hour later.
+#[test]
+fn no_order_outlives_a_sleep_or_a_clock_that_goes_back() {
+    let now = seconds(START);
+    let forgotten = || Act::End(Outcome::Forgotten);
+    for turn in [Turn::Lock, Turn::Unlock] {
+        for taken in [false, true] {
+            // The driver may have taken it already, or not yet.
+            let given = || {
+                let mut keeper = keeper();
+                let acts = keeper.step(now, Event::Person(person(turn)));
+                assert_eq!(acts, [Act::Move(person(turn))]);
+                if taken {
+                    assert_eq!(keeper.step(now, Event::Taken), []);
+                }
+                keeper
+            };
+            let earlier = seconds(START - 1);
+
+            assert_eq!(given().step(now, Event::Forget), [forgotten()]);
+            assert_eq!(given().step(earlier, Event::Tick), [forgotten()]);
+            assert_eq!(given().step(earlier, Event::Forget), [forgotten()]);
+            // A new order counts, and only that one.
+            let acts = given().step(earlier, Event::Person(person(turn)));
+            assert_eq!(acts, [forgotten(), Act::Move(person(turn))]);
+        }
+    }
+}

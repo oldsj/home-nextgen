@@ -6,7 +6,8 @@ A small home automation service in Rust: lights, fans, plugs and a door lock, th
 
 | Folder | What it holds |
 |---|---|
-| `crates/rules` | What the house decides, in plain Rust: no clock, no network, no HomeKit |
+| `crates/bolt` | When the bolt may move, proved for every sequence of events |
+| `crates/rules` | What else the house decides, in plain Rust: no clock, no network, no HomeKit |
 | `crates/homekit` | A small HomeKit accessory server |
 | `crates/house` | The service that puts them together |
 | `docs/` | [The design](docs/design.md), and [how it talks to Apple Home](docs/homekit.md) |

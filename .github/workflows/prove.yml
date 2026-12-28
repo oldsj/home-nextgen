@@ -1,0 +1,33 @@
+# Only when Rust code or the prover changes: the same code gives the same answer every time.
+name: Prove
+
+on:
+  pull_request:
+    paths: &paths
+      - "**.rs"
+      - "**/Cargo.*"
+      - rust-toolchain.toml
+      - tools/prover/**
+      - Makefile
+      - .github/workflows/prove.yml
+  push:
+    branches: [main]
+    paths: *paths
+
+permissions:
+  contents: read
+
+concurrency:
+  group: prove-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  prove:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - run: make prove
