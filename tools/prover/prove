@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
-# Prove crates with Verus: tools/prover/prove [crate folder...], or every crate here that uses vstd.
+# Prove crates with Verus: tools/prover/prove [crate folder...]. It proves these, which have to be there, and every other crate
+# here that uses vstd. It fails when there is none.
 #
 # Installs the pinned prover the first time (about 150 MB in ~/.cache/verus, and its Rust, 600 MB,
 # through rustup), then makes three checks, and fails on the first that does not hold:
 #   1. The prover still refuses what is false: every file in refused/.
-#   2. Each crate trusts nothing new: see scan, and Verus's own --no-cheating.
+#   2. Each crate trusts nothing new, and what is proved is what gets built: see scan and manifest, and Verus's own
+#      --no-cheating.
 #   3. Each crate is proved.
 # To start a proved crate, copy crates/bolt.
 set -euo pipefail
@@ -39,7 +41,8 @@ install() {
 # nobody checks that they keep it), so there are no traits, whose functions this can't follow; and
 # nothing turns a check off (`#[verus::trusted]` lifts --no-cheating), keeps code out of src/, or
 # shows the prover other code than the compiler gets (`cfg`, macros). Verus attributes are refused
-# unless listed here as harmless. It reads text: it stops an honest mistake, not a determined one.
+# unless listed here as harmless: those are taken out of the line first, so that none can hide another. It reads text: it stops
+# an honest mistake, not a determined one.
 scan() {
   awk '
     function bad(why) { printf "%s:%d: %s: %s\n", FILENAME, FNR, why, $0; found = 1 }
@@ -47,7 +50,11 @@ scan() {
     /^[ \t]*\/\// { next }
     /^verus! \{$/ { inside = 1; next }
     /^\} \/\/ verus!$/ { inside = 0; next }
-    /verifier|verus::/ && !/^[ \t]*#\[verifier::(inline|opaque|ext_equal|spinoff_prover|loop_isolation|rlimit)/ { bad("turns a check off") }
+    {
+      attributes = $0
+      gsub(/#!?\[verifier::(inline|opaque|ext_equal|spinoff_prover|type_invariant|loop_isolation\((true|false)\)|rlimit\([0-9]+\))\]/, "", attributes)
+    }
+    attributes ~ /verifier|(^|[^a-z_])verus[ \t]*(::|$)/ { bad("turns a check off") }
     /unsafe([^_]|$)|inline_air/ { bad("turns a check off") }
     /^[ \t]*global / { bad("narrows what is proved") }
     /cfg/ && !/^#\[cfg\(verus_keep_ghost\)\]$/ { bad("hides code from the prover") }
@@ -68,6 +75,26 @@ scan() {
   ' $(find "$1/src" -name '*.rs')
 }
 
+# Cargo has to build what is proved, src/lib.rs, and nothing else. So a proved crate's Cargo.toml has only tables that can't
+# change that: no [lib], [[bin]], [features] or [build-dependencies]. And there is no program beside it.
+manifest() {
+  awk '
+    function bad(why) { printf "%s:%d: %s: %s\n", FILENAME, FNR, why, $0; found = 1 }
+    /^[ \t]*(#|$)/ { next }
+    /^[ \t]*\[/ {
+      table = $0
+      if (!/^\[(package|dependencies|dependencies\.vstd|dev-dependencies|dev-dependencies\.[a-z0-9_-]+|lints|lints\.[a-z]+)\][ \t]*(#.*)?$/) bad("may build other code than was proved")
+      next
+    }
+    table == "" || table ~ /^\[package\]/ && /^[ \t]*"?(build|auto[a-z]+|links|cargo-features)"?[ \t]*[.=]/ { bad("may build other code than was proved") }
+    END { exit found }
+  ' "$1/Cargo.toml" || return 1
+  local other
+  for other in build.rs src/main.rs src/bin; do
+    [ ! -e "$1/$other" ] || { echo "$1/$other: may build other code than was proved"; return 1; }
+  done
+}
+
 check() { # a crate, or one file
   local root=$1
   [ -d "$1" ] && root="$1/src/lib.rs"
@@ -77,36 +104,56 @@ check() { # a crate, or one file
 
 # A false example says on its first line what must be said about it.
 refuses() {
-  local file=$1 want out
-  want=$(sed -n '1s|^// refused: ||p' "$file")
-  mkdir -p "$tmp/$(basename "$file")/src"
-  cp "$file" "$tmp/$(basename "$file")/src/lib.rs"
-  if out=$(scan "$tmp/$(basename "$file")" 2>&1 && check "$file" 2>&1); then
+  local file=$1 want out crate
+  crate="$tmp/$(basename "$file")"
+  mkdir -p "$crate/src"
+  case "$file" in
+    *.toml)
+      want=$(sed -n '1s|^# refused: ||p' "$file")
+      cp "$file" "$crate/Cargo.toml"
+      : >"$crate/src/lib.rs"
+      ;;
+    *)
+      want=$(sed -n '1s|^// refused: ||p' "$file")
+      printf '[package]\n' >"$crate/Cargo.toml"
+      cp "$file" "$crate/src/lib.rs"
+      ;;
+  esac
+  [ -n "$want" ] || { echo "prove: $file doesn't say why it is refused" >&2; return 1; }
+  if out=$(manifest "$crate" 2>&1 && scan "$crate" 2>&1 && check "$crate" 2>&1); then
     echo "prove: $file should have been refused" >&2
     return 1
   fi
   grep -qF "$want" <<<"$out" || { echo "prove: $file was refused, but not for: $want" >&2; echo "$out" >&2; return 1; }
 }
 
-if [ $# -eq 0 ]; then
-  cd "$here/../.."
-  while read -r toml; do set -- "$@" "$(dirname "$toml")"; done < <(
-    find . \( -name target -o -name node_modules \) -prune -o -name Cargo.toml -exec grep -l '^vstd' {} + | sort)
-fi
+for crate in "$@"; do
+  [ -f "$crate/Cargo.toml" ] || { echo "prove: there is no crate in $crate" >&2; exit 1; }
+done
+while read -r toml; do
+  found=$(cd "$(dirname "$toml")" && pwd)
+  for crate in "$@"; do [ "$(cd "$crate" && pwd)" != "$found" ] || continue 2; done
+  set -- "$@" "$found"
+done < <(
+  find "$(cd "$here/../.." && pwd)" \( -name target -o -name node_modules -o -name .git \) -prune -o -name Cargo.toml \
+    -exec grep -lE '^[[:space:]]*(vstd|"vstd")[[:space:]]*[.=]|^\[.*dependencies\."?vstd"?\]|package[[:space:]]*=[[:space:]]*"vstd"' {} + | sort)
+[ $# -gt 0 ] || { echo "prove: no crate here uses vstd, so nothing would be proved" >&2; exit 1; }
 install
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
 jobs=()
-for file in "$here"/refused/*.rs; do refuses "$file" & jobs+=($!); done
+for file in "$here"/refused/*.{rs,toml}; do refuses "$file" & jobs+=($!); done
 for job in "${jobs[@]}"; do wait "$job"; done
 echo "prove: the prover refuses all ${#jobs[@]} false examples"
 
 for crate in "$@"; do
+  manifest "$crate"
   scan "$crate"
   lock=$(cd "$crate" && cargo locate-project --workspace --message-format plain)
-  grep -A1 '^name = "vstd"$' "${lock%.toml}.lock" | grep -qF "\"$VSTD\"" ||
-    { echo "prove: vstd in ${lock%.toml}.lock is not $VSTD, the prover's own (tools/prover/pins)" >&2; exit 1; }
+  [ "$(grep -A2 '^name = "vstd"$' "${lock%.toml}.lock" | tail -n +2)" = "version = \"$VSTD\"
+source = \"registry+https://github.com/rust-lang/crates.io-index\"" ] ||
+    { echo "prove: vstd in ${lock%.toml}.lock is not $VSTD from crates.io, the prover's own (tools/prover/pins)" >&2; exit 1; }
   echo "prove: $crate"
   check "$crate"
 done

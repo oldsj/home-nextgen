@@ -1,0 +1,6 @@
+# refused: may build other code than was proved
+[package]
+name = "count"
+
+[lib]
+path = "../elsewhere.rs"

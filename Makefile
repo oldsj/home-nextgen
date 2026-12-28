@@ -15,7 +15,7 @@ test:
 	cargo test --workspace --locked
 
 prove: ## the rules of the bolt, for every sequence of events; its own check in CI
-	@tools/prover/prove
+	@tools/prover/prove crates/bolt
 
 private: ## every commit on this branch
 	@tools/private-check.sh commits origin/main..HEAD

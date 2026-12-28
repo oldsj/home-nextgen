@@ -1,0 +1,4 @@
+# refused: may build other code than was proved
+[package]
+name = "count"
+build = "write_lib.rs"
