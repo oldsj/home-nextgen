@@ -13,6 +13,14 @@
 # Only this computer. Any other address is refused for now.
 listen = "127.0.0.1:7117"
 
+# What the clock on the wall shows. The rules at a set time need it.
+time_zone = "Atlantic/Azores"
+
+# A computer whose clock has no battery doesn't know the time after a power cut. With this, no rule at a
+# set time runs until this file is there. systemd-timesyncd makes this one, once it has set the clock
+# from the network. Without it, the clock is trusted from the start.
+# clock_is_set_file = "/run/systemd/timesync/synchronized"
+
 # --- Devices. Names are lower-case letters, digits and dashes.
 #
 # Apple Home shows the ones with a `homekit_id`: 2 or more, and never the same number for another
@@ -119,19 +127,38 @@ silent_after_minutes = 60
 
 # --- Rules.
 
-# Turn off these fans at this time in this time zone, if they are on.
-[morning_fans]
+# Turn these fans, lights and plugs "off" or "on" at this time, on these `days` or on all. A name is for
+# the log. The time is 23:50 or earlier, and two rules for one device are ten minutes apart or more.
+#
+# "off" tries for ten minutes. "on" is careful, because it may heat something: it is skipped when the
+# service wasn't running at that time, and it ends as soon as somebody else gives an order. A plug that
+# a rule turns on needs another rule that turns it off, later on each of the same days.
+[[timed]]
+name = "fans-off"
 at = "10:30"
-time_zone = "Atlantic/Azores"
-fans = ["gull-fan", "porthole-fan"]
+turn = "off"
+devices = ["gull-fan", "porthole-fan"]
+
+[[timed]]
+name = "kettle-on"
+at = "06:40"
+days = ["mon", "tue", "wed", "thu", "fri"]
+turn = "on"
+devices = ["whale-kettle"]
+
+[[timed]]
+name = "kettle-off"
+at = "07:20"
+turn = "off"
+devices = ["whale-kettle"]
 
 # Lock when the door has been closed and the bolt unlocked for this long.
 [[auto_lock]]
 lock = "barnacle-bolt"
 delay_minutes = 10
 
-# --- Warnings on a phone: water, a lock that needs a look, a fan that the morning rule couldn't turn
-# off, and a leak sensor that went quiet. Without this they only reach the log.
+# --- Warnings on a phone: water, a lock that needs a look, something that a rule at a set time
+# couldn't turn off, and a leak sensor that went quiet. Without this they only reach the log.
 #
 # `send_to` takes texts and passes them on, such as a topic on an ntfy server. `key_file` holds the
 # key for it. `still_here_file` holds an address outside the house that hears from us every five

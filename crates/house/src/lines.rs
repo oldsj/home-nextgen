@@ -20,8 +20,8 @@ use std::time::{Duration, Instant};
 const WAITING: usize = 500;
 /// So many more may wait when they are about a lock. A burst of other lines can't take that room.
 const ABOUT_LOCKS: usize = 500;
-/// The same line comes at most this often in `A_WHILE`. The morning rule needs ten when a fan doesn't
-/// turn off.
+/// The same line comes at most this often in `A_WHILE`. A rule at a set time needs ten when a
+/// device doesn't turn off.
 const SAME: u64 = 20;
 const A_WHILE: Duration = Duration::from_secs(10 * 60);
 /// So many different lines are counted. The words are ours and the names are from the settings, so

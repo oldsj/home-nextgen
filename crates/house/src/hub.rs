@@ -6,13 +6,15 @@
 
 use std::collections::VecDeque;
 use std::fmt;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 
+use jiff::civil::date;
 use jiff::tz::TimeZone;
 use jiff::{Timestamp, ZonedDateTime};
-use rules::fans::{LocalTime, MorningFans};
 use rules::lock::{Act, Alert, Event, Keeper, Latest, Outcome, Report};
+use rules::timed::{self, LocalTime, Timed};
 use rules::{Allowed, BoltOrder, Caller, Command, Denied, Door, Kind, Leak, Permission};
 use rules::{Setting, State, Turn};
 use tokio::sync::{broadcast, mpsc, oneshot};
@@ -228,15 +230,17 @@ struct Inner {
     /// The same without the locks, for callers who may not see them. In one channel, a busy lock
     /// would push out what they may see, and they could tell.
     changes_without_locks: broadcast::Sender<Device>,
-    /// For the morning fans.
+    /// For the rules at a set time.
     zone: TimeZone,
+    clock_is_set_file: Option<PathBuf>,
     core: Mutex<Core>,
 }
 
 struct Core {
     devices: Vec<Slot>,
     callers: Vec<Known>,
-    fans: Option<MorningFans>,
+    /// The rules at a set time, each with its name.
+    timed: Vec<(Arc<str>, Timed)>,
     /// The steady clock and the wall clock at the last event.
     last: (Instant, SystemTime),
     /// How often the computer slept, or its clock jumped.
@@ -423,18 +427,18 @@ impl Hub {
                 },
             });
         }
-        let (fans, zone) = settings.fans.unzip();
         let start = Instant::now();
         let hub = Self {
             inner: Arc::new(Inner {
                 start,
                 changes: broadcast::Sender::new(WAITING_CHANGES),
                 changes_without_locks: broadcast::Sender::new(WAITING_CHANGES),
-                zone: zone.unwrap_or(TimeZone::UTC),
+                zone: settings.zone,
+                clock_is_set_file: settings.clock_is_set_file,
                 core: Mutex::new(Core {
                     devices: slots,
                     callers: settings.callers,
-                    fans,
+                    timed: settings.timed,
                     last: (start, wall_clock(start)),
                     sleeps: 0,
                     ticked: None,
@@ -459,19 +463,33 @@ impl Hub {
     }
 
     /// Lets time pass: runs the rules every second. It never returns, and without it auto-lock,
-    /// the morning fans and the age of reports stand still.
+    /// the rules at a set time and the age of reports stand still.
     pub async fn run(&self) {
         let mut every = interval(TICK);
         every.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let zone = &self.inner.zone;
-        if self.core().fans.is_some() {
-            let now = ZonedDateTime::new(Timestamp::now(), zone.clone());
-            let (time, zone) = (now.strftime("%H:%M"), zone.iana_name().unwrap_or("UTC"));
-            log(format_args!("morning-fans: it is {time} in {zone}"));
-        }
+        let is_needed = !self.core().timed.is_empty();
+        let mut file = self.inner.clock_is_set_file.as_deref();
+        let mut told = None;
         loop {
             every.tick().await;
-            self.tick(local_time(zone));
+            // First the file, then the clock: the other way round, a wrong time could count. Once is
+            // enough, because the file can go away with the program that set the clock.
+            file = file.filter(|file| !file.exists());
+            if is_needed && told != Some(file.is_none()) {
+                told = Some(file.is_none());
+                if let Some(file) = file {
+                    let file = file.display();
+                    log(format_args!(
+                        "timed: nobody has set the clock yet, so no rule at a set time runs: there is no {file}"
+                    ));
+                } else {
+                    let now = ZonedDateTime::new(Timestamp::now(), zone.clone());
+                    let (time, zone) = (now.strftime("%H:%M"), zone.iana_name().unwrap_or("UTC"));
+                    log(format_args!("timed: it is {time} in {zone}"));
+                }
+            }
+            self.tick(file.is_none().then(|| local_time(zone)));
         }
     }
 
@@ -510,8 +528,13 @@ impl Hub {
         }
     }
 
-    pub(crate) fn tick(&self, local: LocalTime) {
+    /// `local` is `None` while the clock can be wrong.
+    pub(crate) fn tick(&self, local: impl Into<Option<LocalTime>>) {
+        let local = local.into();
+        let sleeps = self.core().sleeps;
         self.with(|core, now| {
+            // When the clock jumps right now, nobody knows on which side of the jump this time is.
+            let local = local.filter(|_| core.sleeps == sleeps);
             core.ticked = Some(Instant::now());
             for slot in &mut core.devices {
                 slot.lock_event(now, Event::Tick, None);
@@ -523,7 +546,7 @@ impl Hub {
                     core.warnings.tell(Warning::QuietSensor, &slot.name, false);
                 }
             }
-            core.morning_fans(now, local);
+            core.timed(now, local);
         });
     }
 
@@ -630,13 +653,19 @@ impl Hub {
         core.forget_after_sleep(self.inner.start, now);
         let result = change(&mut core, now);
         let Core {
-            devices, warnings, ..
+            devices,
+            warnings,
+            timed,
+            ..
         } = &mut *core;
         for slot in devices {
             let device = slot.device(now);
             if device != slot.told {
                 slot.log_change(&device);
                 slot.warn(&device, warnings);
+                for (_, rule) in &mut *timed {
+                    rule.changed(&device.name, device.state.is_on());
+                }
                 // An error only means that nobody listens.
                 let _ = self.inner.changes.send(device.clone());
                 if device.kind() != Kind::Lock {
@@ -668,6 +697,9 @@ impl Core {
         log(format_args!(
             "the clock jumped: forgetting how everything was"
         ));
+        for (_, rule) in &mut self.timed {
+            rule.lose_sight();
+        }
         for slot in &mut self.devices {
             if let Some(listening) = &mut slot.listening {
                 listening.heard = now;
@@ -684,45 +716,50 @@ impl Core {
         self.devices.iter_mut().find(|slot| *slot.name == *name)
     }
 
-    fn morning_fans(&mut self, now: Duration, local: LocalTime) {
-        let sleeps = self.sleeps;
-        let Some(rule) = &mut self.fans else { return };
-        let morning = rule.tick(local, |name| {
-            let slot = self.devices.iter().find(|slot| *slot.name == *name)?;
-            match &slot.known {
-                What::Ordinary(latest) => match latest.get(now)? {
-                    State::Fan(fan) => fan.map(|fan| fan.on),
-                    _ => None,
-                },
-                _ => None,
-            }
-        });
-        for name in morning.missed {
-            log(format_args!(
-                "morning-fans: gave up on {name} for today: it wasn't seen to turn off"
-            ));
-            self.warnings.tell(Warning::Fan, &name, false);
-        }
-        for name in morning.off {
-            log(format_args!(
-                "morning-fans: turning off {name}: it is on, and it is time"
-            ));
-            let Some(slot) = self.slot(&name) else {
+    fn timed(&mut self, now: Duration, local: Option<LocalTime>) {
+        for (rule, timed) in &mut self.timed {
+            let Some(local) = local else {
+                timed.lose_sight();
                 continue;
             };
-            let (answer, answered) = oneshot::channel();
-            let setting = Setting::Fan {
-                on: Some(false),
-                speed: None,
-            };
-            let _ = slot
-                .jobs
-                .try_send(Job::Set(SetJob::new(setting, sleeps, answer)));
-            tokio::spawn(async move {
-                if let Err(why) = wait(answered).await {
-                    log(format_args!("morning-fans: {name} may still be on: {why}"));
-                }
+            let due = timed.tick(local, |name| {
+                let slot = self.devices.iter().find(|slot| *slot.name == *name)?;
+                let What::Ordinary(latest) = &slot.known else {
+                    return None;
+                };
+                Some(timed::Known {
+                    on: latest.get(now)?.is_on()?,
+                    age: now.saturating_sub(latest.at()),
+                })
             });
+            let on = timed.turns_on();
+            let (turn, is) = if on { ("on", "off") } else { ("off", "on") };
+            for name in due.missed {
+                log(format_args!(
+                    "{rule}: gave up on {name} for today: it wasn't seen to turn {turn}"
+                ));
+                if !on {
+                    self.warnings.tell(Warning::StillOn, &name, false);
+                }
+            }
+            for (name, setting) in due.orders {
+                log(format_args!(
+                    "{rule}: turning {turn} {name}: it is {is}, and it is time"
+                ));
+                let mut slots = self.devices.iter();
+                let Some(slot) = slots.find(|slot| slot.name == name) else {
+                    continue;
+                };
+                let (answer, answered) = oneshot::channel();
+                let job = SetJob::new(setting, self.sleeps, answer);
+                let _ = slot.jobs.try_send(Job::Set(job));
+                let rule = Arc::clone(rule);
+                tokio::spawn(async move {
+                    if let Err(why) = wait(answered).await {
+                        log(format_args!("{rule}: {name} may still be {is}: {why}"));
+                    }
+                });
+            }
         }
     }
 }
@@ -890,7 +927,7 @@ fn wall_clock(start: Instant) -> SystemTime {
 
 fn local_time(zone: &TimeZone) -> LocalTime {
     let now = ZonedDateTime::new(Timestamp::now(), zone.clone());
-    let day = i64::from(now.year()) * 10_000 + i64::from(now.month()) * 100 + i64::from(now.day());
+    let day = now.date().duration_since(date(1970, 1, 1)).as_hours() / 24;
     let part = |value: i8| u32::try_from(value).unwrap_or_default();
     LocalTime {
         day,
@@ -957,6 +994,13 @@ impl Front {
                 Ok(Allowed::Set(setting)) => {
                     let job = SetJob::new(setting, sleeps, answer);
                     let sent = slot.jobs.try_send(Job::Set(job));
+                    for (rule, timed) in &mut core.timed {
+                        if timed.overruled(name) {
+                            log(format_args!(
+                                "{rule}: leaving {name} alone today, because somebody gave it an order"
+                            ));
+                        }
+                    }
                     sent.map_err(|_| SendError::Failed)?;
                     Ok(true)
                 }
@@ -1505,5 +1549,127 @@ mod tests {
         let alert = |name| front.device(name).unwrap().alert;
         assert_eq!(alert("sea-bolt"), Some(Alert::NotLocking));
         assert_eq!(alert("hill-bolt"), None);
+    }
+
+    /// A kettle that comes on at 6:30. The test plays its plug.
+    struct Kettle {
+        hub: Hub,
+        plug: Driver,
+        second: u32,
+    }
+
+    impl Kettle {
+        /// Half a minute before the time, and the plug is off.
+        async fn new() -> Self {
+            const KETTLE: &str = r#"
+                listen = "127.0.0.1:0"
+                time_zone = "UTC"
+                devices = [{ name = "sea-kettle", kind = "plug" }]
+                timed = [
+                    { name = "sea-early", at = "06:30", turn = "on", devices = ["sea-kettle"] },
+                    { name = "sea-late", at = "07:30", turn = "off", devices = ["sea-kettle"] },
+                ]
+                callers = [
+                    { name = "captain", may = ["read", "control"] },
+                    { name = "guest", may = ["read"] },
+                ]
+            "#;
+            let (hub, drivers) = Hub::new(Settings::parse(KETTLE).unwrap());
+            let plug = drivers.into_iter().next().unwrap();
+            let second = 6 * 3600 + 30 * 60 - 30;
+            let mut kettle = Self { hub, plug, second };
+            kettle.plug.link.report(State::Plug(Some(false)));
+            assert_eq!(kettle.run(29).await, []);
+            kettle
+        }
+
+        /// Lets the seconds pass, and returns the orders of the rules.
+        async fn run(&mut self, seconds: u32) -> Vec<Setting> {
+            for _ in 0..seconds {
+                advance(TICK).await;
+                self.second += 1;
+                let (day, second) = (1, self.second);
+                self.hub.tick(LocalTime { day, second });
+            }
+            self.orders()
+        }
+
+        fn orders(&mut self) -> Vec<Setting> {
+            let jobs = std::iter::from_fn(|| self.plug.jobs.try_recv().ok());
+            jobs.map(|job| match job {
+                Job::Set(job) => job.order.setting,
+                Job::Bolt(_) => panic!("there is no bolt"),
+            })
+            .collect()
+        }
+    }
+
+    const ON: Setting = Setting::Plug { on: true };
+    const OFF: Setting = Setting::Plug { on: false };
+
+    #[tokio::test(start_paused = true)]
+    async fn a_plug_goes_on_and_off_at_its_times() {
+        let mut kettle = Kettle::new().await;
+        assert_eq!(kettle.run(1).await, [ON]);
+        kettle.plug.link.report(State::Plug(Some(true)));
+        for _ in 0..59 {
+            assert_eq!(kettle.run(60).await, []);
+            kettle.plug.link.report(State::Plug(Some(true)));
+        }
+        assert_eq!(kettle.run(60).await, [OFF]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_on_isnt_repeated_after_a_person_or_the_plug_said_off() {
+        let off = Command::Set(OFF);
+        for (who, orders) in [
+            ("nobody", vec![ON]),
+            ("guest", vec![ON]),
+            ("captain", vec![]),
+        ] {
+            let mut kettle = Kettle::new().await;
+            assert_eq!(kettle.run(1).await, [ON]);
+            if let Some(front) = kettle.hub.front(who) {
+                tokio::spawn(async move { front.send("sea-kettle", off).await });
+                tokio::task::yield_now().await;
+                kettle.orders();
+            }
+            kettle.run(59).await;
+            kettle.plug.link.report(State::Plug(Some(false)));
+            assert_eq!(kettle.run(1).await, orders, "{who}");
+        }
+        // It came on, somebody pressed its button, and all that between two ticks. Or nobody knows.
+        for between in [Some(true), None] {
+            let mut kettle = Kettle::new().await;
+            assert_eq!(kettle.run(1).await, [ON]);
+            kettle.plug.link.report(State::Plug(between));
+            kettle.run(59).await;
+            kettle.plug.link.report(State::Plug(Some(false)));
+            assert_eq!(kettle.run(600).await, []);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_on_is_skipped_when_the_clock_jumps_over_its_time_or_isnt_right() {
+        // The time that belongs to the tick was read right before the clock jumped, or right after.
+        for before in [0, 1] {
+            let mut kettle = Kettle::new().await;
+            kettle.hub.core().last.1 -= Duration::from_secs(3600);
+            assert_eq!(kettle.run(before).await, []);
+            kettle.plug.link.report(State::Plug(Some(false)));
+            kettle.second = 6 * 3600 + 30 * 60 + 5;
+            assert_eq!(kettle.run(900).await, [], "{before}");
+        }
+        let mut kettle = Kettle::new().await;
+        kettle.hub.tick(None);
+        assert_eq!(kettle.run(900).await, []);
+        // "Off" runs after a late start, as long as its ten minutes aren't over.
+        for (late, orders) in [(500, vec![OFF]), (601, vec![])] {
+            let mut kettle = Kettle::new().await;
+            kettle.hub.tick(None);
+            kettle.second = 7 * 3600 + 30 * 60 + late;
+            kettle.plug.link.report(State::Plug(Some(true)));
+            assert_eq!(kettle.run(1).await, orders, "{late}");
+        }
     }
 }

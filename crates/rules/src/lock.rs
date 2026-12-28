@@ -67,6 +67,12 @@ impl<T: Copy + Default> Latest<T> {
     pub fn get(&self, now: Duration) -> T {
         self.0.get(nanoseconds(now)).unwrap_or_default()
     }
+
+    /// The time of the newest report, or since when nothing is known.
+    #[must_use]
+    pub const fn at(&self) -> Duration {
+        Duration::from_nanos(self.0.at)
+    }
 }
 
 #[derive(Clone, Copy, Debug)]

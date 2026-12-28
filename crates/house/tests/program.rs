@@ -67,16 +67,27 @@ fn it_runs_the_rules() {
     let utc = ZonedDateTime::new(Timestamp::now(), TimeZone::UTC);
     let zone = if utc.hour() == 23 { "Etc/GMT+3" } else { "UTC" };
     let now = utc.in_tz(zone).unwrap().strftime("%H:%M");
+    let clock = std::env::temp_dir().join(format!("house-clock-{}", std::process::id()));
     let settings = format!(
         r#"
         listen = "127.0.0.1:0"
+        time_zone = "{zone}"
+        clock_is_set_file = "{}"
         devices = [{{ name = "sea-fan", kind = "fan" }}]
-        morning_fans = {{ at = "{now}", time_zone = "{zone}", fans = ["sea-fan"] }}
-        "#
+        timed = [{{ name = "sea-morning", at = "{now}", turn = "off", devices = ["sea-fan"] }}]
+        "#,
+        clock.display()
     );
-    // The pretend fan is on at first.
+    // The pretend fan is on at first. But the clock may be wrong until somebody has set it.
     let house = House::start("rules", &settings);
-    assert!(house.says("fans: turning off sea-fan").is_some());
+    assert!(house.says("sea-fan: the state is known").is_some());
+    thread::sleep(Duration::from_millis(1500));
+    let early: Vec<_> = house.log.try_iter().collect();
+    assert_eq!(early, [""; 0]);
+    std::fs::write(&clock, "").unwrap();
+    let first = house.says("sea-morning: ").unwrap();
+    std::fs::remove_file(&clock).unwrap();
+    assert!(first.contains("turning off sea-fan"), "{first}");
 }
 
 #[test]

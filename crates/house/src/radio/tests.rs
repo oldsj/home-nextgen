@@ -1067,7 +1067,7 @@ async fn a_quiet_sensor_is_told_once_however_often_its_last_word_is_sent_again()
     let (hub, drivers) = Hub::new(Settings::parse(settings).unwrap());
     let warnings = hub.warn();
     let link = &drivers[0].link;
-    let noon = rules::fans::LocalTime {
+    let noon = rules::timed::LocalTime {
         day: 1,
         second: 43_200,
     };
