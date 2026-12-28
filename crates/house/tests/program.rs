@@ -96,6 +96,105 @@ fn it_runs_the_rules() {
     assert!(first.contains("turning off sea-fan"), "{first}");
 }
 
+/// It finds what would stop the start, beside a running service, and touches nothing.
+#[test]
+fn a_check_changes_nothing() {
+    let folder = std::env::temp_dir().join(format!("house-check-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let file = |name: &str, text: &str| {
+        std::fs::write(folder.join(name), text).unwrap();
+        std::fs::set_permissions(folder.join(name), Permissions::from_mode(0o600)).unwrap();
+    };
+    let settings = |more: &str| {
+        format!(
+            r#"
+            listen = "127.0.0.1:0"
+            callers = [{{ name = "apple", may = ["read", "control"] }}]
+            devices = [{{ name = "sea-fan", kind = "fan", homekit_id = 2 }}, {more}
+            [homekit]
+            name = "Tide Cottage"
+            listen = "127.0.0.1:0"
+            caller = "apple"
+            state_file = {:?}
+            setup_code_file = {:?}
+            "#,
+            folder.join("bridge.json"),
+            folder.join("setup-code"),
+        )
+    };
+    // Whether it is fine with these, and all that it says.
+    let house = |what: &str, settings: &str| {
+        file("house.toml", settings);
+        let mut program = Command::new(env!("CARGO_BIN_EXE_house"));
+        let done = program.arg(what).arg(folder.join("house.toml")).output();
+        let done = done.unwrap();
+        let says = [done.stdout, done.stderr].concat();
+        (done.status.success(), String::from_utf8(says).unwrap())
+    };
+    let files = || {
+        let all = std::fs::read_dir(&folder)
+            .unwrap()
+            .map(|it| it.unwrap().path());
+        let mut all: Vec<_> = all.map(|it| (std::fs::read(&it).unwrap(), it)).collect();
+        all.sort();
+        all
+    };
+
+    let good = settings("]");
+    let (is_fine, says) = house("check", &good);
+    assert!(
+        !is_fine && says.contains("bridge.json: it isn't there"),
+        "{says}"
+    );
+    assert!(house("new-bridge", &good).0);
+    let running = House::start("check", &good);
+    assert!(running.says("homekit: listening on ").is_some());
+
+    let code = std::fs::read_to_string(folder.join("setup-code")).unwrap();
+    file("token", "made-up-pearl-token");
+    file("two-lines", "made-up-pearl-token\nand more");
+    let bond = |token: &str| {
+        let bond =
+            r#"name = "sea-bond", address = "127.0.0.1:9", device = "79135791", fan = "sea-fan""#;
+        let file = folder.join(token);
+        settings(&format!("]\nbonds = [{{ {bond}, token_file = {file:?} }}]"))
+    };
+    // With another device, a start would write to the state file.
+    let another = settings(r#"{ name = "sea-lamp", kind = "light", homekit_id = 3 }]"#);
+    for (settings, wrong) in [
+        (good.clone(), None),
+        (another, None),
+        (bond("token"), None),
+        (settings("]\ncolor = 1"), Some("line 5: unknown field")),
+        (
+            settings("]\nbonds = \"made-up-pearl\""),
+            Some("line 5: this should be"),
+        ),
+        (bond("no-token"), Some("no-token")),
+        (
+            bond("two-lines"),
+            Some("it should hold the secret and nothing else"),
+        ),
+    ] {
+        file("house.toml", &settings);
+        let before = files();
+        let (is_fine, says) = house("check", &settings);
+        assert!(files() == before);
+        assert_eq!(is_fine, wrong.is_none(), "{says}");
+        assert!(
+            says.contains(wrong.unwrap_or("settings are right")),
+            "{says}"
+        );
+        assert!(!says.contains("pearl") && !says.contains(code.trim()));
+    }
+    drop(running);
+    let state = std::fs::read_to_string(folder.join("bridge.json")).unwrap();
+    file("bridge.json", &state.replacen("1", "2", 1));
+    let (is_fine, says) = house("check", &good);
+    assert!(!is_fine && says.contains("damaged"), "{says}");
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
 #[test]
 fn every_order_to_a_bolt_is_in_the_log() {
     let key = new_key().unwrap();

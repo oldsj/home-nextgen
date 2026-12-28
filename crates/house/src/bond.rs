@@ -21,8 +21,8 @@ use crate::asked::Asked;
 use crate::hub::{Driver, Job, Link, Order, SendError, Times};
 use crate::log;
 use crate::settings;
-pub(crate) use client::read_token;
-use client::{Client, Problem, Token};
+use client::{Client, Problem};
+pub(crate) use client::{Token, read_token};
 
 /// How often to ask, and how long to wait.
 #[derive(Clone, Copy)]

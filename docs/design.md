@@ -34,6 +34,10 @@ All reports, orders and ticks go through one place, the hub in `crates/house`, o
 
 A device is a pretend one unless the settings say that it is on a Bond, on Zigbee or on Z-Wave. There is no driver for a real lock yet, so a lock has to say `pretend = true`, or the settings are refused. All drivers sit in the same place, behind the hub. When one ends, by a mistake or a panic, its devices are unknown at once, the log says so, and ["still here"](#warnings-on-a-phone) stops, so that the watcher outside notices. It isn't started again until the service is, because what broke it is still there.
 
+**One mistake in the settings, and the house doesn't start.** That is on purpose: half a house would be harder to notice. So before a change, or a new version, run `house check SETTINGS` with the program that will use them. It reads the settings and the files with keys with the same code as the start, changes nothing, and may run beside the service. What it can't know: whether an address is right, a key still works, and the folder of the state file can be written to. Those only show afterwards.
+
+Apple Home's own files are the exception. When one of them is missing or wrong, the check says no, but the house does start, with its rules and without Apple Home, and tries again every ten seconds.
+
 ## Fans on a Bond
 
 The driver (`crates/house/src/bond.rs`) speaks Bond's [Local API](https://docs-local.appbond.com) to one address from the settings, with nothing in the cloud. It never searches for a Bond. One Bond can be two of our devices, a fan and its light. They share one task that sends one request at a time.

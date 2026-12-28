@@ -27,7 +27,7 @@ use crate::keys::KeyHash;
 use crate::pretend::{self, Pretend};
 use crate::radio;
 use crate::screen_time::{self, App};
-use crate::settings::{BadSettings, Known, Role, Settings};
+use crate::settings::{self, BadSettings, Known, Role, Settings};
 use crate::warnings::{self, News, Phone, Unread, What as Warning};
 use crate::{log, record};
 
@@ -401,7 +401,45 @@ impl Sent {
     }
 }
 
+/// What the settings name in files of their own, read and ready.
+struct Opened {
+    bonds: Vec<(bond::Token, settings::Bond)>,
+    mqtt: Option<(radio::Password, settings::Mqtt)>,
+    phone: Option<Phone>,
+    app: Option<(App, Vec<settings::Tv>)>,
+}
+
+impl Opened {
+    fn open(settings: &mut Settings) -> Result<Self, BadSettings> {
+        let bonds = std::mem::take(&mut settings.bonds);
+        let bonds = bonds
+            .into_iter()
+            .map(|bond| Ok((bond::read_token(&bond)?, bond)))
+            .collect::<Result<_, _>>()?;
+        let mqtt = settings.mqtt.take();
+        let mqtt = mqtt.map(|mqtt| Ok((radio::read_password(&mqtt)?, mqtt)));
+        let phone = settings.warnings.take();
+        let phone = phone.map(|it| Phone::open(&it));
+        let app = settings.screen_time.take();
+        let app = app.map(|it| Ok((App::open(&it, screen_time::PACE)?, it.tvs)));
+        Ok(Self {
+            bonds,
+            mqtt: mqtt.transpose()?,
+            phone: phone.transpose()?,
+            app: app.transpose()?,
+        })
+    }
+}
+
 impl Hub {
+    /// Reads the same files as [`Hub::start`], and starts nothing.
+    ///
+    /// # Errors
+    /// The same.
+    pub fn check(mut settings: Settings) -> Result<(), BadSettings> {
+        Opened::open(&mut settings).map(drop)
+    }
+
     /// Starts the house. A device is a pretend one unless the settings say what runs it. Call it
     /// inside a Tokio runtime, and then keep [`Hub::run`] going.
     ///
@@ -417,19 +455,12 @@ impl Hub {
         pace: bond::Pace,
         radio_pace: radio::Pace,
     ) -> Result<Self, BadSettings> {
-        let bonds: Vec<_> = std::mem::take(&mut settings.bonds)
-            .into_iter()
-            .map(|bond| Ok((bond::read_token(&bond)?, bond)))
-            .collect::<Result<_, _>>()?;
-        let mqtt = settings.mqtt.take();
-        let mqtt = mqtt
-            .map(|mqtt| Ok((radio::read_password(&mqtt)?, mqtt)))
-            .transpose()?;
-        let phone = settings.warnings.take();
-        let phone = phone.map(|it| Phone::open(&it)).transpose()?;
-        let app = settings.screen_time.take();
-        let app = app.map(|it| Ok((App::open(&it, screen_time::PACE)?, it.tvs)));
-        let app = app.transpose()?;
+        let Opened {
+            bonds,
+            mqtt,
+            phone,
+            app,
+        } = Opened::open(&mut settings)?;
         let (hub, mut drivers) = Self::new(settings);
         let mut unread = None;
         if let Some(phone) = phone {

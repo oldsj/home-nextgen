@@ -42,6 +42,8 @@ impl Pretend {
             (LIGHT, State::On(false)),
             (LIGHT, State::Brightness(80)),
             (DOOR, State::Contact(Contact::Closed)),
+            (DOOR, State::Working(true)),
+            (DOOR, State::Fault(false)),
             (LOCK, State::Lock(LockState::Locked)),
             (LOCK, State::LockTarget(LockTarget::Locked)),
         ];

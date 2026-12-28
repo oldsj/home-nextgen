@@ -132,33 +132,10 @@ async fn show(apple: &Apple, hub: &Hub) -> Result<Infallible, Error> {
     }
     let (house, mut told) = House::new(apple, hub).ok_or("no such caller")?;
     let house = Arc::new(house);
-    let code_file = &apple.setup_code_file;
-    for file in [&apple.state_file, code_file] {
-        // Only when it isn't there. Nobody should make a new bridge because something else is wrong.
-        if !file.try_exists()? {
-            let file = file.display();
-            return Err(format!(
-                "{file}: it isn't there. The first time, `house new-bridge SETTINGS` makes it. \
-                 After that, restore your copy"
-            )
-            .into());
-        }
-    }
-    let code = read_code(code_file).map_err(|error| format!("{}: {error}", code_file.display()))?;
-    let bridge = info(apple.name.clone(), 1, "Bridge");
-    let mut config = Config::new(bridge, code, apple.listen, &apple.state_file);
+    let (mut config, accessories) = prepare(apple)?;
     if let Some(network) = &apple.announce_on {
         config = config.announce(announcer::start(network, apple.listen.ip())?);
     }
-    let accessories: Vec<Accessory> = apple
-        .shown
-        .iter()
-        .map(|shown| Accessory {
-            id: shown.id,
-            info: info(title(&shown.name), shown.id, shown.model),
-            kind: accessory(shown.kind, shown.dimmable),
-        })
-        .collect();
 
     let mut changes = house.front.changes();
     let bridge = Bridge::start(config, &accessories, Arc::clone(&house)).await?;
@@ -175,6 +152,41 @@ async fn show(apple: &Apple, hub: &Hub) -> Result<Infallible, Error> {
             }
         }
     }
+}
+
+/// Whether the files for Apple Home are there and right. It changes nothing, and may run beside the
+/// service.
+///
+/// # Errors
+/// For what would keep the house out of Apple Home, apart from the network.
+pub fn check(apple: &Apple) -> Result<(), Error> {
+    let (config, accessories) = prepare(apple)?;
+    Ok(homekit::check(&config, &accessories)?)
+}
+
+/// Everything for the bridge that doesn't need the network.
+fn prepare(apple: &Apple) -> Result<(Config, Vec<Accessory>), Error> {
+    let code_file = &apple.setup_code_file;
+    for file in [&apple.state_file, code_file] {
+        // Only when it isn't there. Nobody should make a new bridge because something else is wrong.
+        if !file.try_exists()? {
+            let file = file.display();
+            return Err(format!(
+                "{file}: it isn't there. The first time, `house new-bridge SETTINGS` makes it. \
+                 After that, restore your copy"
+            )
+            .into());
+        }
+    }
+    let code = read_code(code_file).map_err(|error| format!("{}: {error}", code_file.display()))?;
+    let bridge = info(apple.name.clone(), 1, "Bridge");
+    let config = Config::new(bridge, code, apple.listen, &apple.state_file);
+    let accessories = apple.shown.iter().map(|shown| Accessory {
+        id: shown.id,
+        info: info(title(&shown.name), shown.id, shown.model),
+        kind: accessory(shown.kind, shown.dimmable),
+    });
+    Ok((config, accessories.collect()))
 }
 
 fn info(name: String, id: u64, model: &str) -> Info {
