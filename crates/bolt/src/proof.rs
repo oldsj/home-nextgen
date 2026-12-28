@@ -8,7 +8,7 @@ use crate::history::{
     History, Moment, Order, about_bolt, about_door, has_rule_order, is_person_order, is_rule_order,
     larger,
 };
-use crate::keeper::{Keeper, Sent};
+use crate::keeper::{Memory, Sent};
 use crate::latest::{Latest, Report};
 use crate::words::{Act, Alert, Bolt, Door, Event, Outcome, Turn};
 
@@ -25,7 +25,7 @@ pub(crate) open spec fn passed(from: u64, now: u64) -> int {
     }
 }
 
-impl Keeper {
+impl Memory {
     pub(crate) open spec fn known_door(self) -> Option<Door> {
         self.door.says(self.now as int)
     }
@@ -40,7 +40,7 @@ impl Keeper {
         } else {
             (self, seq![])
         };
-        (Keeper { now, ..keeper }, acts)
+        (Memory { now, ..keeper }, acts)
     }
 
     /// Up to the event.
@@ -68,11 +68,11 @@ impl Keeper {
                 let (keeper, acts) = if report.value is Closed {
                     (self, acts)
                 } else if self.sent matches Some(sent) && sent.by_rule {
-                    Keeper { waiting_since: None, ..self }.ends(Outcome::DoorNotClosed, acts)
+                    Memory { waiting_since: None, ..self }.ends(Outcome::DoorNotClosed, acts)
                 } else {
-                    (Keeper { waiting_since: None, ..self }, acts)
+                    (Memory { waiting_since: None, ..self }, acts)
                 };
-                (Keeper { door: keeper.door.with(now, report), ..keeper }, acts)
+                (Memory { door: keeper.door.with(now, report), ..keeper }, acts)
             },
             Event::Bolt(report) => {
                 let waiting_since = if report.value is Unlocked {
@@ -80,7 +80,7 @@ impl Keeper {
                 } else {
                     None
                 };
-                let keeper = Keeper { waiting_since, bolt: self.bolt.with(now, report), ..self };
+                let keeper = Memory { waiting_since, bolt: self.bolt.with(now, report), ..self };
                 if report.value is Jammed && report.at >= self.good_at {
                     (keeper.jams(), acts)
                 } else {
@@ -90,7 +90,7 @@ impl Keeper {
             Event::Person(turn) => self.person_asks(turn, acts),
             Event::Taken => match self.sent {
                 Some(sent) if sent.taken is None => (
-                    Keeper { sent: Some(Sent { taken: Some(now), ..sent }), ..self },
+                    Memory { sent: Some(Sent { taken: Some(now), ..sent }), ..self },
                     acts,
                 ),
                 _ => (self, acts),
@@ -105,7 +105,7 @@ impl Keeper {
         } else {
             let (keeper, acts) = self.ends(Outcome::Replaced, acts);
             let sent = Sent { turn, by_rule: false, at: self.now, taken: None };
-            (Keeper { waiting_since: None, sent: Some(sent), ..keeper }, acts.push(Act::Move(turn)))
+            (Memory { waiting_since: None, sent: Some(sent), ..keeper }, acts.push(Act::Move(turn)))
         }
     }
 
@@ -116,12 +116,12 @@ impl Keeper {
         } else {
             self.good_at
         };
-        (Keeper { door: self.door.without(now), bolt: self.bolt.without(now), good_at, ..keeper }, acts)
+        (Memory { door: self.door.without(now), bolt: self.bolt.without(now), good_at, ..keeper }, acts)
     }
 
     pub(crate) open spec fn ends(self, outcome: Outcome, acts: Seq<Act>) -> (Self, Seq<Act>) {
         if self.sent is Some {
-            (Keeper { sent: None, ..self }, acts.push(Act::End(outcome)))
+            (Memory { sent: None, ..self }, acts.push(Act::End(outcome)))
         } else {
             (self, acts)
         }
@@ -136,7 +136,7 @@ impl Keeper {
         } else {
             None
         };
-        Keeper { waiting_since, ..self }
+        Memory { waiting_since, ..self }
     }
 
     /// What the lock says about this order.
@@ -196,7 +196,7 @@ impl Keeper {
             keeper
         };
         if keeper.sent is None && keeper.tries >= keeper.limits.tries && keeper.alert is None {
-            Keeper { alert: Some(Alert::NotLocking), ..keeper }
+            Memory { alert: Some(Alert::NotLocking), ..keeper }
         } else {
             keeper
         }
@@ -208,11 +208,11 @@ impl Keeper {
         } else {
             self.good_at
         };
-        Keeper { tries: 0, alert: None, good_at, ..self }
+        Memory { tries: 0, alert: None, good_at, ..self }
     }
 
     pub(crate) open spec fn jams(self) -> Self {
-        Keeper { tries: self.limits.tries, alert: Some(Alert::Jammed), ..self }
+        Memory { tries: self.limits.tries, alert: Some(Alert::Jammed), ..self }
     }
 
     pub(crate) open spec fn may_lock(self) -> bool {
@@ -223,7 +223,7 @@ impl Keeper {
     pub(crate) open spec fn locks(self, acts: Seq<Act>) -> (Self, Seq<Act>) {
         if self.may_lock() {
             let sent = Sent { turn: Turn::Lock, by_rule: true, at: self.now, taken: None };
-            (Keeper { tries: (self.tries + 1) as u8, sent: Some(sent), ..self }, acts.push(Act::Move(Turn::Lock)))
+            (Memory { tries: (self.tries + 1) as u8, sent: Some(sent), ..self }, acts.push(Act::Move(Turn::Lock)))
         } else {
             (self, acts)
         }
@@ -272,7 +272,7 @@ impl<T: Copy> Latest<T> {
     }
 }
 
-impl Keeper {
+impl Memory {
     pub(crate) open spec fn agrees(self) -> bool {
         let history = self.history@;
         &&& history.moments.len() > 0 && history.limits == self.limits && history.now() == self.now
@@ -413,7 +413,7 @@ proof fn sensor_agrees_next<T: Copy>(
     }
 }
 
-impl Keeper {
+impl Memory {
     pub(crate) proof fn starts_sound(self)
         requires
             self.history@ == (History {
@@ -474,7 +474,7 @@ impl Keeper {
     /// A step, with the history that belongs to it.
     pub(crate) open spec fn after(self, now: u64, event: Event) -> Self {
         let (keeper, acts) = self.steps(now, event);
-        Keeper { history: Ghost(self.history@.plus(Moment { now, event, acts })), ..keeper }
+        Memory { history: Ghost(self.history@.plus(Moment { now, event, acts })), ..keeper }
     }
 
     pub(crate) proof fn stays_sound(self, now: u64, event: Event)
@@ -640,7 +640,7 @@ proof fn still_told(old: History, new: History, order: Order, outcome: Outcome)
     }
 }
 
-proof fn sent_still_agrees(keeper: Keeper, old: History, new: History)
+proof fn sent_still_agrees(keeper: Memory, old: History, new: History)
     requires
         old.moments.len() > 0,
         keeper.sent_agrees(old),
@@ -676,7 +676,7 @@ proof fn clock_goes_on(history: History, i: int, j: int)
     }
 }
 
-impl Keeper {
+impl Memory {
     /// When the order is over because of an answer, the lock did say that.
     proof fn answers_are_told(self, history: History)
         requires
@@ -707,13 +707,13 @@ impl Keeper {
 }
 
 /// In the middle of a step: the order on its way agrees with the acts so far, and those were right.
-pub(crate) open spec fn so_far(keeper: Keeper, before: History, now: u64, event: Event, acts: Seq<Act>) -> bool {
+pub(crate) open spec fn so_far(keeper: Memory, before: History, now: u64, event: Event, acts: Seq<Act>) -> bool {
     let history = before.plus(Moment { now, event, acts });
     &&& keeper.sent_agrees(history)
     &&& history.acts_are_right()
 }
 
-proof fn ends_right(keeper: Keeper, before: History, now: u64, event: Event, acts: Seq<Act>, outcome: Outcome)
+proof fn ends_right(keeper: Memory, before: History, now: u64, event: Event, acts: Seq<Act>, outcome: Outcome)
     requires
         before.moments.len() > 0,
         so_far(keeper, before, now, event, acts),
@@ -738,7 +738,7 @@ proof fn ends_right(keeper: Keeper, before: History, now: u64, event: Event, act
     }
 }
 
-proof fn moves_right(keeper: Keeper, before: History, now: u64, event: Event, acts: Seq<Act>, sent: Sent)
+proof fn moves_right(keeper: Memory, before: History, now: u64, event: Event, acts: Seq<Act>, sent: Sent)
     requires
         before.moments.len() > 0,
         so_far(keeper, before, now, event, acts),
@@ -746,7 +746,7 @@ proof fn moves_right(keeper: Keeper, before: History, now: u64, event: Event, ac
         sent.by_rule == is_rule_order(Moment { now, event, acts: acts.push(Act::Move(sent.turn)) }, acts.len() as int),
         sent.turn is Unlock ==> event == Event::Person(Turn::Unlock) && !sent.by_rule,
     ensures
-        so_far(Keeper { sent: Some(sent), ..keeper }, before, now, event, acts.push(Act::Move(sent.turn))),
+        so_far(Memory { sent: Some(sent), ..keeper }, before, now, event, acts.push(Act::Move(sent.turn))),
 {
     let new = before.plus(Moment { now, event, acts: acts.push(Act::Move(sent.turn)) });
     one_more_act(before, now, event, acts, Act::Move(sent.turn));
@@ -794,7 +794,7 @@ pub(crate) open spec fn has_move(acts: Seq<Act>) -> bool {
     exists|l: int| 0 <= l < acts.len() && #[trigger] acts[l] is Move
 }
 
-impl Keeper {
+impl Memory {
     /// Up to the event.
     proof fn starts_right(self, now: u64, event: Event)
         requires
@@ -963,7 +963,7 @@ impl Keeper {
     }
 }
 
-proof fn ends_right_if(keeper: Keeper, before: History, now: u64, event: Event, acts: Seq<Act>, outcome: Outcome)
+proof fn ends_right_if(keeper: Memory, before: History, now: u64, event: Event, acts: Seq<Act>, outcome: Outcome)
     requires
         before.moments.len() > 0,
         so_far(keeper, before, now, event, acts),
@@ -1056,7 +1056,7 @@ proof fn known_since_now<T>(
 // ---------------------------------------------------------------------------------------------------------------------------
 // The whole step
 // ---------------------------------------------------------------------------------------------------------------------------
-impl Keeper {
+impl Memory {
     /// The keeper just before auto-lock decides.
     spec fn decides(self, now: u64, event: Event) -> Self {
         self.just_after(now, event).0.counts_tries()
@@ -1099,11 +1099,11 @@ impl Keeper {
                 &&& keeper.same_sensors(self.decides(now, event))
             }),
     {
-        hide(Keeper::waits);
-        hide(Keeper::looks_after_order);
-        hide(Keeper::hears);
-        hide(Keeper::counts_tries);
-        hide(Keeper::locks);
+        hide(Memory::waits);
+        hide(Memory::looks_after_order);
+        hide(Memory::hears);
+        hide(Memory::counts_tries);
+        hide(Memory::locks);
         let (one, acts) = self.starts(now);
         one.only_events_change_sensors(acts);
         one.waits().only_events_change_sensors(acts);
@@ -1123,7 +1123,7 @@ impl Keeper {
         ensures
             self.after(now, event).sensors_agree(self.history@.plus(Moment { now, event, acts })),
     {
-        hide(Keeper::steps);
+        hide(Memory::steps);
         let moment = Moment { now, event, acts };
         self.sensors_next(now, event);
         sensor_agrees_next(self.door, about_door(), self.history@, moment);
@@ -1190,7 +1190,7 @@ impl Keeper {
                 }
             }),
     {
-        hide(Keeper::is_over);
+        hide(Memory::is_over);
     }
 
     proof fn order_next(self, now: u64, event: Event)
@@ -1291,8 +1291,8 @@ impl Keeper {
                 }
             }),
     {
-        hide(Keeper::waits);
-        hide(Keeper::looks_after_order);
+        hide(Memory::waits);
+        hide(Memory::looks_after_order);
         let (one, acts1) = self.starts(now);
         let (two, acts2) = one.waits().looks_after_order(acts1);
         let (three, acts3) = two.hears(now, event, acts2);
@@ -1327,7 +1327,7 @@ impl Keeper {
         if let Some(alert) = self.alert {
             assert(alert == Alert::Jammed || alert == Alert::NotLocking);
         }
-        assert(after == Keeper { history: after.history, ..five.locks(acts4).0 });
+        assert(after == Memory { history: after.history, ..five.locks(acts4).0 });
     }
 }
 
@@ -1414,7 +1414,7 @@ proof fn gave_up_next(before: History, moment: Moment)
 // ---------------------------------------------------------------------------------------------------------------------------
 // Each part of `agrees`, one moment later
 // ---------------------------------------------------------------------------------------------------------------------------
-impl Keeper {
+impl Memory {
     /// What the history says is known is what is remembered.
     proof fn knows_after(self, now: u64, event: Event)
         requires
@@ -1430,7 +1430,7 @@ impl Keeper {
                 &&& after.door.at <= now && after.bolt.at <= now
             }),
     {
-        hide(Keeper::steps);
+        hide(Memory::steps);
         let after = self.after(now, event);
         self.sensors_next(now, event);
         self.sensors_stay(now, event, after.history@.last().acts);
@@ -1452,7 +1452,7 @@ impl Keeper {
                 }
             }),
     {
-        hide(Keeper::steps);
+        hide(Memory::steps);
         hide(History::known_since);
         let before = self.history@;
         let after = self.after(now, event);
@@ -1499,7 +1499,7 @@ impl Keeper {
                     && after.known_bolt() == Some(Bolt::Unlocked)
             }),
     {
-        hide(Keeper::steps);
+        hide(Memory::steps);
         hide(History::known_since);
         self.knows_after(now, event);
         let after = self.after(now, event);
@@ -1513,7 +1513,7 @@ impl Keeper {
         ensures
             self.after(now, event).waiting_agrees(self.after(now, event).history@),
     {
-        hide(Keeper::steps);
+        hide(Memory::steps);
         hide(History::is_calm_since);
         let before = self.history@;
         let after = self.after(now, event);
@@ -1557,7 +1557,7 @@ impl Keeper {
                 &&& after.history@.one_order_at_a_time()
             }),
     {
-        hide(Keeper::steps);
+        hide(Memory::steps);
         hide(History::known_since);
         let before = self.history@;
         let after = self.after(now, event);
@@ -1599,11 +1599,11 @@ impl Keeper {
         ensures
             self.after(now, event).tries_agree(self.after(now, event).history@),
     {
-        hide(Keeper::steps);
+        hide(Memory::steps);
         hide(History::door_known);
         hide(History::bolt_known);
         hide(History::order_after);
-        hide(Keeper::is_over);
+        hide(Memory::is_over);
         hide(History::known_since);
         hide(History::jammed);
         hide(History::gave_up);
@@ -1628,7 +1628,7 @@ impl Keeper {
             self.after(now, event).agrees(),
             self.after(now, event).history@.keeps_every_promise(),
     {
-        hide(Keeper::steps);
+        hide(Memory::steps);
         hide(History::known_since);
         hide(History::jammed);
         let after = self.after(now, event);

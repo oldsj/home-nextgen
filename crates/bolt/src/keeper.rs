@@ -26,6 +26,12 @@ pub(crate) struct Sent {
 /// otherwise, a person's order, a restart, time that goes backwards.
 #[derive(Clone, Copy)]
 pub struct Keeper {
+    memory: Memory,
+}
+
+/// What a keeper remembers. In the middle of a step it may not make sense yet, so it is apart.
+#[derive(Clone, Copy)]
+pub(crate) struct Memory {
     pub(crate) limits: Limits,
     pub(crate) now: u64,
     pub(crate) door: Latest<Door>,
@@ -45,24 +51,25 @@ pub struct Keeper {
 }
 
 impl Keeper {
-    /// Everything that happened to it.
-    pub closed spec fn history(self) -> History {
-        self.history@
+    /// Every keeper there is: what it remembers agrees with its history, and that keeps every promise. The prover sees to it
+    /// wherever one is made or changed.
+    #[verifier::type_invariant]
+    spec fn is_sound(self) -> bool {
+        self.memory.agrees() && self.history().keeps_every_promise()
     }
 
-    /// What it remembers agrees with its history. It does from the start, and every step keeps it so.
-    pub closed spec fn is_sound(self) -> bool {
-        self.agrees()
+    /// Everything that happened to it.
+    pub closed spec fn history(self) -> History {
+        self.memory.history@
     }
 
     /// Nothing is known at first, so after a restart the delay starts again.
     pub fn new(limits: Limits, now: u64) -> (new: Self)
         ensures
-            new.is_sound(),
             new.history() == (History { limits, moments: seq![Moment { now, event: Event::Forget, acts: seq![] }] }),
             new.history().keeps_every_promise(),
     {
-        let keeper = Keeper {
+        let memory = Memory {
             limits,
             now,
             door: Latest::new(limits.door_max_age, now),
@@ -75,20 +82,23 @@ impl Keeper {
             history: Ghost(History { limits, moments: seq![Moment { now, event: Event::Forget, acts: seq![] }] }),
         };
         proof {
-            keeper.starts_sound();
+            memory.starts_sound();
         }
-        keeper
+        Keeper { memory }
     }
 
     pub fn door(&self) -> (door: Door)
         ensures
-            self.is_sound() ==> forall|state: Door| !(state is Unknown) ==> (state == door <==> #[trigger]
-                self.history().door_known(self.history().now(), state)),
+            forall|state: Door| !(state is Unknown) ==> (state == door <==> #[trigger] self.history().door_known(
+                self.history().now(),
+                state,
+            )),
     {
         proof {
-            self.knows_the_door();
+            use_type_invariant(self);
+            self.memory.knows_the_door();
         }
-        match self.door.get(self.now) {
+        match self.memory.door.get(self.memory.now) {
             Some(door) => door,
             None => Door::Unknown,
         }
@@ -96,13 +106,16 @@ impl Keeper {
 
     pub fn bolt(&self) -> (bolt: Bolt)
         ensures
-            self.is_sound() ==> forall|state: Bolt| !(state is Unknown) ==> (state == bolt <==> #[trigger]
-                self.history().bolt_known(self.history().now(), state)),
+            forall|state: Bolt| !(state is Unknown) ==> (state == bolt <==> #[trigger] self.history().bolt_known(
+                self.history().now(),
+                state,
+            )),
     {
         proof {
-            self.knows_the_bolt();
+            use_type_invariant(self);
+            self.memory.knows_the_bolt();
         }
-        match self.bolt.get(self.now) {
+        match self.memory.bolt.get(self.memory.now) {
             Some(bolt) => bolt,
             None => Bolt::Unknown,
         }
@@ -110,36 +123,61 @@ impl Keeper {
 
     pub fn alert(&self) -> (alert: Option<Alert>)
         ensures
-            self.is_sound() ==> alert == self.history().alert(),
+            alert == self.history().alert(),
     {
-        self.alert
+        proof {
+            use_type_invariant(self);
+        }
+        self.memory.alert
     }
 
     /// How many orders auto-lock has given since the bolt was last locked or the door open. After a jam: all it had.
     pub fn tries(&self) -> (tries: u8)
         ensures
-            self.is_sound() ==> tries == if self.history().jammed() {
+            tries == if self.history().jammed() {
                 self.history().limits.tries as int
             } else {
                 self.history().rule_orders()
             },
     {
-        self.tries
+        proof {
+            use_type_invariant(self);
+        }
+        self.memory.tries
     }
 
-    /// Takes one event and says what to do.
+    /// Takes one event and says what to do. Nothing else may change a keeper.
     pub fn step(&mut self, now: u64, event: Event) -> (acts: Vec<Act>)
         ensures
-            old(self).is_sound() ==> {
-                &&& final(self).is_sound()
-                &&& final(self).history() == (History {
-                    limits: old(self).history().limits,
-                    moments: old(self).history().moments.push(Moment { now, event, acts: acts@ }),
-                })
-                &&& final(self).history().keeps_every_promise()
-            },
+            final(self).history() == (History {
+                limits: old(self).history().limits,
+                moments: old(self).history().moments.push(Moment { now, event, acts: acts@ }),
+            }),
+            final(self).history().keeps_every_promise(),
     {
-        hide(Keeper::agrees);
+        proof {
+            use_type_invariant(&*self);
+        }
+        let mut memory = self.memory;
+        let acts = memory.step(now, event);
+        self.memory = memory;
+        acts
+    }
+}
+
+impl Memory {
+    fn step(&mut self, now: u64, event: Event) -> (acts: Vec<Act>)
+        requires
+            old(self).agrees(),
+        ensures
+            final(self).agrees(),
+            final(self).history@ == (History {
+                limits: old(self).history@.limits,
+                moments: old(self).history@.moments.push(Moment { now, event, acts: acts@ }),
+            }),
+            final(self).history@.keeps_every_promise(),
+    {
+        hide(Memory::agrees);
         hide(History::keeps_every_promise);
         let mut acts: Vec<Act> = Vec::new();
         if now < self.now {
