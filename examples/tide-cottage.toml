@@ -2,6 +2,7 @@
 # unless it is on a Bond, on Zigbee or on Z-Wave.
 #
 #   cargo run -p house -- new-bridge examples/tide-cottage.toml    once, for Apple Home
+#   cargo run -p house -- check examples/tide-cottage.toml         after every change
 #   cargo run -p house -- run examples/tide-cottage.toml
 #
 # Files named in here count from the folder of this one.

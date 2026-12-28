@@ -242,6 +242,13 @@ pub fn forget_controllers(state_file: &Path) -> Result<(), Error> {
     Ok(Store::open(state_file)?.reset()?)
 }
 
+/// Whether [`Bridge::start`] would take these accessories and this state file. It changes nothing and listens nowhere,
+/// so it may run beside a bridge that uses the file.
+pub fn check(config: &Config, accessories: &[Accessory]) -> Result<(), Error> {
+    Database::new(&config.info, accessories)?;
+    Store::open(&config.state_file).map(drop)
+}
+
 /// Makes a new file that only its owner can read, such as for the setup code. It never replaces one, and it refuses
 /// when somebody else owns the state file.
 pub fn create_beside(state_file: &Path, new: &Path) -> Result<File, Error> {

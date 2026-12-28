@@ -551,7 +551,13 @@ impl Settings {
             // Not the error's own text: it quotes the line, and there could be a key in it.
             let before = error.span().and_then(|span| text.get(..span.start));
             let line = before.map_or(0, |before| before.matches('\n').count() + 1);
-            BadSettings(format!("line {line}: {}", error.message()))
+            // And when a value is of the wrong type, its message quotes that.
+            let message = error.message();
+            let expected = message.rsplit_once(", expected ");
+            BadSettings(match expected.filter(|_| message.starts_with("invalid ")) {
+                Some((_, expected)) => format!("line {line}: this should be {expected}"),
+                None => format!("line {line}: {message}"),
+            })
         })?;
         if !file.listen.ip().is_loopback() {
             return bad("listen: only an address of this computer, such as 127.0.0.1");

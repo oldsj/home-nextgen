@@ -1,4 +1,5 @@
 //! - `house run SETTINGS` runs the service.
+//! - `house check SETTINGS` says whether it would start with these, and changes nothing.
 //! - `house new-key` makes a key for a caller.
 //! - `house new-bridge SETTINGS` makes the bridge for Apple Home and its setup code, once.
 //! - `house forget-controllers SETTINGS` unpairs everyone, while the service is stopped.
@@ -17,6 +18,7 @@ fn main() -> ExitCode {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let result = match args.as_slice() {
         ["run", path] => run(path),
+        ["check", path] => check(path),
         ["new-key"] => print_new_key(),
         ["new-bridge", path] => new_bridge(path),
         ["forget-controllers", path] => forget_controllers(path),
@@ -24,8 +26,9 @@ fn main() -> ExitCode {
         // Only the service itself starts this: see `announcer`.
         ["announce", network] => announcer::announce(network).map_err(Into::into),
         _ => Err(
-            "usage: house run SETTINGS | house new-key | house new-bridge SETTINGS | \
-                  house forget-controllers SETTINGS | house test-warnings SETTINGS"
+            "usage: house run SETTINGS | house check SETTINGS | house new-key | \
+                  house new-bridge SETTINGS | house forget-controllers SETTINGS | \
+                  house test-warnings SETTINGS"
                 .into(),
         ),
     };
@@ -47,6 +50,23 @@ fn print_new_key() -> Result<(), Box<dyn Error>> {
 
 fn read(path: &str) -> Result<Settings, Box<dyn Error>> {
     Ok(Settings::read(Path::new(path)).map_err(|error| format!("{path}: {error}"))?)
+}
+
+/// It reads what `run` reads, with the same code. So it finds what would keep the house from starting,
+/// while the old one still runs.
+fn check(path: &str) -> Result<(), Box<dyn Error>> {
+    let settings = read(path)?;
+    let nobody_hears = settings.warnings.is_none();
+    if let Some(apple) = &settings.apple {
+        apple::check(apple).map_err(|error| format!("homekit: {error}"))?;
+    }
+    Hub::check(settings).map_err(|error| format!("{path}: {error}"))?;
+    println!("The settings are right, and so are the files with keys that they name.");
+    println!("Nothing was started, and no device or address was tried.");
+    if nobody_hears {
+        println!("There is no [warnings], so nobody hears when something is wrong.");
+    }
+    Ok(())
 }
 
 fn new_bridge(path: &str) -> Result<(), Box<dyn Error>> {
