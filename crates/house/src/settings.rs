@@ -51,6 +51,8 @@ pub struct Settings {
     pub apple: Option<Apple>,
     /// Without this, warnings only reach the log.
     pub warnings: Option<Warnings>,
+    /// Tells a screen-time app whether a TV is on. See [`crate::screen_time`].
+    pub(crate) screen_time: Option<ScreenTime>,
 }
 
 /// Where warnings go. See [`crate::warnings`].
@@ -60,6 +62,23 @@ pub struct Warnings {
     pub(crate) key_file: PathBuf,
     /// Holds the address that wants to hear regularly that the house still runs.
     pub(crate) still_here_file: PathBuf,
+}
+
+/// The screen-time app, and the TVs that it wants to hear about.
+///
+/// They aren't devices: no caller can see them or knows that they are there.
+pub(crate) struct ScreenTime {
+    pub send_to: Address,
+    pub key_file: PathBuf,
+    pub tvs: Vec<Tv>,
+}
+
+pub(crate) struct Tv {
+    pub name: Arc<str>,
+    /// What the app calls it.
+    pub id: String,
+    /// It is a pretend one: this file says `on` or `off`.
+    pub pretend_file: PathBuf,
 }
 
 /// How to show the house in Apple Home.
@@ -220,6 +239,24 @@ struct File {
     callers: Vec<CallerEntry>,
     homekit: Option<HomekitEntry>,
     warnings: Option<WarningsEntry>,
+    screen_time: Option<ScreenTimeEntry>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ScreenTimeEntry {
+    send_to: String,
+    key_file: PathBuf,
+    #[serde(default)]
+    tvs: Vec<TvEntry>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TvEntry {
+    name: String,
+    id: String,
+    pretend_file: PathBuf,
 }
 
 #[derive(Deserialize)]
@@ -481,7 +518,12 @@ impl Settings {
         let warnings = warnings.flat_map(|it| [&mut it.key_file, &mut it.still_here_file]);
         let mqtt = settings.mqtt.iter_mut().map(|it| &mut it.password_file);
         let clock = settings.clock_is_set_file.iter_mut();
-        for file in tokens.chain(apple).chain(warnings).chain(mqtt).chain(clock) {
+        let screen_time = settings.screen_time.iter_mut().flat_map(|it| {
+            let tvs = it.tvs.iter_mut().map(|tv| &mut tv.pretend_file);
+            tvs.chain([&mut it.key_file])
+        });
+        let files = tokens.chain(apple).chain(warnings).chain(screen_time);
+        for file in files.chain(mqtt).chain(clock) {
             *file = folder.join(&*file);
         }
         Ok(settings)
@@ -528,6 +570,7 @@ impl Settings {
             clock_is_set_file: file.clock_is_set_file.clone(),
             apple: file.apple(&devices, &callers)?,
             warnings: file.warnings()?,
+            screen_time: file.screen_time()?,
             devices,
             callers,
         })
@@ -836,6 +879,42 @@ impl File {
             send_to,
             key_file: entry.key_file.clone(),
             still_here_file: entry.still_here_file.clone(),
+        }))
+    }
+
+    fn screen_time(&self) -> Result<Option<ScreenTime>, BadSettings> {
+        let Some(entry) = &self.screen_time else {
+            return Ok(None);
+        };
+        let Some(send_to) = Address::parse(&entry.send_to) else {
+            return bad(
+                "screen_time: `send_to` is an address such as \"https://app.example/tv\". Only on \
+                 this computer may it start with http://",
+            );
+        };
+        if entry.tvs.is_empty() {
+            return bad("screen_time: there is no TV in it");
+        }
+        unique("tv", entry.tvs.iter().map(|tv| &tv.name))?;
+        let mut ids = HashSet::new();
+        for TvEntry { name, id, .. } in &entry.tvs {
+            if id.trim().is_empty() || id.len() > MAX_TOPIC || id.contains(char::is_control) {
+                return bad(format!("tv {name}: `id` is what the app calls the TV"));
+            }
+            // Each has a line of its own to the app, so an old "on" of one could pass the other's "off".
+            if !ids.insert(id) {
+                return bad(format!("tv {name}: another TV has this `id`"));
+            }
+        }
+        let tvs = entry.tvs.iter().map(|tv| Tv {
+            name: tv.name.as_str().into(),
+            id: tv.id.clone(),
+            pretend_file: tv.pretend_file.clone(),
+        });
+        Ok(Some(ScreenTime {
+            send_to,
+            key_file: entry.key_file.clone(),
+            tvs: tvs.collect(),
         }))
     }
 

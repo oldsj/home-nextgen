@@ -12,21 +12,25 @@ use std::{fmt, io};
 use http_body_util::Full;
 use hyper::body::Bytes;
 use hyper::client::conn::http1;
-use hyper::header::{CONNECTION, HOST};
+use hyper::header::{CONNECTION, HOST, HeaderValue};
 use hyper::http::request::Builder;
 use hyper::{Request, StatusCode, Uri};
 use hyper_util::rt::TokioIo;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpStream, lookup_host};
 use tokio::task::JoinSet;
-use tokio::time::{sleep, timeout};
+use tokio::time::{Instant, sleep, timeout};
 use tokio_rustls::TlsConnector;
 use tokio_rustls::rustls::pki_types::ServerName;
 use tokio_rustls::rustls::{ClientConfig, RootCertStore, crypto::aws_lc_rs};
 
+use crate::log;
+
 const MAX_HEAD: usize = 16 * 1024;
 /// How long one of its addresses gets before the next one is tried as well.
 const NEXT_ADDRESS: Duration = Duration::from_millis(300);
+/// The same trouble, in the log.
+const SAY_AGAIN: Duration = Duration::from_secs(60 * 60);
 
 /// Where to call. The path can be a secret, so this can't be printed.
 #[derive(Clone)]
@@ -86,6 +90,22 @@ impl Problem {
             Self::NoConnection | Self::NotTrusted | Self::NoAnswer | Self::Key
         )
     }
+
+    /// Somebody has to change something, here or there, before it works. Trying again soon doesn't.
+    pub fn needs_a_person(self) -> bool {
+        const LATER: [StatusCode; 3] = [
+            StatusCode::REQUEST_TIMEOUT,
+            StatusCode::TOO_EARLY,
+            StatusCode::TOO_MANY_REQUESTS,
+        ];
+        match self {
+            Self::Key => true,
+            Self::Refused(status) => {
+                (status.is_client_error() || status.is_redirection()) && !LATER.contains(&status)
+            }
+            Self::NoConnection | Self::NotTrusted | Self::NoAnswer => false,
+        }
+    }
 }
 
 impl fmt::Display for Problem {
@@ -97,6 +117,69 @@ impl fmt::Display for Problem {
             Self::Key => f.write_str("it refuses the key"),
             Self::Refused(status) => write!(f, "it answered {}", status.as_u16()),
         }
+    }
+}
+
+/// The header that shows a key. `None`: it can't be one.
+pub(crate) fn bearer(key: &str) -> Option<HeaderValue> {
+    let mut header = HeaderValue::from_str(&format!("Bearer {key}")).ok()?;
+    header.set_sensitive(true);
+    Some(header)
+}
+
+/// Says the same trouble once an hour, not every time.
+#[derive(Default)]
+pub(crate) struct Trouble(Option<(Problem, Instant)>);
+
+impl Trouble {
+    pub fn say(&mut self, who: impl fmt::Display, result: Result<(), Problem>) {
+        let Err(problem) = result else {
+            if self.0.take().is_some() {
+                log(format_args!("{who}: it works again"));
+            }
+            return;
+        };
+        let known = |(said, at): &(Problem, Instant)| *said == problem && at.elapsed() < SAY_AGAIN;
+        if !self.0.as_ref().is_some_and(known) {
+            log(format_args!("{who}: {problem}"));
+            self.0 = Some((problem, Instant::now()));
+        }
+    }
+}
+
+/// For how long nothing has got through.
+pub(crate) struct Failing {
+    too_long: Duration,
+    /// The first and the last time that it failed, since it worked.
+    times: Option<(Instant, Instant)>,
+}
+
+impl Failing {
+    pub const fn new(too_long: Duration) -> Self {
+        Self {
+            too_long,
+            times: None,
+        }
+    }
+
+    pub fn failed(&mut self, now: Instant) {
+        let since = self.since(now).unwrap_or(now);
+        self.times = Some((since, now));
+    }
+
+    pub const fn worked(&mut self) {
+        self.times = None;
+    }
+
+    pub fn too_long(&self, now: Instant) -> bool {
+        self.since(now)
+            .is_some_and(|since| now.saturating_duration_since(since) >= self.too_long)
+    }
+
+    /// `None` as well when nobody tried for a while: then nobody knows whether it still fails.
+    fn since(&self, now: Instant) -> Option<Instant> {
+        let (first, last) = self.times?;
+        (now.saturating_duration_since(last) < self.too_long).then_some(first)
     }
 }
 

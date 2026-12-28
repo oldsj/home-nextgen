@@ -289,6 +289,33 @@ fn refuses_settings_that_make_no_sense() {
 }
 
 #[test]
+fn a_mistake_about_a_tv_is_refused() {
+    let part = EXAMPLE.split_once("# [screen_time]\n").unwrap().1;
+    let part = part.split_once("\n\n").unwrap().0.replace("# ", "");
+    let part = part.replace("\n#\n", "\n");
+    let is_fine =
+        |part: &str| Settings::parse(&format!("{EXAMPLE}\n[screen_time]\n{part}")).is_ok();
+    assert!(is_fine(&part));
+    let no_tvs = part.split_once("[[").unwrap().0;
+    assert!(!is_fine(no_tvs));
+    for (from, to) in [
+        // The key never crosses a network in the clear.
+        ("http://127.0.0.1:7160", "http://192.0.2.7"),
+        ("grotto-tv\"\nid", "lagoon-tv\"\nid"),
+        // Two with one `id` could overtake each other.
+        ("media_player.grotto", "media_player.lagoon"),
+        ("media_player.grotto", " "),
+        ("name = \"grotto-tv\"", "name = \"Grotto TV\""),
+        ("pretend_file = \"data/grotto-tv\"", ""),
+        ("pretend_file = \"data/grotto-tv\"", "homekit_id = 20"),
+    ] {
+        let changed = part.replacen(from, to, 1);
+        assert_ne!(changed, part, "{from}");
+        assert!(!is_fine(&changed), "{to}");
+    }
+}
+
+#[test]
 fn a_plug_that_goes_on_needs_an_off_that_always_comes() {
     let is_fine = |zone: &str, off: &str, kind: &str| {
         let settings = format!(

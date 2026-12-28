@@ -206,7 +206,7 @@ Four details:
 
 ## Warnings on a phone
 
-Four things need a person, wherever they are. Each is one short text, sent through a message service that the settings name, such as an ntfy server.
+Five things need a person, wherever they are. Each is one short text, sent through a message service that the settings name, such as an ntfy server.
 
 | What | When | The text |
 |---|---|---|
@@ -214,16 +214,40 @@ Four things need a person, wherever they are. Each is one short text, sent throu
 | The lock | The bolt jammed, or auto-lock gave up | "Barnacle bolt needs a look." |
 | A quiet leak sensor | It has said nothing for as long as the settings allow. With an empty battery it wouldn't warn either | "Kelp sink went quiet. It wouldn't notice water now." |
 | An "off" at a set time | It gave up on a fan, a light or a plug. Or nobody was there at that time, and a plug that a rule turns on is still on. The same text comes when a plug that heats again didn't turn off | "Gull fan may still be on. A rule couldn't turn it off." |
+| Screen time | [The app](#telling-a-screen-time-app-about-a-tv) hasn't taken the state of a TV for ten minutes | "Screen time may be wrong. The app doesn't hear from the house." |
 
-**No text says who is home.** So there is none about a door, none that says whether it is locked, and none when something is over, because then somebody was there. When a warning comes can still say a little: a bolt that jams was moving.
+**No text says who is home.** So there is none about a door, none that says whether it is locked, and none when something is over, because then somebody was there. When a warning comes can still say a little: a bolt that jams was moving, and with the one about screen time, some TV went on or off, went silent or was heard again. It doesn't say which.
 
-**A text stays until it is delivered.** After trouble it tries again every 30 seconds, the most urgent first. One about the lock or a quiet sensor is dropped when that is over before it went out. After it was delivered, the same text about the same device waits for ten minutes, later and not never. So a sensor that changes all the time gives a text every ten minutes at most, and it never holds up or pushes out one about something else. When the service takes a text but its answer gets lost, the text comes again. A restart forgets what was waiting: a wet sensor and a jam are noticed again, something that a rule couldn't turn off isn't, apart from a plug that a rule turns on. It also gives a quiet leak sensor its whole time again, as does a jump of the clock.
+**A text stays until it is delivered.** After trouble it tries again every 30 seconds, the most urgent first. One about the lock, a quiet sensor or screen time is dropped when that is over before it went out. After it was delivered, the same text about the same device waits for ten minutes, later and not never. So a sensor that changes all the time gives a text every ten minutes at most, and it never holds up or pushes out one about something else. When the service takes a text but its answer gets lost, the text comes again. A restart forgets what was waiting: a wet sensor and a jam are noticed again, something that a rule couldn't turn off isn't, apart from a plug that a rule turns on. It also gives a quiet leak sensor its whole time again, as does a jump of the clock.
 
 **A silent house can't say so itself.** So every five minutes it says "still here" to a watcher outside, such as healthchecks.io, which warns when it has heard nothing for 15. It says so only while the rules really run, and not when it couldn't deliver a text for a quarter of an hour. So the watcher also notices when the way to the phone is broken. Its own warning has to take another way to the phone than ours. The first "still here" comes after five minutes, or a service that starts again and again would sound healthy.
 
 **Only calls out, always with TLS.** Nothing that they answer is read, apart from whether it worked, and no redirect is followed. The key and the watcher's address are in files of their own. Without `[warnings]` in the settings, warnings reach only the log. `house test-warnings` tries both ways. Then look at the phone and at the watcher's own page: some watchers say yes to an address that they don't know.
 
 Not there yet: a warning when a door sensor or the lock itself goes quiet. It has to come before the lock does.
+
+## Telling a screen-time app about a TV
+
+A screen-time app counts a child's minutes while a TV is on. `[screen_time]` in the settings says where it is, which TVs it wants to hear about, and what it calls each. Then `crates/house/src/screen_time.rs` sends it `{"entityId": ID, "state": "on"}` or `"off"`. **So far there are only pretend TVs, each a small file that says `on` or `off`, and only a pretend app has heard of them.**
+
+**The TVs are no devices.** They never reach the hub. So they aren't in the API or in Apple Home, and no caller can see or change them. The log has a TV's name when its state becomes known or unknown, or when the app doesn't take it, but never whether it is on.
+
+**What is sent:** a change between on and off, at once, and the first state that is known after a start or a gap, even if it is the same as before.
+
+- One request at a time for each TV, and only the newest state waits. A TV or an answer that is stuck holds up no other TV.
+- After trouble it tries again until the app says yes: after a second, then with longer pauses, up to 30 seconds. When the app refuses the key, doesn't know the TV or has moved, somebody has to change something, and it tries every two minutes. A new state waits for the next try too.
+- After a report arrived, the next one about the same TV waits for five seconds. So a TV that changes all the time sends a few, and always its last.
+- A call that got no answer in ten seconds may still arrive, and then after a newer one. So a minute after the newest arrived, it is sent once more. An "on" that arrives even later than that would stay the app's last word until the TV changes again.
+
+**When nobody has known a TV for a minute, the app is told "off",** unless that was the last thing that arrived. A shorter gap sends nothing. For the minutes that means:
+
+- A TV without power stops them after about a minute. A TV that is on but can't be heard gives a child some free minutes. That is the smaller mistake of the two.
+- An "on" that hasn't arrived when the state becomes unknown is dropped at once, because no minutes should start without knowing. An "off" still goes out.
+- While this service is down, the app hears nothing, and an "on" from before goes on counting. After the start it gets the state as soon as that is known, or "off" after a minute.
+
+**When nothing got through about a TV for ten minutes,** that is one [warning](#warnings-on-a-phone) for all TVs together. It is over when nothing waits any more.
+
+The key and the address are as safe as those of the warnings: the key in a file that only its owner can read, TLS unless the app is on this computer, no redirect followed, and nothing that it answers is read apart from whether it worked.
 
 ## Who may do what
 
@@ -241,14 +265,14 @@ We speak HomeKit's own protocol, with our own small server in Rust. [homekit.md]
 
 Apple Home has no word for a door that nobody hears from. Whoever asks gets an error. Who only listens is told that the sensor doesn't work, and the same goes for a leak sensor. Whether the Home app shows that, we don't know yet: it may keep showing the last known state until it asks again. For the bolt there is a word, and it is sent.
 
-## The cloud: only warnings
+## The cloud: only warnings and screen time
 
 Lights and the lock never depend on it. These rules hold for whatever goes there:
 
 - The house only calls out. Nothing in the cloud can command the house, and no answer from it is ever read as an order.
-- Nothing that shows who is home or when. That includes the state of doors, lights and the lock, and their history.
+- Nothing that shows who is home or when. That includes the state of doors, lights and the lock, and their history. This rule stands. A [screen-time app](#telling-a-screen-time-app-about-a-tv) gets reports about a TV, which do show when somebody is there, only when the owner of the house has decided so, by putting it in the settings.
 
-Only [warnings](#warnings-on-a-phone) and "still here" go out, and only when the settings say where. A status page or history isn't worth it: it would show when people are home.
+Only [warnings](#warnings-on-a-phone), "still here" and those reports go out, and only when the settings say where. A status page or history isn't worth it: it would show when people are home.
 
 ## Before a real house
 

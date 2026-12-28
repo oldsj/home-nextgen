@@ -254,13 +254,21 @@ async fn nothing_tells_who_is_home() {
     assert_eq!(house.told(), [""; 0]);
 
     // What does go out about the lock is the same, whatever it is that is wrong.
-    let texts =
-        [What::Water, What::Lock, What::QuietSensor, What::StillOn].map(|it| it.text("sea-bolt"));
+    let all = [
+        What::Water,
+        What::Lock,
+        What::QuietSensor,
+        What::StillOn,
+        What::ScreenTime,
+    ];
+    let texts = all.map(|it| it.text("sea-bolt"));
     let [_, lock, ..] = &texts;
     assert_eq!(lock, "Sea bolt needs a look.");
     for text in &texts {
         assert!(text.len() < 80, "{text}");
-        for word in ["lock", "open", "close", "home", "away", "door"] {
+        for word in [
+            "lock", "open", "close", "home", "away", "door", "tv", "watch",
+        ] {
             assert!(!text.to_lowercase().contains(word), "{text}");
         }
     }

@@ -27,6 +27,7 @@ mod lines;
 mod outside;
 pub mod pretend;
 mod radio;
+mod screen_time;
 mod secrets;
 pub mod settings;
 pub mod warnings;
