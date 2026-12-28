@@ -1,5 +1,7 @@
 //! Devices, their state, and what can be asked of them.
 
+pub use bolt::{Bolt, Door, Turn};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Fan,
@@ -43,23 +45,6 @@ pub struct Light {
     pub on: bool,
     /// `None`: this light can't dim.
     pub brightness: Option<Level>,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Door {
-    Open,
-    Closed,
-    #[default]
-    Unknown,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Bolt {
-    Locked,
-    Unlocked,
-    Jammed,
-    #[default]
-    Unknown,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -137,12 +122,6 @@ impl Setting {
             Self::Plug { .. } => Kind::Plug,
         }
     }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Turn {
-    Lock,
-    Unlock,
 }
 
 /// What a caller asks for. It does nothing by itself: see [`crate::Caller::allow`].

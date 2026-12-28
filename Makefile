@@ -1,4 +1,4 @@
-.PHONY: setup check fmt lint test private
+.PHONY: setup check fmt lint test prove private
 
 setup: ## once per clone
 	@tools/install-hook.sh
@@ -13,6 +13,9 @@ lint:
 
 test:
 	cargo test --workspace --locked
+
+prove: ## the rules of the bolt, for every sequence of events; its own check in CI
+	@tools/prover/prove
 
 private: ## every commit on this branch
 	@tools/private-check.sh commits origin/main..HEAD

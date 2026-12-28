@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/homekit", "crates/house", "crates/rules"]
+members = ["crates/bolt", "crates/homekit", "crates/house", "crates/rules"]
 
 [workspace.package]
 version = "0.1.0"
