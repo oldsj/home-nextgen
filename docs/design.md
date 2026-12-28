@@ -29,6 +29,7 @@ Cameras, thermostats, cars, solar panels and calendars should end at one of the 
 | `crates/pin` | When a parent's PIN may be looked at, and whether it unlocks, opens a garage door, turns an alarm off or gives a [pass](#passes). [Proved](#what-is-proved-about-the-pin) | The PIN itself, and everything else |
 | `crates/rules` | Devices, the other rules, who may do what | Clocks, files, networks, HomeKit |
 | `crates/homekit` | Apple's protocol: pairing, encryption, accessories | This house, its rules |
+| `crates/tv` | Whether an Apple TV is on. [Not used yet](tv.md) | This house, and any way to control a TV |
 | `crates/house` | Everything else: state, time, drivers, the HTTP API, the settings file | How HomeKit's encryption works |
 
 All reports, orders and ticks go through one place, the hub in `crates/house`, one at a time. The HTTP API and Apple Home both use the hub as a named caller, so neither has a way around the permissions.
