@@ -5,7 +5,7 @@
 use vstd::prelude::*;
 
 use crate::history::{
-    History, Moment, Order, about_bolt, about_door, has_rule_order, is_person_order, is_rule_order,
+    History, Moment, Order, about_bolt, about_door, goal, has_rule_order, is_person_order, is_rule_order,
     larger,
 };
 use crate::keeper::{Memory, Sent};
@@ -151,12 +151,7 @@ impl Memory {
     pub(crate) open spec fn is_over(self, sent: Sent) -> Option<Outcome> {
         let answer = self.answer(sent);
         let door = self.known_door();
-        if answer == Some(
-            match sent.turn {
-                Turn::Lock => Bolt::Locked,
-                Turn::Unlock => Bolt::Unlocked,
-            },
-        ) {
+        if answer == Some(goal(sent.turn)) {
             Some(Outcome::Done)
         } else if answer == Some(Bolt::Jammed) {
             Some(Outcome::Jammed)
@@ -246,11 +241,6 @@ impl History {
     }
 }
 
-/// The driver took the order that was given at moment `given`.
-pub(crate) open spec fn taken_at(history: History, given: int, t: int, at: u64) -> bool {
-    given < t <= history.end() && history.moments[t].event is Taken && history.moments[t].now == at
-}
-
 impl<T: Copy> Latest<T> {
     pub(crate) open spec fn agrees(self, report: spec_fn(Event) -> Option<Report<T>>, history: History) -> bool {
         &&& exists|i: int| #[trigger]
@@ -278,6 +268,7 @@ impl Memory {
         &&& history.moments.len() > 0 && history.limits == self.limits && history.now() == self.now
         &&& self.sensors_agree(history)
         &&& self.order_agrees(history)
+        &&& self.taken_agrees(history) && self.order_is_open()
         &&& self.waiting_agrees(history)
         &&& self.tries_agree(history)
     }
@@ -297,7 +288,23 @@ impl Memory {
         &&& self.sent matches Some(sent) ==> {
             &&& sent.turn == order.turn && sent.by_rule == order.by_rule
             &&& 0 <= order.given <= history.end() && history.moments[order.given].now == sent.at
-            &&& sent.taken matches Some(taken) ==> exists|t: int| #[trigger] taken_at(history, order.given, t, taken)
+            &&& sent.taken matches Some(taken) ==> exists|t: int| #[trigger]
+                history.was_taken(order, t) && history.moments[t].now == taken
+        }
+    }
+
+    /// It remembers the first time that the driver took it.
+    pub(crate) open spec fn taken_agrees(self, history: History) -> bool {
+        self.sent matches Some(sent) ==> forall|t: int| #[trigger]
+            history.was_taken(history.on_its_way()->0, t) ==> (sent.taken matches Some(taken) && taken <= history.moments[t].now)
+    }
+
+    /// Nothing has ended it yet: no answer, and no open door for one that locks.
+    pub(crate) open spec fn order_is_open(self) -> bool {
+        self.sent matches Some(sent) ==> {
+            &&& sent.at <= self.now && (sent.taken matches Some(taken) ==> taken <= self.now)
+            &&& self.answer(sent) != Some(goal(sent.turn)) && self.answer(sent) != Some(Bolt::Jammed)
+            &&& sent.turn is Lock ==> self.known_door() != Some(Door::Open)
         }
     }
 
@@ -491,39 +498,70 @@ impl Memory {
 // The order on its way
 // ---------------------------------------------------------------------------------------------------------------------------
 impl History {
-    /// The acts so far in the last moment were right: promises 1, 4 and 5.
-    pub(crate) open spec fn act_is_right(self, k: int) -> bool {
+    /// The acts so far in the last moment were right: promises 1, 4, 5 and 9.
+    pub(crate) open spec fn act_is_right(self, k: int, seen: Seen) -> bool {
         match self.last().acts[k] {
             Act::Move(turn) => {
                 &&& self.order_after(k) is None
                 &&& turn is Unlock ==> self.last().event == Event::Person(Turn::Unlock) && !is_rule_order(self.last(), k)
             },
-            Act::End(outcome) => self.order_after(k) matches Some(order) && (order.by_rule || self.told(order, outcome)),
+            Act::End(outcome) => self.order_after(k) matches Some(order) && self.is_true(order, outcome, seen),
             Act::Refuse => true,
         }
     }
 
-    pub(crate) open spec fn told(self, order: Order, outcome: Outcome) -> bool {
+    /// There is a reason to end this order now, and it is this one.
+    pub(crate) open spec fn is_true(self, order: Order, outcome: Outcome, seen: Seen) -> bool {
         match outcome {
-            Outcome::Done => self.lock_said(
-                order,
-                match order.turn {
-                    Turn::Lock => Bolt::Locked,
-                    Turn::Unlock => Bolt::Unlocked,
-                },
-            ),
-            Outcome::Jammed => self.lock_said(order, Bolt::Jammed),
-            _ => true,
+            Outcome::Done => self.is_said(order, goal(order.turn), seen),
+            Outcome::Jammed => self.is_said(order, Bolt::Jammed, seen),
+            Outcome::NotConfirmed => self.now() - self.moments[order.given].now >= self.limits.confirm_within,
+            Outcome::DoorNotClosed => order.turn is Lock && if order.by_rule {
+                seen.door_was_not_closed && order.given < self.end() && !self.went_back(self.end())
+            } else {
+                seen.door == Some(Door::Open)
+            },
+            Outcome::Replaced => self.last().event is Person,
+            Outcome::Forgotten => self.starts_over() && order.given < self.end(),
         }
     }
 
-    pub(crate) open spec fn acts_are_right(self) -> bool {
-        forall|k: int| 0 <= k < self.last().acts.len() ==> #[trigger] self.act_is_right(k)
+    pub(crate) open spec fn is_said(self, order: Order, state: Bolt, seen: Seen) -> bool {
+        &&& seen.bolt == Some(state)
+        &&& order.by_rule || exists|t: int| #[trigger] self.was_taken(order, t) && self.moments[t].now < seen.bolt_at
+    }
+
+    pub(crate) open spec fn acts_are_right(self, seen: Seen) -> bool {
+        forall|k: int| 0 <= k < self.last().acts.len() ==> #[trigger] self.act_is_right(k, seen)
+    }
+}
+
+/// What is known after the event.
+pub(crate) ghost struct Seen {
+    pub(crate) door: Option<Door>,
+    pub(crate) bolt: Option<Bolt>,
+    pub(crate) bolt_at: u64,
+    /// It wasn't known to be closed just before the event or after it, or the event says otherwise.
+    pub(crate) door_was_not_closed: bool,
+}
+
+impl Memory {
+    pub(crate) open spec fn seen(self, now: u64, event: Event) -> Seen {
+        let door = self.door.next(about_door(), self.now as int, now, event);
+        let bolt = self.bolt.next(about_bolt(), self.now as int, now, event);
+        Seen {
+            door: door.says(now as int),
+            bolt: bolt.says(now as int),
+            bolt_at: bolt.at,
+            door_was_not_closed: self.door.says(now as int) != Some(Door::Closed) || door.says(now as int) != Some(
+                Door::Closed,
+            ) || (event matches Event::Door(report) && !(report.value is Closed)),
+        }
     }
 }
 
 /// One more act changes nothing about the ones before.
-proof fn one_more_act(before: History, now: u64, event: Event, acts: Seq<Act>, act: Act)
+proof fn one_more_act(before: History, now: u64, event: Event, acts: Seq<Act>, act: Act, seen: Seen)
     requires
         before.moments.len() > 0,
     ensures
@@ -539,7 +577,7 @@ proof fn one_more_act(before: History, now: u64, event: Event, acts: Seq<Act>, a
                 Act::End(_) => None,
                 Act::Refuse => old.on_its_way(),
             }
-            &&& old.acts_are_right() ==> forall|k: int| 0 <= k < acts.len() ==> #[trigger] new.act_is_right(k)
+            &&& old.acts_are_right(seen) ==> forall|k: int| 0 <= k < acts.len() ==> #[trigger] new.act_is_right(k, seen)
         }),
 {
     let old = before.plus(Moment { now, event, acts });
@@ -556,14 +594,13 @@ proof fn one_more_act(before: History, now: u64, event: Event, acts: Seq<Act>, a
     last_act_counts(new, last + 1);
     assert(new.last().acts[last] == act);
     assert(new.order_after(last) == old.order_after(last));
-    if old.acts_are_right() {
-        assert forall|k: int| 0 <= k < acts.len() implies #[trigger] new.act_is_right(k) by {
-            assert(old.act_is_right(k));
+    if old.acts_are_right(seen) {
+        assert forall|k: int| 0 <= k < acts.len() implies #[trigger] new.act_is_right(k, seen) by {
+            assert(old.act_is_right(k, seen));
             assert(new.last().acts[k] == old.last().acts[k]);
             if let Act::End(outcome) = old.last().acts[k] {
-                if !old.order_after(k)->0.by_rule {
-                    still_told(old, new, old.order_after(k)->0, outcome);
-                }
+                order_was_given(old, k);
+                still_true(old, new, old.order_after(k)->0, outcome, seen);
             }
         }
     }
@@ -621,22 +658,34 @@ proof fn same_order(old: History, new: History, k: int)
     }
 }
 
-/// What the lock said stays said, whatever is done about it and whatever comes later.
-proof fn still_told(old: History, new: History, order: Order, outcome: Outcome)
+/// A reason stays true, whatever else is done in that moment.
+proof fn still_true(old: History, new: History, order: Order, outcome: Outcome, seen: Seen)
     requires
-        old.told(order, outcome),
-        old.moments.len() <= new.moments.len(),
-        forall|j: int| 0 <= j <= old.end() ==> {
-            &&& (#[trigger] new.moments[j]).now == old.moments[j].now
-            &&& new.moments[j].event == old.moments[j].event
-        },
+        old.is_true(order, outcome, seen),
+        0 <= order.given <= old.end(),
+        same_events(old, new),
     ensures
-        new.told(order, outcome),
+        new.is_true(order, outcome, seen),
 {
-    assert forall|state: Bolt| #[trigger] old.lock_said(order, state) implies new.lock_said(order, state) by {
-        let (t, r) = choose|t: int, r: int| #[trigger] old.said_after(t, r, state) && order.given < t;
-        assert(new.moments[t].now == old.moments[t].now && new.moments[r].now == old.moments[r].now);
-        assert(new.said_after(t, r, state));
+    assert(new.moments[order.given].now == old.moments[order.given].now);
+    assert(new.moments[new.end()].now == old.moments[old.end()].now);
+    assert(new.went_back(new.end()) == old.went_back(old.end())) by {
+        if old.end() > 0 {
+            assert(new.moments[old.end() - 1].now == old.moments[old.end() - 1].now);
+        }
+    }
+    assert forall|t: int| #[trigger] old.was_taken(order, t) implies new.was_taken(order, t) && new.moments[t].now
+        == old.moments[t].now by {
+        assert(new.moments[t].event == old.moments[t].event);
+    }
+}
+
+/// Only the acts of the last moment differ.
+pub(crate) open spec fn same_events(old: History, new: History) -> bool {
+    &&& old.limits == new.limits && old.moments.len() == new.moments.len() && old.moments.len() > 0
+    &&& forall|j: int| 0 <= j <= old.end() ==> {
+        &&& (#[trigger] new.moments[j]).now == old.moments[j].now
+        &&& new.moments[j].event == old.moments[j].event
     }
 }
 
@@ -653,145 +702,149 @@ proof fn sent_still_agrees(keeper: Memory, old: History, new: History)
     ensures
         keeper.sent_agrees(new),
 {
-    if keeper.sent is Some && keeper.sent->0.taken is Some {
-        let given = old.on_its_way()->0.given;
-        let taken = keeper.sent->0.taken->0;
-        let t = choose|t: int| #[trigger] taken_at(old, given, t, taken);
-        assert(new.moments[t].now == old.moments[t].now);
-        assert(taken_at(new, given, t, taken));
-    }
-}
-
-proof fn clock_goes_on(history: History, i: int, j: int)
-    requires
-        0 <= i <= j <= history.end(),
-        history.one_clock(i),
-    ensures
-        history.moments[i].now <= history.moments[j].now,
-    decreases j - i,
-{
-    if i < j {
-        clock_goes_on(history, i, j - 1);
-        assert(!history.went_back(j));
+    if keeper.sent is Some {
+        let order = old.on_its_way()->0;
+        assert(new.moments[order.given].now == old.moments[order.given].now);
+        assert forall|t: int| #[trigger] old.was_taken(order, t) implies new.was_taken(order, t) && new.moments[t].now
+            == old.moments[t].now by {
+            assert(new.moments[t].event == old.moments[t].event);
+        }
     }
 }
 
 impl Memory {
-    /// When the order is over because of an answer, the lock did say that.
-    proof fn answers_are_told(self, history: History)
+    /// When the order is over, there is a reason, and it is that one.
+    proof fn reasons_are_true(self, history: History, seen: Seen)
         requires
-            history.now() <= self.now,
-            history.moments.len() > 0,
-            self.sensors_agree(history),
+            history.moments.len() > 0 && history.now() == self.now && history.limits == self.limits,
             self.sent_agrees(history),
-            self.sent is Some,
-            !self.sent->0.by_rule,
+            self.sent is Some && self.sent->0.at <= self.now,
+            self.sees(history, seen),
         ensures
-            self.is_over(self.sent->0) matches Some(outcome) ==> history.told(history.on_its_way()->0, outcome),
+            self.is_over(self.sent->0) matches Some(outcome) ==> history.is_true(history.on_its_way()->0, outcome, seen),
     {
         let sent = self.sent->0;
         let order = history.on_its_way()->0;
-        if self.answer(sent) is Some {
-            let taken = sent.taken->0;
-            let t = choose|t: int| #[trigger] taken_at(history, order.given, t, taken);
-            let r = choose|i: int| #[trigger]
-                history.newest(about_bolt(), i) && history.news(about_bolt(), i) == Some(
-                    Report { value: self.bolt.value, at: self.bolt.at },
-                );
-            if r <= t {
-                clock_goes_on(history, r, t);
-            }
-            assert(history.said_after(t, r, self.answer(sent)->0));
+        if self.answer(sent) is Some && !sent.by_rule {
+            let t = choose|t: int| #[trigger] history.was_taken(order, t) && history.moments[t].now == sent.taken->0;
+            assert(history.was_taken(order, t) && history.moments[t].now < self.bolt.at);
+        }
+    }
+
+    /// What is seen after the event is what is remembered then.
+    pub(crate) open spec fn sees(self, history: History, seen: Seen) -> bool {
+        &&& seen.door == self.known_door() && seen.bolt == self.known_bolt() && seen.bolt_at == self.bolt.at
+        &&& self.known_door() != Some(Door::Closed) ==> seen.door_was_not_closed
+        &&& self.sent is Some && self.sent->0.by_rule ==> {
+            &&& history.on_its_way()->0.given < history.end()
+            &&& !history.went_back(history.end())
         }
     }
 }
 
 /// In the middle of a step: the order on its way agrees with the acts so far, and those were right.
-pub(crate) open spec fn so_far(keeper: Memory, before: History, now: u64, event: Event, acts: Seq<Act>) -> bool {
+pub(crate) open spec fn so_far(
+    keeper: Memory,
+    before: History,
+    now: u64,
+    event: Event,
+    acts: Seq<Act>,
+    seen: Seen,
+) -> bool {
     let history = before.plus(Moment { now, event, acts });
     &&& keeper.sent_agrees(history)
-    &&& history.acts_are_right()
+    &&& history.acts_are_right(seen)
 }
 
-proof fn ends_right(keeper: Memory, before: History, now: u64, event: Event, acts: Seq<Act>, outcome: Outcome)
+proof fn ends_right(keeper: Memory, before: History, now: u64, event: Event, acts: Seq<Act>, outcome: Outcome, seen: Seen)
     requires
         before.moments.len() > 0,
-        so_far(keeper, before, now, event, acts),
+        so_far(keeper, before, now, event, acts, seen),
         ({
             let history = before.plus(Moment { now, event, acts });
-            keeper.sent matches Some(sent) ==> sent.by_rule || history.told(history.on_its_way()->0, outcome)
+            keeper.sent is Some ==> history.is_true(history.on_its_way()->0, outcome, seen)
         }),
     ensures
         ({
             let (after, now_acts) = keeper.ends(outcome, acts);
-            so_far(after, before, now, event, now_acts)
+            so_far(after, before, now, event, now_acts, seen)
         }),
 {
     if keeper.sent is Some {
         let old = before.plus(Moment { now, event, acts });
         let new = before.plus(Moment { now, event, acts: acts.push(Act::End(outcome)) });
-        one_more_act(before, now, event, acts, Act::End(outcome));
-        if !keeper.sent->0.by_rule {
-            still_told(old, new, old.on_its_way()->0, outcome);
-        }
-        assert(new.act_is_right(acts.len() as int));
+        one_more_act(before, now, event, acts, Act::End(outcome), seen);
+        still_true(old, new, old.on_its_way()->0, outcome, seen);
+        assert(new.act_is_right(acts.len() as int, seen));
     }
 }
 
-proof fn moves_right(keeper: Memory, before: History, now: u64, event: Event, acts: Seq<Act>, sent: Sent)
+proof fn moves_right(keeper: Memory, before: History, now: u64, event: Event, acts: Seq<Act>, sent: Sent, seen: Seen)
     requires
         before.moments.len() > 0,
-        so_far(keeper, before, now, event, acts),
+        so_far(keeper, before, now, event, acts, seen),
         keeper.sent is None && sent.at == now && sent.taken is None,
         sent.by_rule == is_rule_order(Moment { now, event, acts: acts.push(Act::Move(sent.turn)) }, acts.len() as int),
         sent.turn is Unlock ==> event == Event::Person(Turn::Unlock) && !sent.by_rule,
     ensures
-        so_far(Memory { sent: Some(sent), ..keeper }, before, now, event, acts.push(Act::Move(sent.turn))),
+        so_far(Memory { sent: Some(sent), ..keeper }, before, now, event, acts.push(Act::Move(sent.turn)), seen),
 {
     let new = before.plus(Moment { now, event, acts: acts.push(Act::Move(sent.turn)) });
-    one_more_act(before, now, event, acts, Act::Move(sent.turn));
-    assert(new.act_is_right(acts.len() as int));
+    one_more_act(before, now, event, acts, Act::Move(sent.turn), seen);
+    assert(new.act_is_right(acts.len() as int, seen));
 }
 
-/// Whoever asked got an answer, and only somebody who wants to lock an open door gets a no.
-pub(crate) open spec fn is_answered(moment: Moment, is_open: bool) -> bool {
+/// Whoever asked got an answer, only somebody who wants to lock an open door gets a no, and an order was replaced by the next.
+pub(crate) open spec fn has_answer(moment: Moment, is_open: bool) -> bool {
     &&& moment.event is Person ==> {
         ||| exists|k: int| #[trigger] is_person_order(moment, k)
         ||| exists|k: int| 0 <= k < moment.acts.len() && #[trigger] moment.acts[k] is Refuse
     }
     &&& forall|k: int|
         0 <= k < moment.acts.len() && #[trigger] moment.acts[k] is Refuse ==> moment.event == Event::Person(Turn::Lock) && is_open
+    &&& forall|k: int|
+        0 <= k < moment.acts.len() && #[trigger] moment.acts[k] == Act::End(Outcome::Replaced) ==> exists|j: int|
+            k < j && #[trigger] is_person_order(moment, j)
 }
 
-/// One more act, but no refusal, changes nothing about that.
-proof fn stays_answered(now: u64, event: Event, acts: Seq<Act>, act: Act, is_open: bool)
+/// One more act of another kind changes nothing about that.
+proof fn keeps_answer(now: u64, event: Event, acts: Seq<Act>, act: Act, is_open: bool)
     requires
-        is_answered(Moment { now, event, acts }, is_open),
-        !(act is Refuse),
+        has_answer(Moment { now, event, acts }, is_open),
+        !(act is Refuse) && act != Act::End(Outcome::Replaced),
     ensures
-        is_answered(Moment { now, event, acts: acts.push(act) }, is_open),
+        has_answer(Moment { now, event, acts: acts.push(act) }, is_open),
 {
     let old = Moment { now, event, acts };
     let new = Moment { now, event, acts: acts.push(act) };
-    if event is Person {
-        if exists|k: int| #[trigger] is_person_order(old, k) {
-            let k = choose|k: int| #[trigger] is_person_order(old, k);
-            same_rule_order(old, new, k);
-            assert(is_person_order(new, k));
-        } else {
-            let k = choose|k: int| 0 <= k < acts.len() && #[trigger] acts[k] is Refuse;
-            assert(new.acts[k] is Refuse);
-        }
+    assert forall|k: int| #[trigger] is_person_order(old, k) implies is_person_order(new, k) by {
+        same_rule_order(old, new, k);
+    }
+    if event is Person && !(exists|k: int| #[trigger] is_person_order(old, k)) {
+        let k = choose|k: int| 0 <= k < acts.len() && #[trigger] acts[k] is Refuse;
+        assert(new.acts[k] is Refuse);
     }
     assert forall|k: int| 0 <= k < new.acts.len() && #[trigger] new.acts[k] is Refuse implies event == Event::Person(
         Turn::Lock,
     ) && is_open by {
         assert(old.acts[k] is Refuse);
     }
+    assert forall|k: int| 0 <= k < new.acts.len() && #[trigger] new.acts[k] == Act::End(Outcome::Replaced) implies exists|
+        j: int,
+    | k < j && #[trigger] is_person_order(new, j) by {
+        assert(old.acts[k] == Act::End(Outcome::Replaced));
+        let j = choose|j: int| k < j && #[trigger] is_person_order(old, j);
+        assert(is_person_order(new, j));
+    }
 }
 
 pub(crate) open spec fn has_move(acts: Seq<Act>) -> bool {
     exists|l: int| 0 <= l < acts.len() && #[trigger] acts[l] is Move
+}
+
+/// Before the event: only what ended for a reason of the time alone.
+pub(crate) open spec fn only_ends(acts: Seq<Act>) -> bool {
+    forall|k: int| 0 <= k < acts.len() ==> #[trigger] acts[k] is End && acts[k] != Act::End(Outcome::Replaced)
 }
 
 impl Memory {
@@ -803,73 +856,86 @@ impl Memory {
             ({
                 let (keeper, acts) = self.starts(now);
                 let (keeper, acts) = keeper.waits().looks_after_order(acts);
-                &&& so_far(keeper, self.history@, now, event, acts)
-                &&& !has_move(acts)
-                &&& forall|k: int| 0 <= k < acts.len() ==> !(#[trigger] acts[k] is Refuse)
+                &&& so_far(keeper, self.history@, now, event, acts, self.seen(now, event))
+                &&& only_ends(acts)
                 &&& keeper.sent is Some ==> {
                     let history = self.history@.plus(Moment { now, event, acts });
-                    history.on_its_way()->0.given < history.end()
+                    &&& history.on_its_way()->0.given < history.end() && !history.went_back(history.end())
+                    &&& keeper.sent->0.at <= now
                 }
             }),
     {
         let before = self.history@;
+        let seen = self.seen(now, event);
         let none: Seq<Act> = seq![];
         let empty = before.plus(Moment { now, event, acts: none });
         earlier_moments_stay(before, empty.last());
         assert(empty.on_its_way() == before.on_its_way());
+        assert(empty.went_back(empty.end()) == (now < self.now));
         sent_still_agrees(self, before, empty);
-        assert(so_far(self, before, now, event, none));
+        assert(so_far(self, before, now, event, none, seen));
         let (one, acts) = self.starts(now);
-        ends_right_if(self, before, now, event, none, Outcome::Forgotten);
-        let two = one.waits();
-        if two.sent is Some && two.is_over(two.sent->0) is Some {
-            let outcome = two.is_over(two.sent->0)->0;
-            if !two.sent->0.by_rule {
-                two.answers_are_told(before);
-                still_told(before, empty, before.on_its_way()->0, outcome);
+        if now < self.now {
+            ends_right(self, before, now, event, none, Outcome::Forgotten, seen);
+        } else {
+            let two = one.waits();
+            if two.sent is Some && two.is_over(two.sent->0) is Some {
+                let outcome = two.is_over(two.sent->0)->0;
+                // What is known just before the event was known after the one before, and then the order went on.
+                assert(two.known_bolt() is Some ==> two.known_bolt() == self.known_bolt());
+                assert(two.known_door() is Some ==> two.known_door() == self.known_door());
+                assert(outcome is DoorNotClosed || outcome is NotConfirmed);
+                assert(empty.moments[before.on_its_way()->0.given].now == self.sent->0.at);
+                ends_right(two, before, now, event, none, outcome, seen);
             }
-            ends_right(two, before, now, event, none, outcome);
         }
     }
 
     /// The event.
-    proof fn hears_right(self, before: History, now: u64, event: Event, acts: Seq<Act>)
+    proof fn hears_right(self, before: History, now: u64, event: Event, acts: Seq<Act>, seen: Seen)
         requires
             before.moments.len() > 0,
             self.now == now,
-            so_far(self, before, now, event, acts),
-            !has_move(acts),
-            forall|k: int| 0 <= k < acts.len() ==> !(#[trigger] acts[k] is Refuse),
+            so_far(self, before, now, event, acts, seen),
+            only_ends(acts),
+            event matches Event::Door(report) && !(report.value is Closed) ==> seen.door_was_not_closed,
+            self.order_agrees_on_turns(),
             self.sent is Some ==> {
                 let history = before.plus(Moment { now, event, acts });
-                history.on_its_way()->0.given < history.end()
+                &&& history.on_its_way()->0.given < history.end() && !history.went_back(history.end())
+                &&& self.sent->0.at <= now
             },
         ensures
             ({
                 let (keeper, new) = self.hears(now, event, acts);
-                &&& so_far(keeper, before, now, event, new)
+                let history = before.plus(Moment { now, event, acts: new });
+                &&& so_far(keeper, before, now, event, new, seen)
                 &&& event is Person ==> has_move(new) || keeper.known_door() == Some(Door::Open)
                 &&& forall|k: int| !#[trigger] is_rule_order(Moment { now, event, acts: new }, k)
-                &&& is_answered(Moment { now, event, acts: new }, keeper.known_door() == Some(Door::Open))
+                &&& has_answer(Moment { now, event, acts: new }, keeper.known_door() == Some(Door::Open))
+                &&& keeper.sent is Some ==> keeper.sent->0.at <= now
+                &&& keeper.sent is Some && keeper.sent->0.by_rule ==> {
+                    &&& history.on_its_way()->0.given < history.end()
+                    &&& !history.went_back(history.end())
+                }
             }),
     {
         let old = before.plus(Moment { now, event, acts });
         earlier_moments_stay(before, old.last());
-        ends_right_if(self, before, now, event, acts, Outcome::DoorNotClosed);
-        ends_right_if(self, before, now, event, acts, Outcome::Forgotten);
+        assert(!has_move(acts));
         match event {
             Event::Person(turn) => {
                 if turn is Lock && self.known_door() == Some(Door::Open) {
-                    one_more_act(before, now, event, acts, Act::Refuse);
+                    one_more_act(before, now, event, acts, Act::Refuse, seen);
                     let new = acts.push(Act::Refuse);
                     let history = before.plus(Moment { now, event, acts: new });
-                    assert(history.act_is_right(acts.len() as int));
+                    assert(history.act_is_right(acts.len() as int, seen));
                     sent_still_agrees(self, old, history);
                     assert(forall|l: int| 0 <= l < acts.len() ==> new[l] == acts[l]);
                     assert forall|k: int| !#[trigger] is_rule_order(Moment { now, event, acts: new }, k) by {}
                     assert(new[acts.len() as int] is Refuse);
                 } else {
-                    ends_right_if(self, before, now, event, acts, Outcome::Replaced);
+                    ends_right(self, before, now, event, acts, Outcome::Replaced, seen);
                     let (keeper, ended) = self.ends(Outcome::Replaced, acts);
                     let sent = Sent { turn, by_rule: false, at: now, taken: None };
                     assert(!has_move(ended)) by {
@@ -879,7 +945,7 @@ impl Memory {
                     assert forall|k: int| !#[trigger] is_rule_order(Moment { now, event, acts: new }, k) by {
                         assert(forall|l: int| 0 <= l < ended.len() ==> new[l] == ended[l]);
                     }
-                    moves_right(keeper, before, now, event, ended, sent);
+                    moves_right(keeper, before, now, event, ended, sent, seen);
                     assert(new[ended.len() as int] is Move);
                     assert(is_person_order(Moment { now, event, acts: new }, ended.len() as int));
                 }
@@ -889,57 +955,70 @@ impl Memory {
                 if self.sent is Some && self.sent->0.taken is None {
                     let order = old.on_its_way()->0;
                     assert(keeper.sent->0.taken == Some(now));
-                    assert(taken_at(old, order.given, old.end(), keeper.sent->0.taken->0));
+                    assert(old.was_taken(order, old.end()) && old.moments[old.end()].now == now);
                     assert(keeper.sent_agrees(old));
                 } else {
                     assert(keeper == self);
                 }
-                assert(so_far(keeper, before, now, event, acts));
+                assert(so_far(keeper, before, now, event, acts, seen));
             },
             Event::Forget => {
-                assert(so_far(self.hears(now, event, acts).0, before, now, event, self.hears(now, event, acts).1));
+                ends_right(self, before, now, event, acts, Outcome::Forgotten, seen);
+                let (keeper, new) = self.hears(now, event, acts);
+                assert(so_far(keeper, before, now, event, new, seen));
+            },
+            Event::Door(report) => {
+                if !(report.value is Closed) && self.sent is Some && self.sent->0.by_rule {
+                    ends_right(self, before, now, event, acts, Outcome::DoorNotClosed, seen);
+                }
+                let (keeper, new) = self.hears(now, event, acts);
+                assert(so_far(keeper, before, now, event, new, seen));
             },
             _ => {
-                assert(so_far(self.hears(now, event, acts).0, before, now, event, self.hears(now, event, acts).1));
+                let (keeper, new) = self.hears(now, event, acts);
+                assert(so_far(keeper, before, now, event, new, seen));
             },
         }
     }
 
+    pub(crate) open spec fn order_agrees_on_turns(self) -> bool {
+        self.sent is Some && self.sent->0.by_rule ==> self.sent->0.turn is Lock
+    }
+
     /// After the event.
-    proof fn finishes_right(self, before: History, now: u64, event: Event, acts: Seq<Act>)
+    proof fn finishes_right(self, before: History, now: u64, event: Event, acts: Seq<Act>, seen: Seen)
         requires
-            before.moments.len() > 0,
+            before.moments.len() > 0 && before.limits == self.limits,
             self.now == now,
-            so_far(self, before, now, event, acts),
-            self.sensors_agree(before.plus(Moment { now, event, acts })),
+            so_far(self, before, now, event, acts, seen),
+            self.sent is Some ==> self.sent->0.at <= now,
+            self.sees(before.plus(Moment { now, event, acts }), seen),
             event is Person ==> has_move(acts) || self.known_door() == Some(Door::Open),
             forall|k: int| !#[trigger] is_rule_order(Moment { now, event, acts }, k),
-            is_answered(Moment { now, event, acts }, self.known_door() == Some(Door::Open)),
+            has_answer(Moment { now, event, acts }, self.known_door() == Some(Door::Open)),
         ensures
             ({
                 let (four, ended) = self.waits().looks_after_order(acts);
                 let five = four.counts_tries();
                 let (keeper, new) = five.locks(ended);
-                &&& so_far(keeper, before, now, event, new)
+                &&& so_far(keeper, before, now, event, new, seen)
                 &&& has_rule_order(Moment { now, event, acts: new }) <==> five.may_lock()
                 &&& forall|k: int| #[trigger] is_rule_order(Moment { now, event, acts: new }, k) ==> k == new.len() - 1
-                &&& is_answered(Moment { now, event, acts: new }, self.known_door() == Some(Door::Open))
+                &&& has_answer(Moment { now, event, acts: new }, self.known_door() == Some(Door::Open))
             }),
     {
         let old = before.plus(Moment { now, event, acts });
         let three = self.waits();
         if three.sent is Some && three.is_over(three.sent->0) is Some {
-            if !three.sent->0.by_rule {
-                three.answers_are_told(old);
-            }
-            ends_right(three, before, now, event, acts, three.is_over(three.sent->0)->0);
+            three.reasons_are_true(old, seen);
+            ends_right(three, before, now, event, acts, three.is_over(three.sent->0)->0, seen);
         }
         let (four, ended) = three.looks_after_order(acts);
         let five = four.counts_tries();
         let is_open = self.known_door() == Some(Door::Open);
         if ended.len() > acts.len() {
-            one_more_act(before, now, event, acts, ended.last());
-            stays_answered(now, event, acts, ended.last(), is_open);
+            one_more_act(before, now, event, acts, ended.last(), seen);
+            keeps_answer(now, event, acts, ended.last(), is_open);
         }
         assert(forall|l: int| 0 <= l < acts.len() ==> ended[l] == acts[l]);
         assert forall|k: int| !#[trigger] is_rule_order(Moment { now, event, acts: ended }, k) by {
@@ -952,29 +1031,15 @@ impl Memory {
                 assert(new[l] is Move);
             }
             assert(is_rule_order(Moment { now, event, acts: new }, ended.len() as int));
-            stays_answered(now, event, ended, Act::Move(Turn::Lock), is_open);
+            keeps_answer(now, event, ended, Act::Move(Turn::Lock), is_open);
             assert forall|k: int| #[trigger] is_rule_order(Moment { now, event, acts: new }, k) implies k == new.len() - 1 by {
                 if k < ended.len() {
                     same_rule_order(Moment { now, event, acts: ended }, Moment { now, event, acts: new }, k);
                 }
             }
-            moves_right(five, before, now, event, ended, Sent { turn: Turn::Lock, by_rule: true, at: now, taken: None });
+            moves_right(five, before, now, event, ended, Sent { turn: Turn::Lock, by_rule: true, at: now, taken: None }, seen);
         }
     }
-}
-
-proof fn ends_right_if(keeper: Memory, before: History, now: u64, event: Event, acts: Seq<Act>, outcome: Outcome)
-    requires
-        before.moments.len() > 0,
-        so_far(keeper, before, now, event, acts),
-        !(outcome is Done) && !(outcome is Jammed),
-    ensures
-        ({
-            let (after, now_acts) = keeper.ends(outcome, acts);
-            so_far(after, before, now, event, now_acts)
-        }),
-{
-    ends_right(keeper, before, now, event, acts, outcome);
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------
@@ -1137,22 +1202,21 @@ impl Memory {
             ({
                 let after = self.after(now, event);
                 &&& after.sent_agrees(after.history@)
-                &&& after.history@.acts_are_right()
+                &&& after.history@.acts_are_right(self.seen(now, event))
                 &&& has_rule_order(after.history@.last()) <==> self.decides(now, event).may_lock()
                 &&& forall|k: int, l: int| #[trigger]
                     is_rule_order(after.history@.last(), k) && #[trigger] is_rule_order(after.history@.last(), l) ==> k == l
-                &&& is_answered(after.history@.last(), after.known_door() == Some(Door::Open))
+                &&& has_answer(after.history@.last(), after.known_door() == Some(Door::Open))
             }),
     {
         hide(History::known_since);
         let (two, acts) = self.just_before(now);
         self.starts_right(now, event);
-        two.hears_right(self.history@, now, event, acts);
+        two.hears_right(self.history@, now, event, acts, self.seen(now, event));
         let (three, acts) = two.hears(now, event, acts);
-        self.sensors_stay(now, event, acts);
         self.sensors_next(now, event);
         three.only_events_change_sensors(acts);
-        three.finishes_right(self.history@, now, event, acts);
+        three.finishes_right(self.history@, now, event, acts, self.seen(now, event));
     }
 
     // ---- What the code does with the order, the wait and the tries, in short.
@@ -1195,12 +1259,27 @@ impl Memory {
 
     proof fn order_next(self, now: u64, event: Event)
         requires
-            self.sent is Some && self.sent->0.by_rule ==> self.sent->0.turn is Lock,
+            self.order_agrees_on_turns(),
+            self.order_is_open(),
         ensures
             ({
                 let after = self.after(now, event);
                 let acts = after.history@.last().acts;
                 let locks = self.decides(now, event).may_lock();
+                &&& after.order_is_open()
+                &&& after.sent is Some ==> {
+                    // It was given just now, or it is the one from before.
+                    ||| acts.len() > 0 && acts.last() is Move && after.sent->0.taken is None
+                    ||| {
+                        &&& acts.len() == 0 || acts.len() == 1 && acts[0] is Refuse
+                        &&& self.sent is Some && self.now <= now && !(event is Forget)
+                        &&& after.sent->0.taken == if event is Taken && self.sent->0.taken is None {
+                            Some(now)
+                        } else {
+                            self.sent->0.taken
+                        }
+                    }
+                }
                 &&& !locks ==> after.sent == self.decides(now, event).sent && after.tries == self.decides(now, event).tries
                 &&& after.sent is Some && after.sent->0.turn is Lock ==> after.known_door() != Some(Door::Open)
                 &&& locks ==> after.sent == Some(Sent { turn: Turn::Lock, by_rule: true, at: now, taken: None }) && acts.len() > 0
@@ -1545,6 +1624,41 @@ impl Memory {
         }
     }
 
+    /// The order on its way was given just now, or it was on its way before, and nothing started over.
+    proof fn order_comes_from(self, now: u64, event: Event)
+        requires
+            self.agrees(),
+        ensures
+            ({
+                let after = self.after(now, event);
+                let next = after.history@;
+                after.sent is Some ==> {
+                    ||| next.on_its_way()->0.given == next.end()
+                    ||| {
+                        &&& next.on_its_way() == self.history@.on_its_way() && next.on_its_way()->0.given < next.end()
+                        &&& self.sent is Some && !next.starts_over()
+                        &&& after.sent->0.taken == if event is Taken && self.sent->0.taken is None {
+                            Some(now)
+                        } else {
+                            self.sent->0.taken
+                        }
+                    }
+                }
+            }),
+    {
+        hide(Memory::steps);
+        hide(History::known_since);
+        let after = self.after(now, event);
+        let next = after.history@;
+        let acts = next.last().acts;
+        self.order_next(now, event);
+        self.order_stays(now, event);
+        earlier_moments_stay(self.history@, next.last());
+        if after.sent is Some && acts.len() > 0 {
+            last_act_counts(next, acts.len() as int);
+        }
+    }
+
     /// Promise 3, the rest of 4, and what is remembered about a rule's order.
     proof fn order_is_safe(self, now: u64, event: Event)
         requires
@@ -1552,7 +1666,8 @@ impl Memory {
         ensures
             ({
                 let after = self.after(now, event);
-                &&& after.order_agrees(after.history@)
+                &&& after.order_agrees(after.history@) && after.taken_agrees(after.history@) && after.order_is_open()
+                &&& after.history@.no_order_outlives_a_sleep()
                 &&& after.history@.no_order_moves_an_open_door()
                 &&& after.history@.one_order_at_a_time()
             }),
@@ -1568,9 +1683,22 @@ impl Memory {
         self.order_next(now, event);
         self.moves_next(now, event);
         self.waiting_next(now, event);
-        next.follows_4_first();
+        next.follows_4_first(self.seen(now, event));
         earlier_moments_stay(before, next.last());
         known_since_now(about_door(), after.door.max_age, next, Door::Closed);
+        self.order_comes_from(now, event);
+        assert(after.taken_agrees(next)) by {
+            if after.sent is Some && next.on_its_way()->0.given < next.end() {
+                let order = next.on_its_way()->0;
+                assert forall|t: int| #[trigger] next.was_taken(order, t) implies (after.sent->0.taken matches Some(taken)
+                    && taken <= next.moments[t].now) by {
+                    if t < next.end() {
+                        assert(next.moments[t] == before.moments[t]);
+                        assert(before.was_taken(order, t));
+                    }
+                }
+            }
+        }
         if after.sent is Some {
             let given = next.on_its_way()->0.given;
             if self.decides(now, event).may_lock() {
@@ -1643,8 +1771,9 @@ impl Memory {
         self.tries_stay(now, event);
         self.tries_next(now, event);
         self.sensors_next(now, event);
-        history.follows_1();
-        history.follows_5();
+        history.follows_1(self.seen(now, event));
+        self.follows_5(now, event);
+        self.follows_9(now, event);
         assert(history.a_rule_waits()) by {
             if decides.may_lock() {
                 let since = after.waiting_since->0;
@@ -1670,9 +1799,9 @@ impl Memory {
 }
 
 impl History {
-    proof fn follows_1(self)
+    proof fn follows_1(self, seen: Seen)
         requires
-            self.acts_are_right(),
+            self.acts_are_right(seen),
         ensures
             self.unlocks_only_for_a_person(),
     {
@@ -1680,17 +1809,17 @@ impl History {
             &&& self.last().event == Event::Person(Turn::Unlock)
             &&& forall|l: int| #[trigger] self.gives(l, Turn::Unlock) ==> l == k
         } by {
-            assert(self.act_is_right(k));
+            assert(self.act_is_right(k, seen));
             assert forall|l: int| #[trigger] self.gives(l, Turn::Unlock) implies l == k by {
-                assert(self.act_is_right(l));
+                assert(self.act_is_right(l, seen));
                 assert(self.last().acts[k] is Move && self.last().acts[l] is Move);
             }
         }
     }
 
-    proof fn follows_4_first(self)
+    proof fn follows_4_first(self, seen: Seen)
         requires
-            self.acts_are_right(),
+            self.acts_are_right(seen),
         ensures
             forall|k: int|
                 0 <= k < self.last().acts.len() ==> match #[trigger] self.last().acts[k] {
@@ -1704,21 +1833,93 @@ impl History {
             Act::End(_) => self.order_after(k) is Some,
             Act::Refuse => true,
         } by {
-            assert(self.act_is_right(k));
+            assert(self.act_is_right(k, seen));
         }
     }
 
-    proof fn follows_5(self)
+}
+
+impl Memory {
+    proof fn follows_5(self, now: u64, event: Event)
         requires
-            self.acts_are_right(),
+            self.agrees(),
         ensures
-            self.an_answer_is_about_the_order(),
+            self.after(now, event).history@.an_answer_is_about_the_order(),
     {
-        assert forall|k: int| 0 <= k < self.last().acts.len() implies (#[trigger] self.last().acts[k] matches Act::End(
-            outcome,
-        ) ==> (self.order_after(k) matches Some(order) ==> !order.by_rule ==> self.told(order, outcome))) by {
-            assert(self.act_is_right(k));
+        hide(Memory::steps);
+        hide(History::known_since);
+        let after = self.after(now, event);
+        let next = after.history@;
+        let seen = self.seen(now, event);
+        self.knows_after(now, event);
+        self.sensors_next(now, event);
+        self.order_stays(now, event);
+        self.order_is_safe(now, event);
+        assert forall|k: int, order: Order, outcome: Outcome| #[trigger] next.ends(k, order, outcome) implies match outcome {
+            Outcome::Done => next.is_answered(order, goal(order.turn)),
+            Outcome::Jammed => next.is_answered(order, Bolt::Jammed),
+            _ => true,
+        } by {
+            assert(next.act_is_right(k, seen));
         }
+        if let Some(order) = next.on_its_way() {
+            assert forall|state: Bolt| #[trigger] next.is_answered(order, state) implies after.answer(after.sent->0) == Some(
+                state,
+            ) by {}
+            assert(!next.is_answered(order, goal(order.turn)));
+            assert(!next.is_answered(order, Bolt::Jammed));
+        }
+    }
+
+    proof fn follows_9(self, now: u64, event: Event)
+        requires
+            self.agrees(),
+        ensures
+            self.after(now, event).history@.every_reason_is_true(),
+    {
+        hide(Memory::steps);
+        hide(History::known_since);
+        let after = self.after(now, event);
+        let before = self.history@;
+        let next = after.history@;
+        let seen = self.seen(now, event);
+        self.knows_after(now, event);
+        self.sensors_next(now, event);
+        self.order_stays(now, event);
+        assert forall|k: int, order: Order, outcome: Outcome| #[trigger] next.ends(k, order, outcome) implies match outcome {
+            Outcome::Done | Outcome::Jammed => true,
+            Outcome::NotConfirmed => next.now() - next.moments[order.given].now >= next.limits.confirm_within,
+            Outcome::DoorNotClosed => order.turn is Lock && if order.by_rule {
+                !(next.closed_since(order.given) && next.no_word_against_closed(order.given))
+            } else {
+                next.door_known(next.now(), Door::Open)
+            },
+            Outcome::Replaced => exists|j: int| k < j && #[trigger] is_person_order(next.last(), j),
+            Outcome::Forgotten => next.starts_over() && order.given < next.end(),
+        } by {
+            assert(next.act_is_right(k, seen));
+            if outcome is DoorNotClosed && order.by_rule && next.closed_since(order.given) {
+                order_was_given(next, k);
+                known_since_next(self.door, about_door(), before, next.last(), order.given, Door::Closed);
+                assert(next.moments[next.end()].event is Door);
+            }
+        }
+    }
+}
+
+proof fn order_was_given(history: History, k: int)
+    requires
+        history.moments.len() > 0,
+    ensures
+        history.order_after(k) matches Some(order) ==> 0 <= order.given <= history.end(),
+    decreases history.moments.len(), k,
+{
+    if k > 0 {
+        if history.last().acts[k - 1] is Refuse {
+            order_was_given(history, k - 1);
+        }
+    } else if history.moments.len() > 1 {
+        order_was_given(history.before(), history.before().last().acts.len() as int);
     }
 }
 

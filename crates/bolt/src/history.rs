@@ -69,6 +69,11 @@ impl History {
         0 < i && self.moments[i].now < self.moments[i - 1].now
     }
 
+    /// Nothing from before the last moment counts any more: a sleep, or a clock that was set back.
+    pub open spec fn starts_over(self) -> bool {
+        self.last().event is Forget || self.went_back(self.end())
+    }
+
     /// `time` is when moment `n` was, or after that and not later than the next one.
     pub open spec fn passes(self, n: int, time: int) -> bool {
         ||| time == self.moments[n].now
@@ -227,6 +232,33 @@ impl History {
     /// The order on its way now.
     pub open spec fn on_its_way(self) -> Option<Order> {
         self.order_after(self.last().acts.len() as int)
+    }
+
+    /// Act `k` of the last moment says that this order is over, and why.
+    pub open spec fn ends(self, k: int, order: Order, outcome: Outcome) -> bool {
+        0 <= k < self.last().acts.len() && self.last().acts[k] == Act::End(outcome) && self.order_after(k) == Some(order)
+    }
+
+    /// Its driver took this order at moment `t`.
+    pub open spec fn was_taken(self, order: Order, t: int) -> bool {
+        order.given < t <= self.end() && self.moments[t].event is Taken
+    }
+
+    /// The bolt is known to be in this state now, and that is news about this order. For a person's order: the lock said it about a
+    /// time after its driver took the order. A rule only orders while the bolt is known to be unlocked, so for its order any other
+    /// state is news.
+    pub open spec fn is_answered(self, order: Order, state: Bolt) -> bool {
+        &&& self.bolt_known(self.now(), state)
+        &&& order.by_rule || exists|t: int| #[trigger]
+            self.was_taken(order, t) && self.moments[t].now < self.newest_at(about_bolt())
+    }
+}
+
+/// Where the bolt has to be when this is done.
+pub open spec fn goal(turn: Turn) -> Bolt {
+    match turn {
+        Turn::Lock => Bolt::Locked,
+        Turn::Unlock => Bolt::Unlocked,
     }
 }
 
@@ -396,33 +428,20 @@ impl History {
             - self.moments[order.given].now < self.limits.confirm_within
     }
 
-    /// 5. A person hears "done" or "jammed" only because of something the lock said after its driver took that order.
+    /// 5. A person hears "done" or "jammed" only because of something the lock said after its driver took that order, and only
+    /// while that is what is known. A rule's order ends that way only while that is known, too. And as soon as the lock has said
+    /// so, the order is over.
     pub open spec fn an_answer_is_about_the_order(self) -> bool {
-        forall|k: int|
-            0 <= k < self.last().acts.len() ==> (#[trigger] self.last().acts[k] matches Act::End(outcome) ==> (
-            self.order_after(k) matches Some(order) ==> !order.by_rule ==> match outcome {
-                Outcome::Done => self.lock_said(
-                    order,
-                    match order.turn {
-                        Turn::Lock => Bolt::Locked,
-                        Turn::Unlock => Bolt::Unlocked,
-                    },
-                ),
-                Outcome::Jammed => self.lock_said(order, Bolt::Jammed),
+        &&& forall|k: int, order: Order, outcome: Outcome| #[trigger]
+            self.ends(k, order, outcome) ==> match outcome {
+                Outcome::Done => self.is_answered(order, goal(order.turn)),
+                Outcome::Jammed => self.is_answered(order, Bolt::Jammed),
                 _ => true,
-            }))
-    }
-
-    /// The driver took this order at some moment `t`, and at a later moment `r` the lock said this, about a time after `t`.
-    pub open spec fn lock_said(self, order: Order, state: Bolt) -> bool {
-        exists|t: int, r: int| #[trigger] self.said_after(t, r, state) && order.given < t
-    }
-
-    pub open spec fn said_after(self, t: int, r: int, state: Bolt) -> bool {
-        &&& 0 <= t < r <= self.end()
-        &&& self.moments[t].event is Taken
-        &&& self.moments[r].event matches Event::Bolt(report) && report.value == state && self.moments[t].now < report.at
-            <= self.moments[r].now
+            }
+        &&& self.on_its_way() matches Some(order) ==> !self.is_answered(order, goal(order.turn)) && !self.is_answered(
+            order,
+            Bolt::Jammed,
+        )
     }
 
     /// 6. After three orders of a rule, or a jam from after the bolt was last locked or the door open, there is no other until
@@ -454,8 +473,32 @@ impl History {
             && !self.jammed() && self.rule_orders() < self.limits.tries ==> self.on_its_way() is Some
     }
 
-    /// And a person always gets an answer. The order goes out, unless it is to lock and the door is known to be open. That is
-    /// the only one that is refused, so nobody is kept in. A keeper that ignores people would keep all the promises above.
+    /// 8. After a sleep, or a clock that was set back, no order from before it is on its way.
+    pub open spec fn no_order_outlives_a_sleep(self) -> bool {
+        self.starts_over() ==> (self.on_its_way() matches Some(order) ==> order.given == self.end())
+    }
+
+    /// 9. Every order that ends in another way than in 5 does so for the reason that it gives. "Not confirmed": its time is up.
+    /// "Door not closed": it is an order to lock, and the door is known to be open, or for a rule's order, it wasn't known to be
+    /// closed all the time or a report said otherwise. "Replaced": a person gave the next order just then. "Forgotten": it is from
+    /// before a sleep or a clock that was set back.
+    pub open spec fn every_reason_is_true(self) -> bool {
+        forall|k: int, order: Order, outcome: Outcome| #[trigger]
+            self.ends(k, order, outcome) ==> match outcome {
+                Outcome::Done | Outcome::Jammed => true,
+                Outcome::NotConfirmed => self.now() - self.moments[order.given].now >= self.limits.confirm_within,
+                Outcome::DoorNotClosed => order.turn is Lock && if order.by_rule {
+                    !(self.closed_since(order.given) && self.no_word_against_closed(order.given))
+                } else {
+                    self.door_known(self.now(), Door::Open)
+                },
+                Outcome::Replaced => exists|j: int| k < j && #[trigger] is_person_order(self.last(), j),
+                Outcome::Forgotten => self.starts_over() && order.given < self.end(),
+            }
+    }
+
+    /// 10. A person's order always goes out, unless it is to lock and the door is known to be open. That is the only one that is
+    /// refused, so nobody is kept in.
     pub open spec fn a_person_is_answered(self) -> bool {
         &&& self.last().event is Person ==> {
             ||| exists|k: int| #[trigger] is_person_order(self.last(), k)
@@ -477,6 +520,8 @@ impl History {
         &&& self.an_answer_is_about_the_order()
         &&& self.a_rule_gives_up()
         &&& self.a_rule_does_lock()
+        &&& self.no_order_outlives_a_sleep()
+        &&& self.every_reason_is_true()
         &&& self.a_person_is_answered()
     }
 }
