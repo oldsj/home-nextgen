@@ -5,8 +5,8 @@
 use vstd::prelude::*;
 
 use crate::history::{
-    History, Moment, Order, about_bolt, about_door, goal, has_rule_order, is_person_order, is_rule_order,
-    larger,
+    History, Moment, Order, about_bolt, about_door, goal, has_rule_order, is_person_order,
+    is_rule_order, larger,
 };
 use crate::keeper::{Memory, Sent};
 use crate::latest::{Latest, Report};
