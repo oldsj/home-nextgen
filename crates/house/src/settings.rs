@@ -9,9 +9,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use jiff::Timestamp;
 use jiff::tz::TimeZone;
-use rules::fans::{MorningFans, WINDOW_SECONDS};
 use rules::lock::Limits;
+use rules::timed::{Days, Timed, WINDOW_SECONDS, Weekday};
 use rules::{Caller, Kind, Permission};
 use serde::Deserialize;
 
@@ -35,8 +36,12 @@ pub struct Settings {
     /// The devices on a radio.
     pub(crate) mqtt: Option<Mqtt>,
     pub(crate) callers: Vec<Known>,
-    /// The rule, and the time zone it means.
-    pub(crate) fans: Option<(MorningFans, TimeZone)>,
+    /// The rules at a set time, each with its name.
+    pub(crate) timed: Vec<(Arc<str>, Timed)>,
+    /// The time zone that they mean.
+    pub(crate) zone: TimeZone,
+    /// Until this file is there, the computer's clock can be wrong, and they don't run.
+    pub(crate) clock_is_set_file: Option<PathBuf>,
     /// Shows the house in Apple Home. See [`crate::apple`].
     pub apple: Option<Apple>,
     /// Without this, warnings only reach the log.
@@ -196,7 +201,10 @@ struct File {
     #[serde(default)]
     bonds: Vec<BondEntry>,
     mqtt: Option<MqttEntry>,
-    morning_fans: Option<MorningFansEntry>,
+    time_zone: Option<String>,
+    clock_is_set_file: Option<PathBuf>,
+    #[serde(default)]
+    timed: Vec<TimedEntry>,
     #[serde(default)]
     auto_lock: Vec<AutoLockEntry>,
     #[serde(default)]
@@ -256,6 +264,19 @@ enum KindEntry {
     Door,
     Leak,
     Lock,
+}
+
+impl From<KindEntry> for Kind {
+    fn from(entry: KindEntry) -> Self {
+        match entry {
+            KindEntry::Fan => Self::Fan,
+            KindEntry::Light => Self::Light,
+            KindEntry::Plug => Self::Plug,
+            KindEntry::Door => Self::Door,
+            KindEntry::Leak => Self::Leak,
+            KindEntry::Lock => Self::Lock,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -343,10 +364,45 @@ impl HomekitEntry {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct MorningFansEntry {
+struct TimedEntry {
+    name: String,
     at: String,
-    time_zone: String,
-    fans: Vec<String>,
+    days: Option<Vec<DayEntry>>,
+    turn: TurnEntry,
+    devices: Vec<String>,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum TurnEntry {
+    On,
+    Off,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum DayEntry {
+    Mon,
+    Tue,
+    Wed,
+    Thu,
+    Fri,
+    Sat,
+    Sun,
+}
+
+impl From<DayEntry> for Weekday {
+    fn from(entry: DayEntry) -> Self {
+        match entry {
+            DayEntry::Mon => Self::Monday,
+            DayEntry::Tue => Self::Tuesday,
+            DayEntry::Wed => Self::Wednesday,
+            DayEntry::Thu => Self::Thursday,
+            DayEntry::Fri => Self::Friday,
+            DayEntry::Sat => Self::Saturday,
+            DayEntry::Sun => Self::Sunday,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -403,7 +459,8 @@ impl Settings {
         let warnings = settings.warnings.iter_mut();
         let warnings = warnings.flat_map(|it| [&mut it.key_file, &mut it.still_here_file]);
         let mqtt = settings.mqtt.iter_mut().map(|it| &mut it.password_file);
-        for file in tokens.chain(apple).chain(warnings).chain(mqtt) {
+        let clock = settings.clock_is_set_file.iter_mut();
+        for file in tokens.chain(apple).chain(warnings).chain(mqtt).chain(clock) {
             *file = folder.join(&*file);
         }
         Ok(settings)
@@ -439,11 +496,14 @@ impl Settings {
             .map(|device| file.device(device))
             .collect::<Result<_, _>>()?;
         let callers = callers(&file.callers)?;
+        let zone = file.zone()?;
         Ok(Self {
             listen: file.listen,
             bonds: file.bonds()?,
             mqtt: file.mqtt(&devices)?,
-            fans: file.morning_fans()?,
+            timed: file.timed(&zone)?,
+            zone,
+            clock_is_set_file: file.clock_is_set_file.clone(),
             apple: file.apple(&devices, &callers)?,
             warnings: file.warnings()?,
             devices,
@@ -751,32 +811,132 @@ impl File {
         }))
     }
 
-    fn morning_fans(&self) -> Result<Option<(MorningFans, TimeZone)>, BadSettings> {
-        let Some(rule) = &self.morning_fans else {
-            return Ok(None);
-        };
-        let Some(at) = second_of_day(&rule.at) else {
-            return bad("morning_fans: `at` is a time such as \"10:30\"");
+    /// Said here, not taken from the computer: one that was never told would quietly use UTC.
+    fn zone(&self) -> Result<TimeZone, BadSettings> {
+        match &self.time_zone {
+            Some(name) => match TimeZone::get(name) {
+                Ok(zone) => Ok(zone),
+                Err(_) => bad("`time_zone` is a name such as \"Atlantic/Azores\""),
+            },
+            None if self.timed.is_empty() => Ok(TimeZone::UTC),
+            None => bad("[[timed]] needs `time_zone`, at the top of the file"),
+        }
+    }
+
+    fn timed(&self, zone: &TimeZone) -> Result<Vec<(Arc<str>, Timed)>, BadSettings> {
+        unique("timed", self.timed.iter().map(|entry| &entry.name))?;
+        let mut rules: Vec<_> = (self.timed.iter())
+            .map(|entry| Ok((entry.name.as_str().into(), self.timed_rule(entry)?)))
+            .collect::<Result<_, _>>()?;
+        let mut heaters = Vec::new();
+        for device in &self.devices {
+            let name = &device.name;
+            let its: Vec<_> = (self.timed.iter().zip(&rules))
+                .filter(|(entry, _)| entry.devices.contains(name))
+                .map(|(entry, (_, rule))| (&entry.name, rule))
+                .collect();
+            for (index, (one, rule)) in its.iter().enumerate() {
+                let mut others = its.iter().skip(index + 1);
+                if let Some((other, _)) = others.find(|(_, other)| rule.overlaps(other)) {
+                    return bad(format!(
+                        "timed: {one} and {other} both want {name} within ten minutes"
+                    ));
+                }
+                if device.kind != KindEntry::Plug || !rule.turns_on() {
+                    continue;
+                }
+                // Behind a plug can be something that heats.
+                heaters.push(name);
+                let later = its.iter().map(|(_, other)| *other).filter(|other| {
+                    let after = !other.turns_on() && other.at() > rule.at();
+                    after && !is_skipped(other.at(), zone)
+                });
+                let off = later.fold(Days::NONE, |days, other| days.or(other.days()));
+                if !off.cover(rule.days()) {
+                    return bad(format!(
+                        "timed: {one} turns {name} on, so another rule has to turn it off later on \
+                         each of its days, and at a time that the clock never skips"
+                    ));
+                }
+            }
+        }
+        for (_, rule) in &mut rules {
+            for name in &heaters {
+                rule.watch(name);
+            }
+        }
+        Ok(rules)
+    }
+
+    fn timed_rule(&self, entry: &TimedEntry) -> Result<Timed, BadSettings> {
+        let place = format!("timed {}", entry.name);
+        let Some(at) = second_of_day(&entry.at) else {
+            return bad(format!("{place}: `at` is a time such as \"10:30\""));
         };
         if at + WINDOW_SECONDS > 24 * 3600 {
-            return bad(
-                "morning_fans: `at` is 23:50 or earlier, because the rule needs ten minutes",
-            );
+            return bad(format!(
+                "{place}: `at` is 23:50 or earlier, because the rule needs ten minutes"
+            ));
         }
-        // Said here, not taken from the computer: one that was never told would quietly use UTC.
-        let Ok(zone) = TimeZone::get(&rule.time_zone) else {
-            return bad("morning_fans: `time_zone` is a name such as \"Atlantic/Azores\"");
-        };
-        if rule.fans.is_empty() {
-            return bad("morning_fans: no fans");
+        let mut days = Days::ALL;
+        if let Some(entries) = &entry.days {
+            days = Days::NONE;
+            for &day in entries {
+                let more = days.with(day.into());
+                if more == days {
+                    return bad(format!("{place}: a day is there twice"));
+                }
+                days = more;
+            }
+            if days == Days::NONE {
+                return bad(format!("{place}: no days"));
+            }
         }
-        unique("morning_fans fan", &rule.fans)?;
-        for fan in &rule.fans {
-            self.find(fan, KindEntry::Fan, "morning_fans")?;
+        if entry.devices.is_empty() {
+            return bad(format!("{place}: no devices"));
         }
-        let fans = rule.fans.iter().map(|fan| Arc::from(fan.as_str()));
-        Ok(Some((MorningFans::new(at, fans), zone)))
+        unique(&format!("{place} device"), &entry.devices)?;
+        let mut devices = Vec::new();
+        for name in &entry.devices {
+            let Some(device) = self.devices.iter().find(|device| device.name == *name) else {
+                return bad(format!("{place}: there is no device {name}"));
+            };
+            devices.push((Arc::from(name.as_str()), device.kind.into()));
+        }
+        let on = matches!(entry.turn, TurnEntry::On);
+        Timed::new(at, days, on, devices).ok_or_else(|| {
+            BadSettings(format!(
+                "{place}: only fans, lights and plugs have a set time"
+            ))
+        })
     }
+}
+
+/// Whether the clock skips the ten minutes from this time on some day in the next years, such as when
+/// summer time begins. Then a rule for that time doesn't run on that day.
+///
+/// It counts from a fixed day: at the start the computer's clock can be wrong, and the same file must
+/// not be fine on one day and refused on another.
+fn is_skipped(at: u32, zone: &TimeZone) -> bool {
+    const DAY: i64 = 24 * 3600;
+    const SINCE_2026: Timestamp = Timestamp::constant(1_767_225_600, 0);
+    let at = i64::from(at);
+    let changes = zone.following(SINCE_2026).take(40);
+    changes.into_iter().any(|change| {
+        let time = change.timestamp();
+        let Ok(before) = time.checked_sub(jiff::SignedDuration::from_secs(1)) else {
+            return false;
+        };
+        let before = i64::from(zone.to_offset(before).seconds());
+        let after = i64::from(change.offset().seconds());
+        // What the clock would have shown, and what it shows instead.
+        let from = (time.as_second() + before).rem_euclid(DAY);
+        let to = from + after - before;
+        // The hour can begin on the day before.
+        [at, at + DAY]
+            .iter()
+            .any(|at| from <= *at && at + i64::from(WINDOW_SECONDS) <= to)
+    })
 }
 
 fn ordinary(kind: Kind, max_age: Option<Duration>) -> Role {

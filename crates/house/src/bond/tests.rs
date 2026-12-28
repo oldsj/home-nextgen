@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use rules::Command;
-use rules::fans::LocalTime;
+use rules::timed::LocalTime;
 use tokio::net::UdpSocket;
 use tokio::time::timeout;
 
@@ -57,7 +57,8 @@ impl House {
                 {{ name = "sea-fan", kind = "fan" }},
                 {{ name = "sea-lamp", kind = "light", dimmable = {dimmable} }},
             ]
-            morning_fans = {{ at = "10:30", time_zone = "UTC", fans = ["sea-fan"] }}
+            time_zone = "UTC"
+            timed = [{{ name = "sea-morning", at = "10:30", turn = "off", devices = ["sea-fan"] }}]
             callers = [{{ name = "captain", may = ["read", "control"] }}]
             [[bonds]]
             name = "sea-bond"
@@ -372,7 +373,7 @@ async fn a_push_counts_only_from_the_bond_and_about_this_device() {
 }
 
 #[tokio::test]
-async fn the_morning_rule_turns_off_a_bond_fan() {
+async fn a_rule_at_a_set_time_turns_off_a_bond_fan() {
     let house = House::ready(ONLY_PUSH).await;
     house.bond.change("power", 1);
     house.fan_is(Some((true, 50))).await;

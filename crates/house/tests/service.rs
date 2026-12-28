@@ -209,8 +209,34 @@ fn refuses_settings_that_make_no_sense() {
         ("lock = \"barnacle-bolt\"", "lock = \"driftwood-door\""),
         ("door = \"driftwood-door\"", "door = \"gull-fan\""),
         ("silent_after_minutes = 5", "silent_after_minutes = 0"),
-        ("fans = [\"gull-fan\"", "fans = [\"seagull-fan\""),
+        ("devices = [\"gull-fan\"", "devices = [\"seagull-fan\""),
         ("at = \"10:30\"", "at = \"25:30\""),
+        // Never a lock or a sensor.
+        (
+            "devices = [\"whale-kettle\"",
+            "devices = [\"barnacle-bolt\"",
+        ),
+        ("devices = [\"gull-fan\"", "devices = [\"barnacle-bolt\""),
+        ("devices = [\"gull-fan\"", "devices = [\"driftwood-door\""),
+        ("devices = [\"gull-fan\"", "devices = [\"kelp-sink\""),
+        ("days = [\"mon\"", "days = [\"mon\", \"mon\""),
+        (
+            "days = [\"mon\", \"tue\", \"wed\", \"thu\", \"fri\"]",
+            "days = []",
+        ),
+        // On and off at the same time, or nearly.
+        ("at = \"07:20\"", "at = \"06:40\""),
+        ("at = \"07:20\"", "at = \"06:49\""),
+        // On without an off later that day.
+        ("at = \"07:20\"", "at = \"06:20\""),
+        (
+            "at = \"07:20\"",
+            "at = \"07:20\"\ndays = [\"mon\", \"tue\", \"wed\", \"thu\"]",
+        ),
+        (
+            "at = \"07:20\"\nturn = \"off\"",
+            "at = \"07:20\"\nturn = \"on\"",
+        ),
         ("Atlantic/Azores", "Atlantic/Atlantis"),
         ("time_zone = \"Atlantic/Azores\"\n", ""),
         ("at = \"10:30\"", "at = \"23:51\""),
@@ -244,6 +270,36 @@ fn refuses_settings_that_make_no_sense() {
         let changed = EXAMPLE.replacen(from, to, 1);
         assert_ne!(changed, EXAMPLE, "{from}");
         assert!(Settings::parse(&changed).is_err(), "{to}");
+    }
+}
+
+#[test]
+fn a_plug_that_goes_on_needs_an_off_that_always_comes() {
+    let is_fine = |zone: &str, off: &str, kind: &str| {
+        let settings = format!(
+            r#"
+            listen = "127.0.0.1:0"
+            time_zone = "{zone}"
+            devices = [{{ name = "sea-heater", kind = "{kind}" }}]
+            timed = [
+                {{ name = "sea-on", at = "00:00", turn = "on", devices = ["sea-heater"] }},
+                {{ name = "sea-off", at = "{off}", turn = "off", devices = ["sea-heater"] }},
+            ]
+            "#
+        );
+        Settings::parse(&settings).is_ok()
+    };
+    // In spring, the clock there goes from 2:00 to 3:00.
+    for (off, fine) in [
+        ("01:59", true),
+        ("02:00", false),
+        ("02:50", false),
+        ("02:51", true),
+        ("03:00", true),
+    ] {
+        assert_eq!(is_fine("America/Halifax", off, "plug"), fine, "{off}");
+        assert!(is_fine("America/Halifax", off, "fan"));
+        assert!(is_fine("UTC", off, "plug"));
     }
 }
 

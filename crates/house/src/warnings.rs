@@ -37,8 +37,8 @@ pub(crate) enum What {
     Lock,
     /// Nobody has heard from a leak sensor for too long, so it wouldn't warn either.
     QuietSensor,
-    /// The morning rule didn't get a fan to turn off.
-    Fan,
+    /// A rule at a set time didn't get it to turn off.
+    StillOn,
 }
 
 impl What {
@@ -50,7 +50,7 @@ impl What {
             Self::Water => format!("{device}: there is water."),
             Self::Lock => format!("{device} needs a look."),
             Self::QuietSensor => format!("{device} went quiet. It wouldn't notice water now."),
-            Self::Fan => format!("{device} may still be on. The morning rule couldn't stop it."),
+            Self::StillOn => format!("{device} may still be on. A rule couldn't turn it off."),
         }
     }
 
@@ -59,7 +59,7 @@ impl What {
         match self {
             Self::Water => "5",
             Self::Lock => "4",
-            Self::QuietSensor | Self::Fan => "3",
+            Self::QuietSensor | Self::StillOn => "3",
         }
     }
 }
@@ -265,7 +265,7 @@ impl Phone {
     /// Which of them didn't, and why.
     pub async fn test(&self) -> Result<(), String> {
         let text = "This is only a test.".to_owned();
-        let sent = self.send(text, What::Fan.priority()).await;
+        let sent = self.send(text, What::StillOn.priority()).await;
         sent.map_err(|problem| format!("the text to the phone: {problem}"))?;
         let heard = self.say_still_here().await;
         heard.map_err(|problem| format!("\"still here\" to the watcher: {problem}"))

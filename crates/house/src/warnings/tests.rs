@@ -5,7 +5,7 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use rules::fans::LocalTime;
+use rules::timed::LocalTime;
 use rules::{Bolt, Command, Door, Fan, Leak, Level, State, Turn};
 use tokio::time::{advance, timeout};
 
@@ -27,7 +27,8 @@ const HOUSE: &str = r#"
         { name = "kelp-sink", kind = "leak", silent_after_minutes = 120 },
     ]
     auto_lock = [{ lock = "sea-bolt", delay_minutes = 10 }]
-    morning_fans = { at = "10:30", time_zone = "UTC", fans = ["sea-fan"] }
+    time_zone = "UTC"
+    timed = [{ name = "sea-morning", at = "10:30", turn = "off", devices = ["sea-fan"] }]
     callers = [{ name = "captain", may = ["read", "control", "lock", "unlock"] }]
 "#;
 const MINUTE: Duration = Duration::from_secs(60);
@@ -172,7 +173,7 @@ async fn a_jam_and_a_rule_that_gave_up_are_told() {
         house.wait(MINUTE).await;
         while house.fan.jobs.try_recv().is_ok() {}
     }
-    assert_eq!(house.told(), ["Fan sea-fan"]);
+    assert_eq!(house.told(), ["StillOn sea-fan"]);
 }
 
 /// A sensor that is wet and dry all the time, and ends as wet.
@@ -202,7 +203,7 @@ async fn whatever_one_device_does_the_others_are_told() {
         while house.fan.jobs.try_recv().is_ok() {}
     }
     // Once each, the most urgent first.
-    let all = ["Water kelp-sink", "Lock sea-bolt", "Fan sea-fan"];
+    let all = ["Water kelp-sink", "Lock sea-bolt", "StillOn sea-fan"];
     assert_eq!(house.told(), all);
 
     // How it ends is what counts.
@@ -254,7 +255,7 @@ async fn nothing_tells_who_is_home() {
 
     // What does go out about the lock is the same, whatever it is that is wrong.
     let texts =
-        [What::Water, What::Lock, What::QuietSensor, What::Fan].map(|it| it.text("sea-bolt"));
+        [What::Water, What::Lock, What::QuietSensor, What::StillOn].map(|it| it.text("sea-bolt"));
     let [_, lock, ..] = &texts;
     assert_eq!(lock, "Sea bolt needs a look.");
     for text in &texts {
@@ -274,7 +275,7 @@ fn news(what: What, device: &str, over: bool) -> News {
 async fn a_text_waits_until_it_is_sent_or_over() {
     let mut queue = Queue::new(PACE);
     let start = Instant::now();
-    queue.take(start, news(What::Fan, "sea-fan", false));
+    queue.take(start, news(What::StillOn, "sea-fan", false));
     queue.take(start, news(What::Lock, "sea-bolt", false));
     queue.take(start, news(What::Water, "kelp-sink", false));
     queue.take(start, news(What::Water, "kelp-sink", false));
@@ -324,7 +325,7 @@ async fn a_broken_way_to_the_phone_is_noticed_even_when_each_warning_ends() {
     // One is always refused, and others get through.
     queue.take(later, news(What::Water, "kelp-sink", false));
     let much_later = later + PACE.stuck_after;
-    queue.sent(much_later - MINUTE, What::Fan, &"sea-fan".into());
+    queue.sent(much_later - MINUTE, What::StillOn, &"sea-fan".into());
     assert!(!queue.is_stuck(much_later - MINUTE));
     assert!(queue.is_stuck(much_later));
 }
@@ -496,7 +497,7 @@ async fn it_is_not_well_when_a_text_is_stuck_or_the_rules_are() {
     assert_eq!(why(&house, &queue), None);
     house.wait(MINUTE).await;
     assert!(why(&house, &queue).unwrap().contains("delivered"));
-    queue.sent(Instant::now(), What::Fan, &"sea-fan".into());
+    queue.sent(Instant::now(), What::StillOn, &"sea-fan".into());
     assert_eq!(why(&house, &queue), None);
     advance(Duration::from_secs(11)).await;
     assert!(why(&house, &queue).unwrap().contains("rules"));

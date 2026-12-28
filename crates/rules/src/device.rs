@@ -91,6 +91,17 @@ impl State {
         }
     }
 
+    /// Whether a fan, a light or a plug is on. `None`: unknown, or it isn't one of these.
+    #[must_use]
+    pub fn is_on(self) -> Option<bool> {
+        match self {
+            Self::Fan(fan) => fan.map(|fan| fan.on),
+            Self::Light(light) => light.map(|light| light.on),
+            Self::Plug(on) => on,
+            Self::Door(_) | Self::Leak(_) | Self::Lock(_) => None,
+        }
+    }
+
     #[must_use]
     pub fn is_unknown(self) -> bool {
         self == Self::unknown(self.kind())
@@ -114,6 +125,23 @@ pub enum Setting {
 }
 
 impl Setting {
+    /// Only on or off. `None` for what isn't an ordinary device, above all a lock.
+    #[must_use]
+    pub const fn switch(kind: Kind, on: bool) -> Option<Self> {
+        match kind {
+            Kind::Fan => Some(Self::Fan {
+                on: Some(on),
+                speed: None,
+            }),
+            Kind::Light => Some(Self::Light {
+                on: Some(on),
+                brightness: None,
+            }),
+            Kind::Plug => Some(Self::Plug { on }),
+            Kind::Door | Kind::Leak | Kind::Lock => None,
+        }
+    }
+
     #[must_use]
     pub const fn kind(self) -> Kind {
         match self {
