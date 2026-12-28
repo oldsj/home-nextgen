@@ -109,6 +109,48 @@ fn a_clock_that_goes_back_changes_nothing() {
     assert_eq!(rule.tick(at(2, 0), |_| None).missed.len(), 2);
 }
 
+#[test]
+fn a_day_that_was_skipped_is_told_once_when_it_matters() {
+    const LATE: u32 = AT + 600;
+    // Whether the first tick that looks says that it is still on, and whether it gives up.
+    let look = |rule: &mut Timed, day, second, is_on| {
+        let due = rule.tick(at(day, second), |_| known(is_on));
+        assert!(second < LATE || due.orders.is_empty());
+        (due.still_on.len(), due.missed.len())
+    };
+    let watched = || {
+        let mut rule = rule();
+        rule.watch("gull-fan");
+        rule
+    };
+    let (on, off) = (Some(true), Some(false));
+    assert_eq!(look(&mut rule(), 1, LATE, on), (0, 0), "not watched");
+
+    let mut rule = watched();
+    assert_eq!(look(&mut rule, 1, LATE, None), (0, 0));
+    assert_eq!(look(&mut rule, 1, LATE + 900, on), (1, 0));
+    assert_eq!(look(&mut rule, 1, LATE + 901, on), (0, 0));
+    // The clock goes back. The rule runs, and what it says when it gives up was said about one of them.
+    let due = rule.tick(at(1, AT), |_| known(on));
+    assert_eq!(due.orders.len(), 2);
+    assert_eq!(look(&mut rule, 1, LATE, on), (0, 1));
+    assert_eq!(look(&mut rule, 1, LATE + 1, on), (0, 0));
+    assert_eq!(look(&mut rule, 2, LATE, on), (1, 0));
+
+    // It was off, and somebody turned it on later.
+    let mut rule = watched();
+    assert_eq!(look(&mut rule, 1, LATE, off), (0, 0));
+    assert_eq!(look(&mut rule, 1, LATE + 1, on), (0, 0));
+
+    // The rule did its work, or gave up.
+    let mut rule = watched();
+    assert_eq!(look(&mut rule, 1, AT + 60, off), (0, 0));
+    assert_eq!(look(&mut rule, 1, LATE, on), (0, 0));
+    let mut rule = watched();
+    assert_eq!(look(&mut rule, 1, AT, on), (0, 0));
+    assert_eq!(look(&mut rule, 1, LATE, on), (0, 2));
+}
+
 /// A kettle that is turned on, as somebody who plays the clock and the plug sees it.
 struct Kettle {
     rule: Timed,

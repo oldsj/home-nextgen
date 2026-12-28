@@ -82,6 +82,8 @@ pub struct Due {
     pub orders: Vec<(Arc<str>, Setting)>,
     /// Given up on until the next date. Said once.
     pub missed: Vec<Arc<str>>,
+    /// On, although a rule should have turned them off today and nobody was there to do it. Said once.
+    pub still_on: Vec<Arc<str>>,
 }
 
 /// One rule, for one time of day.
@@ -98,6 +100,8 @@ pub struct Due {
 ///   round, a power cut at that time would leave it on all day.
 /// - When the clock skips the whole ten minutes, that day is skipped. When it goes back and
 ///   shows them twice, the date is the same and nothing happens the second time.
+/// - When a day was skipped, a device that [`Timed::watch`] names is looked at once more on that date,
+///   as soon as anything is known about it. If it is on, that is said, and it gets no order.
 ///
 /// **On** may heat something, so in doubt it does nothing: rather no hot water than an empty kettle that
 /// heats twice.
@@ -136,6 +140,11 @@ struct Stop {
     asked: Option<LocalTime>,
     /// The date on which it began, while it wasn't seen to be off yet.
     open: Option<i64>,
+    /// Whether to look at it after a day that was skipped.
+    watched: bool,
+    /// The last such day, and whether it was on. Apart from `done`: when the clock goes back to before
+    /// the time, the rule still has to run.
+    late: Option<(i64, bool)>,
 }
 
 #[derive(Clone, Debug)]
@@ -189,6 +198,8 @@ impl Timed {
                 done: None,
                 asked: None,
                 open: None,
+                watched: false,
+                late: None,
             };
             Turn::Off(devices.map(|it| it.map(stop)).collect::<Option<_>>()?)
         };
@@ -197,6 +208,16 @@ impl Timed {
             days,
             turn,
         })
+    }
+
+    /// This device matters when nobody was there to turn it off, such as because a rule turns it on.
+    /// Only for a rule that turns off.
+    pub fn watch(&mut self, device: &str) {
+        if let Turn::Off(devices) = &mut self.turn {
+            for stop in devices.iter_mut().filter(|stop| *stop.device == *device) {
+                stop.watched = true;
+            }
+        }
     }
 
     #[must_use]
@@ -283,7 +304,21 @@ impl Stop {
         // A clock that went back a little, to before the time, ends nothing.
         if let Some(day) = self.open.take_if(|day| *day != now.day || late) {
             self.done = Some(day);
-            due.missed.push(Arc::clone(&self.device));
+            if self.late != Some((day, true)) {
+                due.missed.push(Arc::clone(&self.device));
+            }
+        }
+        let looked = self.done == Some(now.day) || self.late.is_some_and(|(day, _)| day == now.day);
+        if self.watched
+            && today
+            && late
+            && !looked
+            && let Some(on) = is_on
+        {
+            self.late = Some((now.day, on));
+            if on {
+                due.still_on.push(Arc::clone(&self.device));
+            }
         }
         if !in_time || self.done == Some(now.day) {
             return;

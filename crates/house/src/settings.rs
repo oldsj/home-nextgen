@@ -825,9 +825,10 @@ impl File {
 
     fn timed(&self, zone: &TimeZone) -> Result<Vec<(Arc<str>, Timed)>, BadSettings> {
         unique("timed", self.timed.iter().map(|entry| &entry.name))?;
-        let rules: Vec<_> = (self.timed.iter())
+        let mut rules: Vec<_> = (self.timed.iter())
             .map(|entry| Ok((entry.name.as_str().into(), self.timed_rule(entry)?)))
             .collect::<Result<_, _>>()?;
+        let mut heaters = Vec::new();
         for device in &self.devices {
             let name = &device.name;
             let its: Vec<_> = (self.timed.iter().zip(&rules))
@@ -845,6 +846,7 @@ impl File {
                     continue;
                 }
                 // Behind a plug can be something that heats.
+                heaters.push(name);
                 let later = its.iter().map(|(_, other)| *other).filter(|other| {
                     let after = !other.turns_on() && other.at() > rule.at();
                     after && !is_skipped(other.at(), zone)
@@ -856,6 +858,11 @@ impl File {
                          each of its days, and at a time that the clock never skips"
                     ));
                 }
+            }
+        }
+        for (_, rule) in &mut rules {
+            for name in &heaters {
+                rule.watch(name);
             }
         }
         Ok(rules)

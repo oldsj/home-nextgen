@@ -133,7 +133,10 @@ Not there yet: color, groups, a wall switch with two buttons, and fans on a radi
   - Giving up is only a line in the log.
 - **A plug that a rule turns on needs a rule that turns it off,** later on each of the same days, and not at a time that the clock skips in spring. The settings refuse it otherwise. They also refuse two rules for one device within ten minutes.
 
-**That is no safety switch.** When the service or its computer is down for the whole ten minutes of an "off", or the clock isn't right by then, the plug stays on until the next "off", and there is no warning. The same goes for a plug that can't be reached then, but with a warning. So nothing belongs on such a rule that is dangerous when it stays on: it has to turn itself off, too.
+**That is no safety switch.** When the service or its computer is down for the whole ten minutes of an "off", or the clock isn't right by then, the plug stays on until the next "off". For a plug that some rule turns on, that is a [warning](#warnings-on-a-phone), once, as soon as it is known to be on later on that date. It gets no order, because by then somebody may want it on. So nothing belongs on such a rule that is dangerous when it stays on: it has to turn itself off, too.
+
+- After midnight nobody asks about the day before. When the service comes back only then, or knows nothing about the plug until then, a plug that stayed on is on until the next "off", without a warning. An "off" at 23:50 has no time left for one at all.
+- After a restart, nobody knows whether the "off" worked that day. So a plug that somebody turned on again since then gives a warning too.
 
 Nothing is remembered over a restart. So in the night when an hour comes twice, a restart between the two makes an "on" in that hour possible a second time.
 
@@ -195,11 +198,11 @@ Four things need a person, wherever they are. Each is one short text, sent throu
 | Water | A leak sensor is wet | "Kelp sink: there is water." |
 | The lock | The bolt jammed, or auto-lock gave up | "Barnacle bolt needs a look." |
 | A quiet leak sensor | It has said nothing for as long as the settings allow. With an empty battery it wouldn't warn either | "Kelp sink went quiet. It wouldn't notice water now." |
-| An "off" at a set time | It gave up on a fan, a light or a plug | "Gull fan may still be on. A rule couldn't turn it off." |
+| An "off" at a set time | It gave up on a fan, a light or a plug. Or nobody was there at that time, and a plug that a rule turns on is still on | "Gull fan may still be on. A rule couldn't turn it off." |
 
 **No text says who is home.** So there is none about a door, none that says whether it is locked, and none when something is over, because then somebody was there. When a warning comes can still say a little: a bolt that jams was moving.
 
-**A text stays until it is delivered.** After trouble it tries again every 30 seconds, the most urgent first. One about the lock or a quiet sensor is dropped when that is over before it went out. After it was delivered, the same text about the same device waits for ten minutes, later and not never. So a sensor that changes all the time gives a text every ten minutes at most, and it never holds up or pushes out one about something else. When the service takes a text but its answer gets lost, the text comes again. A restart forgets what was waiting: a wet sensor and a jam are noticed again, something that a rule couldn't turn off isn't. It also gives a quiet leak sensor its whole time again, as does a jump of the clock.
+**A text stays until it is delivered.** After trouble it tries again every 30 seconds, the most urgent first. One about the lock or a quiet sensor is dropped when that is over before it went out. After it was delivered, the same text about the same device waits for ten minutes, later and not never. So a sensor that changes all the time gives a text every ten minutes at most, and it never holds up or pushes out one about something else. When the service takes a text but its answer gets lost, the text comes again. A restart forgets what was waiting: a wet sensor and a jam are noticed again, something that a rule couldn't turn off isn't, apart from a plug that a rule turns on. It also gives a quiet leak sensor its whole time again, as does a jump of the clock.
 
 **A silent house can't say so itself.** So every five minutes it says "still here" to a watcher outside, such as healthchecks.io, which warns when it has heard nothing for 15. It says so only while the rules really run, and not when it couldn't deliver a text for a quarter of an hour. So the watcher also notices when the way to the phone is broken. Its own warning has to take another way to the phone than ours. The first "still here" comes after five minutes, or a service that starts again and again would sound healthy.
 

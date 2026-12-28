@@ -742,6 +742,12 @@ impl Core {
                     self.warnings.tell(Warning::StillOn, &name, false);
                 }
             }
+            for name in due.still_on {
+                log(format_args!(
+                    "{rule}: {name} is on, and nobody was there to turn it off at its time"
+                ));
+                self.warnings.tell(Warning::StillOn, &name, false);
+            }
             for (name, setting) in due.orders {
                 log(format_args!(
                     "{rule}: turning {turn} {name}: it is {is}, and it is time"
@@ -1670,6 +1676,56 @@ mod tests {
             kettle.second = 7 * 3600 + 30 * 60 + late;
             kettle.plug.link.report(State::Plug(Some(true)));
             assert_eq!(kettle.run(1).await, orders, "{late}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_plug_that_nobody_was_there_to_turn_off_is_told_once() {
+        const HOUSE: &str = r#"
+            listen = "127.0.0.1:0"
+            time_zone = "UTC"
+            devices = [
+                { name = "sea-kettle", kind = "plug" },
+                { name = "sea-pump", kind = "plug" },
+                { name = "sea-fan", kind = "fan" },
+            ]
+            timed = [
+                { name = "sea-early", at = "06:30", turn = "on", devices = ["sea-kettle", "sea-fan"] },
+                { name = "sea-late", at = "07:30", turn = "off", devices = ["sea-kettle", "sea-pump", "sea-fan"] },
+            ]
+            callers = []
+        "#;
+        let (hub, drivers) = Hub::new(Settings::parse(HOUSE).unwrap());
+        let [mut kettle, mut pump, mut fan] = drivers.try_into().ok().unwrap();
+        let unread = hub.warn();
+        let speed = rules::Level::new(40).unwrap();
+        let mut second = 7 * 3600 + 25 * 60;
+        // The clock isn't right before 7:40. The kettle says something later than the others.
+        for minute in 0..120 {
+            pump.link.report(State::Plug(Some(true)));
+            let on = Some(rules::Fan { on: true, speed });
+            fan.link.report(State::Fan(on));
+            if minute >= 30 {
+                kettle.link.report(State::Plug(Some(true)));
+            }
+            if minute == 60 {
+                hub.core().last.1 -= Duration::from_secs(3600);
+            }
+            for _ in 0..60 {
+                advance(TICK).await;
+                second += 1;
+                hub.tick((minute >= 15).then_some(LocalTime { day: 1, second }));
+            }
+            let told: Vec<_> = unread.take().into_iter().map(|it| it.device).collect();
+            let expected: &[Arc<str>] = if minute == 30 {
+                &["sea-kettle".into()]
+            } else {
+                &[]
+            };
+            assert_eq!(told, expected, "{minute}");
+        }
+        for driver in [&mut kettle, &mut pump, &mut fan] {
+            assert!(driver.jobs.try_recv().is_err(), "no order");
         }
     }
 }
