@@ -1,11 +1,12 @@
 # The prover
 
 `make prove` has [Verus](https://github.com/verus-lang/verus) check that every crate using `vstd` keeps the promises
-it makes, for every input. The first run installs it (about 750 MB); after that it takes some 20 seconds. It needs
+it makes, for every input. The first run installs it (about 750 MB); after that it takes half a minute. It needs
 rustup, curl and unzip, and on Linux Ubuntu 24.04, Debian 13 or newer.
 
-It checks three things: that false claims are still refused (`refused/`), that a crate trusts nothing new, and that the
-crate is proved. To start another proved crate, copy the first one; `prove` finds it by itself.
+It checks three things: that false claims are still refused (`refused/`), that a crate trusts nothing new and builds what is
+proved, and that the crate is proved. To start another proved crate, copy the first one and name it in the `Makefile`. `prove`
+finds it by itself, but only a crate that is named there can't drop out in silence.
 
 ## What a proof says
 

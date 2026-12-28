@@ -138,35 +138,37 @@ A bolt that is already moving can't be called back. If the door opens in that se
 
 ## What is proved about the bolt
 
-`make prove` has a prover, [Verus](https://github.com/verus-lang/verus), check the code in `crates/bolt`. These hold for every sequence of events, every time and every setting, not only for the tested ones:
+`make prove` has a prover, [Verus](https://github.com/verus-lang/verus), check the code in `crates/bolt`. These ten promises hold for every sequence of events, every time and every setting, not only for the tested ones. They have the same numbers in `crates/bolt/src/history.rs`:
 
 1. An unlock comes only from a person's order to unlock, and once.
-2. A rule orders only after the whole delay with the door known to be closed and the bolt known to be unlocked, and no person's order in it.
+2. A rule orders only after the whole delay with the door known to be closed and the bolt known to be unlocked, no person's order in it, and no report that said otherwise.
 3. A rule's order lives only while the door is known to be closed. A person's order to lock never lives while it is known to be open.
 4. There is at most one order. Each ends once, before the next one, and at the latest with the first event after its time is up.
-5. A person hears "done" or "jammed" only because of something the lock said after its driver took that order.
+5. A person hears "done" or "jammed" only because of something the lock said after its driver took that order, and only while that is what is known. As soon as the lock has said so, the order is over.
 6. After three orders of a rule, or a jam from after the bolt was last locked or the door open, there is no other until the bolt is locked or the door open. There is an alert at once for a jam, and for the three as soon as the last is over and no other order is on its way. Otherwise there is none.
-7. When 2 holds, no late report said otherwise, no other order is on its way and there are tries left, the order does come. Doing nothing would keep all the other promises.
+7. When 2 holds, no other order is on its way and there are tries left, the order does come. Doing nothing would keep the promises before this one.
+8. After a sleep, or a clock that was set back, no order from before it is on its way.
+9. An order that ends in another way than in 5 gives the true reason: its time is up; it would lock, and the door is known to be open, or for a rule's order, wasn't known to be closed all the time or a report said otherwise; a person gave the next one; or it is from before a sleep or a clock that was set back.
+10. A person's order always goes out, unless it is to lock and the door is known to be open.
 
-And a person's order always goes out, unless it is to lock and the door is known to be open.
+"Known" means what the newest report says, if it isn't too old, isn't from the future, and nothing was thrown away since. "Three" is the number of tries in the settings. `history.rs` says all of this once more, exactly, in terms of what happened and not of what the code remembers.
 
-"Known" means what the newest report says, if it isn't too old, isn't from the future, and nothing was thrown away since. "Three" is the number of tries in the settings. `crates/bolt/src/history.rs` says all of this once more, exactly, in terms of what happened and not of what the code remembers. The seven promises are in the same order there.
+Four details:
 
-Three details:
-
-- Time alone tells the code nothing. When the last "closed" gets too old, a rule's order ends with the next event, and the hub sends one every second.
+- Time alone tells the code nothing. When the last "closed" gets too old, a rule's order ends with the next event, and the hub sends one every second. The same goes for an order whose time is up.
 - "Last locked or open" is the time of the report that said so. So a late report of a jam can give an alert although the door stayed open after it: rather too often than too rarely.
 - A bolt that is known to be jammed counts as jammed now, even when that report is older than the door's last "open".
+- With no tries at all in the settings, the alert comes with the first event.
 
 **What isn't proved:**
 
-- That these are the right promises. People have to read them.
-- The hub's part: who asked, the time stamps, a sleep, the right door, the number of tries, an event at least every second, and that a driver gets a live order once and one that has ended never. That is tested.
+- That these are the right promises, and enough of them. People have to read them.
+- The hub's part: who asked, the time stamps, a sleep, the right door, the number of tries, an event every second, that it keeps one keeper from start to end, and that a driver gets a live order once and one that has ended never. That is tested.
 - The drivers, and what the lock and the sensors say.
 - `rules::lock`, the way in. It only turns times into numbers and orders into `BoltOrder`s and back. Without a person's order it can't make an unlock, whatever `crates/bolt` says.
 - The prover itself, and the compiler.
 
-**To change the code there:** change it, then the same step in `proof.rs`, and run `make prove`. When it says no, the line it names is the promise or the step that doesn't hold any more. A promise changes only when the owner wants another one, never to get a proof through. Nothing may be assumed or switched off: `tools/prover/prove` refuses that. Somebody who didn't write it reads every changed line in `history.rs`. More is in [tools/prover/README.md](../tools/prover/README.md).
+**To change the code there:** change it, then the same step in `proof.rs`, and run `make prove`. When it says no, the line it names is the promise or the step that doesn't hold any more. A stricter promise is always fine. A weaker one is the owner's decision, never a way to get a proof through. Nothing may be assumed or switched off: `tools/prover/prove` refuses that. Only `step` may change a keeper. Another function that spoils what it remembers is refused, but one that starts it anew isn't. Somebody who didn't write it reads every changed line in `history.rs`. More is in [tools/prover/README.md](../tools/prover/README.md).
 
 ## Warnings on a phone
 

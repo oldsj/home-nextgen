@@ -4,7 +4,7 @@
 //! keeper. So the promises would mean the same for one that is written in another way. Nothing here is in the program.
 //!
 //! Each promise is about the last moment of a history. [`Keeper::step`](crate::Keeper::step) keeps them all at every step, so
-//! they hold for every moment.
+//! they hold for every moment. `docs/design.md` has them in plain words, with the same numbers.
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
