@@ -7,6 +7,21 @@
 //! | `GET /devices/{name}` | | one device |
 //! | `PATCH /devices/{name}` | `{"state": {"on": true, "speed": 40}}` or `{"state": "locked"}` | 204 when the device has done it |
 //! | `POST /pretend/{name}` | `{"door": "open"}`, `{"jams": true}`: see [`crate::pretend`] | 204 |
+//!
+//! In a JSON error, `error` is a sentence for people and `code` stays the same for programs.
+//!
+//! | HTTP status | Codes |
+//! |---|---|
+//! | 400 | `not_understood` |
+//! | 401 | `key_needed` |
+//! | 403 | `not_allowed` |
+//! | 404 | `not_found` |
+//! | 408 | `too_slow` |
+//! | 409 | `door_open`, `replaced`, `unlock_first`, `ask_again` |
+//! | 413 | `too_large` |
+//! | 500 | `stream_failed` |
+//! | 502 | `not_connected`, `device_failed`, `jammed` |
+//! | 504 | `not_confirmed` |
 
 use std::convert::Infallible;
 use std::io;
@@ -111,15 +126,20 @@ async fn serve_one(
     }
 }
 
-struct Problem(StatusCode, &'static str);
+struct Problem(StatusCode, &'static str, &'static str);
 
-const NOT_FOUND: Problem = Problem(StatusCode::NOT_FOUND, "there is no such thing");
-const NOT_UNDERSTOOD: Problem = Problem(StatusCode::BAD_REQUEST, "the body makes no sense here");
+const NOT_FOUND: Problem = Problem(StatusCode::NOT_FOUND, "not_found", "there is no such thing");
+const NOT_UNDERSTOOD: Problem = Problem(
+    StatusCode::BAD_REQUEST,
+    "not_understood",
+    "the body makes no sense here",
+);
 
 impl Problem {
     fn response(self) -> Reply {
-        let mut response = json_response(self.0, &json!({ "error": self.1 }));
-        if self.0 == StatusCode::UNAUTHORIZED {
+        let Self(status, code, error) = self;
+        let mut response = json_response(status, &json!({ "error": error, "code": code }));
+        if status == StatusCode::UNAUTHORIZED {
             let bearer = hyper::header::HeaderValue::from_static("Bearer");
             response.headers_mut().insert(WWW_AUTHENTICATE, bearer);
         }
@@ -133,23 +153,40 @@ impl From<SendError> for Problem {
             // The same answer as for any other path, so it doesn't say that the device exists.
             SendError::NoSuchDevice => NOT_FOUND,
             SendError::WrongKind => NOT_UNDERSTOOD,
-            SendError::Forbidden => Self(StatusCode::FORBIDDEN, "you may not do that"),
-            SendError::DoorOpen => Self(StatusCode::CONFLICT, "the door is open"),
-            SendError::Replaced => Self(StatusCode::CONFLICT, "there was a newer order"),
-            // Not 503: some programs then ask again by themselves, whenever they like.
-            SendError::AskAgain => {
-                Self(StatusCode::CONFLICT, "it stood still until now: ask again")
+            SendError::Forbidden => {
+                Self(StatusCode::FORBIDDEN, "not_allowed", "you may not do that")
             }
+            SendError::DoorOpen => Self(StatusCode::CONFLICT, "door_open", "the door is open"),
+            SendError::Replaced => {
+                Self(StatusCode::CONFLICT, "replaced", "there was a newer order")
+            }
+            // Not 503: some programs then ask again by themselves, whenever they like.
+            SendError::AskAgain => Self(
+                StatusCode::CONFLICT,
+                "ask_again",
+                "it stood still until now: ask again",
+            ),
             SendError::UnlockFirst => Self(
                 StatusCode::CONFLICT,
+                "unlock_first",
                 "the bolt was out in an open door: unlock it once, then lock again",
             ),
-            SendError::Offline => Self(StatusCode::BAD_GATEWAY, "the device is not connected"),
-            SendError::Failed => Self(StatusCode::BAD_GATEWAY, "the device failed"),
-            SendError::Jammed => Self(StatusCode::BAD_GATEWAY, "the bolt is jammed"),
-            SendError::NotConfirmed => {
-                Self(StatusCode::GATEWAY_TIMEOUT, "the device didn't confirm it")
-            }
+            SendError::Offline => Self(
+                StatusCode::BAD_GATEWAY,
+                "not_connected",
+                "the device is not connected",
+            ),
+            SendError::Failed => Self(
+                StatusCode::BAD_GATEWAY,
+                "device_failed",
+                "the device failed",
+            ),
+            SendError::Jammed => Self(StatusCode::BAD_GATEWAY, "jammed", "the bolt is jammed"),
+            SendError::NotConfirmed => Self(
+                StatusCode::GATEWAY_TIMEOUT,
+                "not_confirmed",
+                "the device didn't confirm it",
+            ),
         }
     }
 }
@@ -175,7 +212,11 @@ async fn answer(
 ) -> Result<Reply, Problem> {
     // The key comes first: without one, nothing says what there is.
     let front = bearer(request.headers()).and_then(|key| hub.front_with_key(key));
-    let front = front.ok_or(Problem(StatusCode::UNAUTHORIZED, "a key is needed"))?;
+    let front = front.ok_or(Problem(
+        StatusCode::UNAUTHORIZED,
+        "key_needed",
+        "a key is needed",
+    ))?;
     let (head, body) = request.into_parts();
     let path: Vec<&str> = head.uri.path().split('/').skip(1).collect();
     match (&head.method, path.as_slice()) {
@@ -188,6 +229,7 @@ async fn answer(
             start.try_send((stream, send)).map_err(|_| {
                 Problem(
                     StatusCode::INTERNAL_SERVER_ERROR,
+                    "stream_failed",
                     "couldn't start listening",
                 )
             })?;
@@ -273,8 +315,12 @@ fn bearer(headers: &HeaderMap) -> Option<&str> {
 async fn read(body: Incoming) -> Result<Bytes, Problem> {
     match timeout(READ_WITHIN, Limited::new(body, MAX_BODY).collect()).await {
         Ok(Ok(body)) => Ok(body.to_bytes()),
-        Ok(Err(_)) => Err(Problem(StatusCode::PAYLOAD_TOO_LARGE, "too much")),
-        Err(_) => Err(Problem(StatusCode::REQUEST_TIMEOUT, "too slow")),
+        Ok(Err(_)) => Err(Problem(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "too_large",
+            "too much",
+        )),
+        Err(_) => Err(Problem(StatusCode::REQUEST_TIMEOUT, "too_slow", "too slow")),
     }
 }
 
@@ -428,6 +474,14 @@ mod tests {
     use super::*;
     use crate::Settings;
     use crate::keys::{KeyHash, new_key};
+
+    #[tokio::test]
+    async fn an_open_door_has_its_own_code() {
+        let response = Problem::from(SendError::DoorOpen).response();
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let error = parse::<Value>(&body).unwrap();
+        assert_eq!(error.get("code"), Some(&json!("door_open")));
+    }
 
     async fn listen(
         client: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
