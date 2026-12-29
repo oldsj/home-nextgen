@@ -38,6 +38,8 @@ A device is a pretend one unless the settings say that it is on a Bond, on Zigbe
 
 Apple Home's own files are the exception. When one of them is missing or wrong, the check says no, but the house does start, with its rules and without Apple Home, and tries again every ten seconds.
 
+**In a Kubernetes cluster,** a container and a Helm chart run it: [charts/house](../charts/house/README.md) says how, and what it can't promise. Whoever looks after the service can ask it two things from the same computer, without a key. `house alive SETTINGS` says whether it answers, and `house ready SETTINGS` also whether it is open for Apple Home. No device counts for either.
+
 ## Fans on a Bond
 
 The driver (`crates/house/src/bond.rs`) speaks Bond's [Local API](https://docs-local.appbond.com) to one address from the settings, with nothing in the cloud. It never searches for a Bond. One Bond can be two of our devices, a fan and its light. They share one task that sends one request at a time.

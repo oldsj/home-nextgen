@@ -1,4 +1,4 @@
-.PHONY: setup check fmt lint test prove private
+.PHONY: setup check fmt lint test prove private chart
 
 setup: ## once per clone
 	@tools/install-hook.sh
@@ -19,3 +19,11 @@ prove: ## the rules of the bolt, for every sequence of events; its own check in 
 
 private: ## every commit on this branch
 	@tools/private-check.sh commits origin/main..HEAD
+
+KUBECONFORM ?= kubeconform
+chart: ## the chart for a cluster; needs helm and kubeconform
+	helm lint --strict charts/house -f examples/cluster-values.yaml
+	helm template tide-cottage charts/house -f examples/cluster-values.yaml | \
+	  $(KUBECONFORM) -strict -summary -kubernetes-version 1.34.1
+	@! helm template tide-cottage charts/house -f examples/cluster-values.yaml --set replicas=2 >/dev/null 2>&1 || \
+	  { echo "It took a number of replicas, and two copies break Apple Home." >&2; exit 1; }
