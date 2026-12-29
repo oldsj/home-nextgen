@@ -1,0 +1,12 @@
+# Tide Cottage in a cluster, for charts/house. Like everything here, it is made up.
+image: registry.example/house@sha256:0000000000000000000000000000000000000000000000000000000000000000
+secretName: tide-cottage
+podAnnotations:
+  k8s.v1.cni.cncf.io/networks: '[{"name": "cottage", "interface": "net1", "ips": ["192.0.2.7/24"]}]'
+networkPolicy:
+  devices:
+    - { address: 192.0.2.10, port: 80, protocol: TCP } # the Bond
+    - { address: 192.0.2.10, port: 30007, protocol: UDP } # and what it says by itself
+    - { address: 192.0.2.20, port: 1883, protocol: TCP } # the MQTT broker
+  dns: true # for [warnings]
+  https: true

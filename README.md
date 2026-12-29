@@ -2,7 +2,7 @@
 
 A small home automation service in Rust: lights, fans, plugs and a door lock, the few rules they follow, Apple Home, and short warnings on a phone. "home-nextgen" is a working title.
 
-**It is an experiment, and there is nothing to install.** The made-up house has only pretend devices. The drivers for real ones, for ceiling fans on a Bond and for lights, plugs and sensors on Zigbee and Z-Wave, have only met pretend ones so far. Don't connect it to a real lock.
+**It is an experiment, and nothing is published to install.** The made-up house has only pretend devices. The drivers for real ones, for ceiling fans on a Bond and for lights, plugs and sensors on Zigbee and Z-Wave, have only met pretend ones so far. Don't connect it to a real lock.
 
 | Folder | What it holds |
 |---|---|
@@ -10,6 +10,7 @@ A small home automation service in Rust: lights, fans, plugs and a door lock, th
 | `crates/rules` | What else the house decides, in plain Rust: no clock, no network, no HomeKit |
 | `crates/homekit` | A small HomeKit accessory server |
 | `crates/house` | The service that puts them together |
+| `charts/house` | [How to run it in a Kubernetes cluster](charts/house/README.md) |
 | `docs/` | [The design](docs/design.md), and [how it talks to Apple Home](docs/homekit.md) |
 | `experiments/` | Checks and measurements that need more than Rust |
 

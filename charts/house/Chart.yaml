@@ -1,0 +1,9 @@
+apiVersion: v2
+name: house
+description: A small home automation service with Apple Home, one copy of it and never two
+type: application
+version: 0.1.0
+appVersion: 0.1.0
+kubeVersion: ">=1.29.0-0" # ReadWriteOncePod
+sources:
+  - https://github.com/oldsj/home-nextgen

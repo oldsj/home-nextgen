@@ -1,0 +1,120 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Release.Name }}
+  labels:
+    {{- include "house.labels" . | nindent 4 }}
+spec:
+  # Never two: they would both act on the same devices, and with the same pairing they break Apple Home.
+  replicas: {{ ternary 0 1 .Values.stopped }}
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "house.selector" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "house.labels" . | nindent 8 }}
+      {{- with .Values.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      # The first process of a container doesn't hear SIGTERM unless it asks for it, and this one doesn't. So
+      # each stop would take the whole time below, and then end the hard way.
+      shareProcessNamespace: true
+      terminationGracePeriodSeconds: 10
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        # For the volume, which usually belongs to root at first.
+        fsGroup: 65532
+        # Only while the volume isn't right yet. Each time would open the pairing file to the group, and then
+        # the program refuses it.
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.priorityClassName }}
+      priorityClassName: {{ . }}
+      {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      initContainers:
+        # Kubernetes lets the group read the files of a Secret, and the program refuses such files. So it gets
+        # copies that are its own, in memory.
+        - name: copy-secret
+          image: {{ .Values.copyImage }}
+          command: [sh, -euc]
+          args:
+            - |
+              umask 077
+              cd /secret
+              for file in *; do cat "$file" >"/run/house/$file"; done
+          securityContext:
+            {{- include "house.container" . | nindent 12 }}
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          volumeMounts:
+            - name: secret
+              mountPath: /secret
+              readOnly: true
+            - name: settings
+              mountPath: /run/house
+      containers:
+        - name: house
+          image: {{ .Values.image }}
+          args: [run, /run/house/house.toml]
+          securityContext:
+            {{- include "house.container" . | nindent 12 }}
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          # Only when it hangs. No device and nothing about Apple Home counts here.
+          livenessProbe:
+            exec:
+              command: [/house, alive, /run/house/house.toml]
+            periodSeconds: 30
+            timeoutSeconds: 10
+            failureThreshold: 4
+          # Shows that it isn't in Apple Home. It restarts nothing.
+          readinessProbe:
+            exec:
+              command: [/house, ready, /run/house/house.toml]
+            periodSeconds: 30
+            timeoutSeconds: 15
+            failureThreshold: 2
+          volumeMounts:
+            - name: settings
+              mountPath: /run/house
+              readOnly: true
+            - name: state
+              mountPath: /var/lib/house
+      volumes:
+        - name: secret
+          secret:
+            secretName: {{ .Values.secretName }}
+            defaultMode: 0400
+        - name: settings
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Mi
+        - name: state
+          persistentVolumeClaim:
+            claimName: {{ .Values.storage.existingClaim | default .Release.Name }}

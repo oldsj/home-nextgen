@@ -1,0 +1,50 @@
+# README.md explains these. Anything that isn't in here is refused, such as a number of replicas.
+
+# Yours, with its digest: registry.example/house@sha256:... Nobody publishes one yet.
+image: ""
+imagePullSecrets: []
+
+# An existing Secret in the same namespace. Its key `house.toml` holds the settings, and each file with a key
+# or a password that the settings name is another key of it.
+secretName: ""
+
+# The volume for the pairing with Apple Home. It stays when the release is deleted.
+storage:
+  existingClaim: "" # yours, instead of a new one
+  className: "" # the cluster's usual one
+  size: 100Mi
+  # ReadWriteOnce only if the storage can't do this one. README.md says what that costs.
+  accessMode: ReadWriteOncePod
+
+# Such as the one with which Multus adds the home network.
+podAnnotations: {}
+
+# No copy at all, for work on the volume or while the house runs elsewhere.
+stopped: false
+
+# What the pod may reach over the cluster's own network. Nothing may ever reach the pod.
+networkPolicy:
+  enabled: true
+  # Devices, bridges and the MQTT broker. `protocol` is TCP or UDP.
+  #   - { address: 192.0.2.10, port: 80, protocol: TCP }
+  devices: []
+  # Only [warnings] and [screen_time] need these two.
+  dns: false
+  https: false
+  # Whole egress rules, for anything else, such as a broker in the same cluster.
+  more: []
+
+resources:
+  requests:
+    cpu: 10m
+    memory: 32Mi
+  limits:
+    memory: 64Mi
+
+# Copies the Secret at the start, and nothing else.
+copyImage: docker.io/library/busybox:1.37.0-musl@sha256:ab3c17bffe320906cb217e1ef8d840a2c188a4a133b53216f6f10acb6360981d
+
+priorityClassName: ""
+nodeSelector: {}
+tolerations: []
+affinity: {}

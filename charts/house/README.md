@@ -1,0 +1,140 @@
+# The house in a Kubernetes cluster
+
+This chart runs one copy of the [service](../../docs/design.md), with its settings from a Secret of yours and its pairing with Apple Home on a small volume. It opens no port in the cluster: no Service, no Ingress.
+
+**Nobody publishes an image or this chart yet.** Build the image from the root of this repo with `docker build -t registry.example/house .` and push it to a registry of yours.
+
+It was tried in a throwaway cluster, with the made-up house and a network card that leads nowhere. Not yet with Multus, a real network or a real device.
+
+## What you need
+
+- Kubernetes 1.29 or newer, and storage of the kind that a CSI driver gives.
+- For Apple Home: [Multus](https://github.com/k8snetworkplumbingwg/multus-cni), and a network of it that puts a pod on your home network with a fixed address of its own.
+
+## 1. The settings
+
+Start from [the made-up house](../../examples/tide-cottage.toml). In a pod, some lines have to be like this:
+
+```toml
+listen = "127.0.0.1:7117"
+
+[homekit]
+listen = "192.0.2.7:7118"   # the pod's own address on the home network
+announce_on = "net1"        # and the name that Multus gives that interface
+state_file = "/var/lib/house/bridge.json"
+setup_code_file = "/var/lib/house/setup-code"
+# ... and the rest as in the example
+```
+
+- The pairing belongs in `/var/lib/house`. That is the volume, and the only place where the service can write.
+- Each key, token or password is a key of the same Secret, and the settings call it `/run/house/NAME`, such as `token_file = "/run/house/gull-bond-token"`.
+
+```sh
+kubectl create secret generic tide-cottage --from-file=house.toml --from-file=gull-bond-token
+```
+
+A Secret that something else makes, such as an operator for a password manager, is just as good. The chart only names it.
+
+## 2. The values
+
+[examples/cluster-values.yaml](../../examples/cluster-values.yaml) has them for the made-up house, and [values.yaml](values.yaml) explains each. Two are needed: `image` and `secretName`. A value that the chart doesn't know is refused.
+
+```sh
+helm install house charts/house -f my-values.yaml
+```
+
+## 3. Apple Home, once
+
+The rules run now, but the pod isn't "ready", because there is no bridge for Apple Home yet. So don't use `--wait` the first time. This makes the bridge and prints its setup code:
+
+```sh
+kubectl exec deploy/house -c house -- /house new-bridge /run/house/house.toml
+```
+
+Within ten seconds the service finds it. If you already have a bridge from another computer, stop the service there for good, and [put its files on the volume](#the-pairing-file) instead.
+
+## Changing the settings
+
+The pod copies the Secret when it starts, so afterwards: `kubectl rollout restart deploy/house`. The old copy stops before the new one starts, and with one mistake the new one doesn't start at all. So ask the one that still runs first. This changes nothing:
+
+```sh
+kubectl exec -i deploy/house -c house -- /house check /dev/stdin <house.toml
+```
+
+It knows only the key files that it started with, and calls a new one missing. It also can't speak for another version of the program. The check isn't part of the start: by then the old copy is gone, and the start itself refuses the same mistakes. It would even do harm, because it also says no when only Apple Home's files are wrong, and then the rules should still run.
+
+## Never two at once
+
+Two copies would both give orders to the same devices, and two with the same pairing break Apple Home. So there is one replica, no value for more, `Recreate`, and a volume that only one pod in the cluster can use (`ReadWriteOncePod`). What can still start two:
+
+- **Another copy that this one doesn't know of:** a second release, another cluster, or the program on a computer. Set `stopped: true` here before you start one.
+- **A computer that is cut off from the cluster but still runs.** Kubernetes waits. Whoever then deletes the pod with `--force`, or takes the volume away by force, has to be sure that this computer is off.
+- **`accessMode: ReadWriteOnce`,** for storage that can't do better. Then two pods on the same computer can share the volume. That happens for some seconds when somebody deletes the pod by hand, and for good when somebody scales the Deployment by hand. The second one stays out of Apple Home, but its rules run.
+
+## Is it well?
+
+Both probes run the program itself inside the pod (`house alive` and `house ready`), so they need no open port.
+
+- **Alive:** the API answers on the pod's own loopback address. When it doesn't for two minutes, Kubernetes restarts the service. A device, a Bond, a broker or Apple Home that is out of reach doesn't count.
+- **Ready:** the bridge for Apple Home listens too. Nothing is restarted when it doesn't. But the Deployment shows it as not available, which is what Argo CD and most monitoring look at.
+
+**When the home network isn't there:** if Multus can't attach it, the pod doesn't start, and the rules don't run either. If the pod did start without it, such as without the annotation or with another name or address, the rules run without Apple Home. The service looks for the network every ten seconds, but Multus only adds it to a new pod. A restart of the container doesn't help. So look at why, and then delete the pod.
+
+## Networks
+
+The network policy is on by default. Nothing gets in, and only what `networkPolicy` lists gets out. The pod has no other way to the devices until you list them.
+
+**It covers only the cluster's own network.** What goes over the interface from Multus passes no policy, in either direction. That interface is on your home network like any other device there: whoever is on it can reach the bridge's port, and the pod can reach everything on it. The service listens there for Apple Home, and for the questions that find the bridge, and nowhere else. To limit more, use the firewall or router of that network.
+
+An address on the same network as that interface is reached over it, and no longer over the cluster's network. So a device there needs no entry. With some networks, such as Cilium, an address never means a pod or a computer of the cluster itself. For those, write whole rules under `more`.
+
+## The keys
+
+The program refuses a key, a password or a pairing that others may read. Kubernetes makes the files of a Secret readable for the group, or else the service couldn't read them. So at the start a small container copies them into the pod's memory, as files that only the service's own user can read. The service itself never sees the Secret.
+
+The same goes for the volume. `fsGroupChangePolicy: OnRootMismatch` lets Kubernetes set it up only once. If something opens the files there anyway, the log says "other users may read it", and Apple Home is off until they are closed again: `chmod 600`, in the pod below.
+
+## The pairing file
+
+**Keep a copy of `bridge.json`.** Without it, the whole home has to be set up again. The volume stays when the release is deleted, but a disk can break. It is a secret, so keep the copy where your other secrets are.
+
+The service's image has no tools, so this takes another pod, and the service has to stop first: set `stopped: true`. Then:
+
+```yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: house-files
+spec:
+  automountServiceAccountToken: false
+  restartPolicy: Never
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 65532
+    runAsGroup: 65532
+    fsGroup: 65532
+    fsGroupChangePolicy: OnRootMismatch
+    seccompProfile: { type: RuntimeDefault }
+  containers:
+    - name: files
+      image: busybox:1.37.0-musl
+      command: [sleep, "3600"]
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities: { drop: [ALL] }
+      volumeMounts:
+        - { name: state, mountPath: /var/lib/house }
+  volumes:
+    - name: state
+      persistentVolumeClaim: { claimName: house } # the name of the release
+```
+
+```sh
+(umask 077; kubectl exec house-files -- cat /var/lib/house/bridge.json >bridge.json)              # a copy
+kubectl exec -i house-files -- sh -c 'umask 077; cat >/var/lib/house/bridge.json' <bridge.json   # put it back
+```
+
+`setup-code` goes the same way. An old copy brings back controllers that were removed since. Delete the pod before you start the service again.
+
+**To unpair everyone,** use the same pod with the service's own image, `args: [forget-controllers, /settings/house.toml]` instead of `command`, and the Secret mounted at `/settings`.

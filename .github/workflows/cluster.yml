@@ -1,0 +1,55 @@
+# The image and the chart, only when something in them changes. Nothing is published.
+name: Cluster
+
+on:
+  pull_request:
+    paths: &paths
+      - Dockerfile
+      - .dockerignore
+      - charts/**
+      - examples/**
+      - crates/**
+      - "**/Cargo.*"
+      - rust-toolchain.toml
+      - Makefile
+      - .github/workflows/cluster.yml
+  push:
+    branches: [main]
+    paths: *paths
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cluster-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  image:
+    strategy:
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: docker build -t house .
+      # The made-up house, with as little as the chart gives it, and a network that leads nowhere.
+      - run: |
+          docker run -d --name house --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
+            --memory 64m -v "$PWD/examples:/examples:ro" house run /examples/tide-cottage.toml
+          sleep 1
+          docker exec house /house alive /examples/tide-cottage.toml || { docker logs house; exit 1; }
+
+  chart:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      KUBECONFORM: docker run -i --rm ghcr.io/yannh/kubeconform:v0.8.0@sha256:faffaf43f95aa6425306e1ab8d6fcad72acb9049158f38e574c085ea1ec0f64e
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: make chart

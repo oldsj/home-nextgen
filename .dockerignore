@@ -1,0 +1,9 @@
+# Only what the program is built from. So nothing else, such as real settings, can get into a build.
+*
+!.cargo
+!crates
+!Cargo.toml
+!Cargo.lock
+!rust-toolchain.toml
+**/data
+**/*.local.toml
