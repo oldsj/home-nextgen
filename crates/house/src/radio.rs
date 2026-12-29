@@ -1,4 +1,4 @@
-//! Runs lights, plugs, door sensors and leak sensors on Zigbee and Z-Wave, through Zigbee2MQTT, Z-Wave
+//! Runs lights, plugs and sensors on Zigbee and Z-Wave, through Zigbee2MQTT, Z-Wave
 //! JS UI and an MQTT broker.
 //!
 //! One task has the connection to the broker and hears everything. What a sensor says goes to the hub
@@ -17,13 +17,14 @@ use std::time::Duration;
 
 use jiff::Timestamp;
 use rules::{Kind, Leak, State};
+use serde_json::{Map, Value};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep, sleep_until};
 
 use crate::hub::{Driver, Link, SendError, drive};
 use crate::log;
-use crate::settings::{self, Speech};
+use crate::settings::{self, Speech, Unit};
 use heard::{Heard, Said, Session, Trouble, Watts};
 use lamp::Lamp;
 use mqtt::{Client, Event, Message, Problem};
@@ -141,6 +142,7 @@ pub(crate) async fn run(
             kind,
             dimmable,
             measured: device.measured,
+            unit: device.unit,
             speech,
             topic: topics.state.clone(),
             status_topic: topics.status.clone(),
@@ -398,6 +400,7 @@ struct Thing {
     dimmable: bool,
     /// Its watts matter to a rule.
     measured: bool,
+    unit: Option<Unit>,
     speech: Speech,
     topic: String,
     status_topic: Option<String>,
@@ -409,6 +412,37 @@ struct Thing {
     told_old_water: bool,
     /// The time of the last "wet" that the hub heard of. A program that remembers it sends it again.
     told_water: Option<Timestamp>,
+}
+
+struct Thermometer {
+    unit: Unit,
+    previous: Option<i16>,
+}
+
+impl Thermometer {
+    fn read(&self, message: &Map<String, Value>, value: &Value) -> Option<State> {
+        // A unit on the value has to agree. Zigbee's temperature_unit can be for the display alone.
+        if let Some(unit) = message.get("unit") {
+            match (self.unit, unit.as_str()?) {
+                (Unit::Celsius, "°C" | "C" | "celsius")
+                | (Unit::Fahrenheit, "°F" | "F" | "fahrenheit") => {}
+                _ => return None,
+            }
+        }
+        let degrees = value.as_f64()?;
+        let f = match self.unit {
+            Unit::Celsius => degrees * 9.0 / 5.0 + 32.0,
+            Unit::Fahrenheit => degrees,
+        };
+        if !(-60.0..=160.0).contains(&f) {
+            return None;
+        }
+        // A little either side of the halfway mark, keep the last whole degree.
+        let keep = self
+            .previous
+            .filter(|old| (f - f64::from(*old)).abs() < 0.75);
+        Some(State::Temperature(Some(keep.unwrap_or(f.round() as i16))))
+    }
 }
 
 impl Thing {
@@ -436,7 +470,11 @@ impl Thing {
             Speech::ZWave => zwave::read,
         };
         let payload = message.payload.as_deref();
-        let said = payload.and_then(|it| read(self.kind, self.dimmable, it));
+        let thermometer = self.unit.map(|unit| Thermometer {
+            unit,
+            previous: self.link.temperature(),
+        });
+        let said = payload.and_then(|it| read(self.kind, self.dimmable, it, thermometer));
         let sensor = said.as_ref().and_then(|said| said.sensor);
         let wet = sensor == Some(State::Leak(Leak::Wet));
         let heard = said.as_ref().and_then(|said| said.heard);

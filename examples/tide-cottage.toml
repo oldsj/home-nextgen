@@ -30,8 +30,8 @@ time_zone = "Atlantic/Azores"
 #
 # A light can dim, unless it has `dimmable = false`. Then Apple Home shows no brightness.
 #
-# A device that says nothing for `silent_after_minutes` is unknown. A door, a lock and a leak sensor
-# have to say how long that is. For the others it is 5.
+# A device that says nothing for `silent_after_minutes` is unknown. A door, lock, leak sensor or
+# thermometer has to say how long that is. For the others it is 5.
 
 [[devices]]
 name = "gull-fan"
@@ -114,6 +114,29 @@ homekit_id = 10
 # When it has said nothing for this long, that is a warning too: its battery may be empty.
 silent_after_minutes = 60
 
+# Thermometers are read only and aren't in Apple Home yet. Silence sends no warning.
+# Try POST /pretend/den-air with {"fahrenheit": 80}. Only a radio needs a unit.
+[[devices]]
+name = "den-air"
+label = "Temperature"
+room = "Den"
+kind = "temperature"
+silent_after_minutes = 30
+# For the temperature property on Zigbee2MQTT, check the unit under Exposes.
+# zigbee = "den-air"
+# unit = "celsius"
+
+[[devices]]
+name = "kitchen-air"
+label = "Temperature"
+room = "Kitchen"
+kind = "temperature"
+silent_after_minutes = 30
+# In Z-Wave JS UI give Multilevel Sensor's Air temperature the topic air.
+# Set the unit here to match that value, either "fahrenheit" or "celsius".
+# zwave = "kitchen-air/air"
+# unit = "fahrenheit"
+
 # --- Fans on a Bond, over its Local API. Without this, a fan or a light is a pretend one.
 #
 # The Bond app shows the token. It goes into a file of its own that only you can read (chmod 600),
@@ -133,7 +156,7 @@ silent_after_minutes = 60
 # fan = "gull-fan"
 # light = "jellyfish-lamp"
 
-# --- Lights, plugs, door sensors and leak sensors on Zigbee or Z-Wave, through Zigbee2MQTT or Z-Wave JS
+# --- Lights, plugs and sensors on Zigbee or Z-Wave, through Zigbee2MQTT or Z-Wave JS
 # UI and their MQTT broker. Without this they are pretend ones.
 #
 # Each device says in its own entry what it is called there, and a light also whether it is `dimmable`:
@@ -272,6 +295,7 @@ name = "homekit"
 may = ["read", "control", "lock"]
 
 # Each key needs `devices = "all"` or a list such as `devices = ["gull-fan", "jellyfish-lamp"]`.
+# "all" includes den-air and kitchen-air. Include them too on lists for the Den and Kitchen.
 # Give the agent its own key by filling in the hash below. It can lock the door but never unlock it.
 [[callers]]
 name = "agent"

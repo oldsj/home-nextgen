@@ -32,6 +32,8 @@ pub enum Pretend {
     Bolt(BoltMove),
     /// Water comes, or goes.
     Leak(LeakMove),
+    /// What a thermometer says, in whole degrees.
+    Fahrenheit(i16),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -60,11 +62,12 @@ impl Pretend {
         match self {
             Self::Connected(_) | Self::Silent(_) => true,
             Self::FailsPercent(percent) => {
-                percent <= 100 && !matches!(kind, Kind::Door | Kind::Leak)
+                percent <= 100 && !matches!(kind, Kind::Door | Kind::Leak | Kind::Temperature)
             }
             Self::Jams(_) | Self::Bolt(_) => kind == Kind::Lock,
             Self::Door(_) => kind == Kind::Door,
             Self::Leak(_) => kind == Kind::Leak,
+            Self::Fahrenheit(_) => kind == Kind::Temperature,
         }
     }
 }
@@ -124,6 +127,7 @@ impl Thing {
                 Kind::Plug => State::Plug(Some(false)),
                 Kind::Door => State::Door(Door::Closed),
                 Kind::Leak => State::Leak(Leak::Dry),
+                Kind::Temperature => State::Temperature(Some(69)),
                 Kind::Lock => State::Lock(Bolt::Locked),
             },
             connected: true,
@@ -166,6 +170,9 @@ impl Thing {
             Pretend::Door(DoorMove::Closed) => self.state = State::Door(Door::Closed),
             Pretend::Leak(LeakMove::Wet) => self.state = State::Leak(Leak::Wet),
             Pretend::Leak(LeakMove::Dry) => self.state = State::Leak(Leak::Dry),
+            Pretend::Fahrenheit(f) => {
+                self.state = State::Temperature((-60..=160).contains(&f).then_some(f));
+            }
             Pretend::Bolt(BoltMove::Locked) => self.state = State::Lock(Bolt::Locked),
             Pretend::Bolt(BoltMove::Unlocked) => self.state = State::Lock(Bolt::Unlocked),
         }

@@ -731,11 +731,87 @@ fn a_message_counts_from_when_the_device_was_heard() {
     assert_eq!(ahead.at(), None);
 }
 
+#[tokio::test]
+async fn thermometers_use_their_own_units_and_only_send_changes_of_a_whole_degree() {
+    let radio = PretendRadio::start(0, "sea", "made-up").await;
+    let devices = r#"
+        { name = "den-air", kind = "temperature", silent_after_minutes = 5, zigbee = "den-air", unit = "celsius" },
+        { name = "kitchen-air", kind = "temperature", silent_after_minutes = 5, zwave = "kitchen-air/air", unit = "fahrenheit" },
+    "#;
+    radio.add_wave("kitchen-air/air", json!(69));
+    let program = r#"zwave = { prefix = "zwave", name = "sea" }"#;
+    let house = House::start(radio, devices, program);
+    let topic = String::from("zwave/kitchen-air/air");
+    until(|| house.radio.topics().contains(&topic)).await;
+    let mut stream = house.front.stream().unwrap();
+    let known = |f| State::Temperature(Some(f));
+    let say = |value| house.radio.wave("kitchen-air/air", value);
+    for f in [69.0, 69.6, 69.4, 69.75, 69.4, 69.6, 69.25, -60.0] {
+        say(json!(f));
+    }
+    until(|| house.state("kitchen-air") == known(-60)).await;
+    for f in [69, 70, 69, -60] {
+        assert_eq!(stream.changes.try_recv().unwrap().state, known(f));
+    }
+    assert!(stream.changes.is_empty());
+    for odd in [json!(-60.1), json!(160.1), json!("70"), Value::Null] {
+        say(odd);
+        until(|| house.state("kitchen-air").is_unknown()).await;
+        say(json!(160));
+        until(|| house.state("kitchen-air") == known(160)).await;
+    }
+    for (c, unit, expected) in [
+        (20.5, "°C", Some(69)),
+        (20.5, "°F", None),
+        (20.0, "°C", Some(68)),
+        (72.0, "°C", None),
+    ] {
+        let message = json!({"last_seen": millis(), "temperature": c, "unit": unit});
+        house
+            .radio
+            .send("zigbee2mqtt/den-air", &message.to_string());
+        until(|| house.state("den-air") == State::Temperature(expected)).await;
+    }
+    // One about the battery alone leaves the temperature as it was.
+    let den = |message: Value| {
+        house
+            .radio
+            .send("zigbee2mqtt/den-air", &message.to_string());
+    };
+    den(json!({"last_seen": millis(), "temperature": 20.0}));
+    until(|| house.state("den-air") == known(68)).await;
+    den(json!({"last_seen": millis(), "battery": 90}));
+    say(json!(70));
+    until(|| house.state("kitchen-air") == known(70)).await;
+    assert_eq!(house.state("den-air"), known(68));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_quiet_thermometer_forgets_the_last_degree_without_a_warning() {
+    let settings = r#"
+        listen = "127.0.0.1:0"
+        devices = [{ name = "den-air", kind = "temperature", silent_after_minutes = 1 }]
+        callers = []
+    "#;
+    let (hub, drivers) = Hub::new(Settings::parse(settings).unwrap());
+    let warnings = hub.warn();
+    let link = &drivers[0].link;
+    for _ in 0..2 {
+        link.report(State::Temperature(Some(69)));
+        tokio::time::advance(Duration::from_secs(40)).await;
+        assert_eq!(link.temperature(), Some(69));
+    }
+    tokio::time::advance(Duration::from_secs(21)).await;
+    hub.tick(None);
+    assert_eq!(link.temperature(), None);
+    assert!(warnings.take().is_empty());
+}
+
 #[test]
 fn odd_watts_are_unknown_and_say_nothing_against_the_plug() {
     let read = |kind, power: &str| {
         let message = format!(r#"{{"state":"ON","last_seen":1000{power}}}"#);
-        let said = zigbee::read(kind, false, message.as_bytes()).unwrap();
+        let said = zigbee::read(kind, false, message.as_bytes(), None).unwrap();
         assert_eq!(said.on, Some(true));
         said.watts
     };
@@ -759,7 +835,7 @@ fn odd_watts_are_unknown_and_say_nothing_against_the_plug() {
 fn a_sensor_on_z_wave_says_it_in_numbers() {
     let read = |kind, value: Value| {
         let message = json!({ "time": 1, "value": value }).to_string();
-        zwave::read(kind, false, message.as_bytes()).and_then(|said| said.sensor)
+        zwave::read(kind, false, message.as_bytes(), None).and_then(|said| said.sensor)
     };
     for value in [json!(22), json!(5632), json!(5633), json!(true)] {
         assert_eq!(read(Kind::Door, value), Some(State::Door(Door::Open)));
@@ -785,7 +861,7 @@ fn a_sensor_on_z_wave_says_it_in_numbers() {
 fn every_way_to_say_when_is_understood_and_a_brightness_survives_the_way() {
     let seen = |text: &str| {
         let message = format!(r#"{{"state":"ON","last_seen":{text}}}"#);
-        let said = zigbee::read(Kind::Plug, false, message.as_bytes()).unwrap();
+        let said = zigbee::read(Kind::Plug, false, message.as_bytes(), None).unwrap();
         said.heard.map(Timestamp::as_millisecond)
     };
     let moment = 1_551_454_365_000;
@@ -797,7 +873,7 @@ fn every_way_to_say_when_is_understood_and_a_brightness_survives_the_way() {
     for percent in 1..=100 {
         let level = Level::new(percent);
         let order: Value = serde_json::from_str(&zigbee::order(Some(true), level)).unwrap();
-        let said = zigbee::read(Kind::Light, true, order.to_string().as_bytes());
+        let said = zigbee::read(Kind::Light, true, order.to_string().as_bytes(), None);
         assert_eq!(said.unwrap().brightness, level);
     }
 }

@@ -8,6 +8,9 @@
 //! | `PATCH /devices/{name}` | `{"state": {"on": true, "speed": 40}}` or `{"state": "locked"}` | 204 when the device has done it |
 //! | `POST /pretend/{name}` | `{"door": "open"}`, `{"jams": true}`: see [`crate::pretend`] | 204 |
 //!
+//! A `temperature` is read only. Its state is `{"fahrenheit": 69}` in whole degrees or `"unknown"`.
+//! Set a pretend thermometer with `POST /pretend/{name}` and `{"fahrenheit": 80}`.
+//!
 //! In a JSON error, `error` is a sentence for people and `code` stays the same for programs.
 //!
 //! | HTTP status | Codes |
@@ -347,6 +350,7 @@ fn view(device: &Device) -> Value {
             }),
         ),
         State::Plug(on) => ("plug", on.map(|on| json!({ "on": on }))),
+        State::Temperature(degrees) => ("temperature", degrees.map(|f| json!({ "fahrenheit": f }))),
         State::Door(door) => (
             "door",
             match door {
@@ -461,7 +465,7 @@ fn command(kind: Kind, body: &[u8]) -> Option<Command> {
             LockChange::Locked => Turn::Lock,
             LockChange::Unlocked => Turn::Unlock,
         }),
-        Kind::Door | Kind::Leak => return None,
+        Kind::Door | Kind::Leak | Kind::Temperature => return None,
     })
 }
 

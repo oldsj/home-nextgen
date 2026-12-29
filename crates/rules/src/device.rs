@@ -11,6 +11,8 @@ pub enum Kind {
     Door,
     /// A sensor that says whether there is water where it shouldn't be.
     Leak,
+    /// A thermometer. It can't be controlled.
+    Temperature,
     Lock,
 }
 
@@ -63,6 +65,8 @@ pub enum State {
     Plug(Option<bool>),
     Door(Door),
     Leak(Leak),
+    /// Whole degrees Fahrenheit.
+    Temperature(Option<i16>),
     Lock(Bolt),
 }
 
@@ -75,6 +79,7 @@ impl State {
             Kind::Plug => Self::Plug(None),
             Kind::Door => Self::Door(Door::Unknown),
             Kind::Leak => Self::Leak(Leak::Unknown),
+            Kind::Temperature => Self::Temperature(None),
             Kind::Lock => Self::Lock(Bolt::Unknown),
         }
     }
@@ -87,6 +92,7 @@ impl State {
             Self::Plug(_) => Kind::Plug,
             Self::Door(_) => Kind::Door,
             Self::Leak(_) => Kind::Leak,
+            Self::Temperature(_) => Kind::Temperature,
             Self::Lock(_) => Kind::Lock,
         }
     }
@@ -98,7 +104,7 @@ impl State {
             Self::Fan(fan) => fan.map(|fan| fan.on),
             Self::Light(light) => light.map(|light| light.on),
             Self::Plug(on) => on,
-            Self::Door(_) | Self::Leak(_) | Self::Lock(_) => None,
+            Self::Door(_) | Self::Leak(_) | Self::Temperature(_) | Self::Lock(_) => None,
         }
     }
 
@@ -138,7 +144,7 @@ impl Setting {
                 brightness: None,
             }),
             Kind::Plug => Some(Self::Plug { on }),
-            Kind::Door | Kind::Leak | Kind::Lock => None,
+            Kind::Door | Kind::Leak | Kind::Temperature | Kind::Lock => None,
         }
     }
 

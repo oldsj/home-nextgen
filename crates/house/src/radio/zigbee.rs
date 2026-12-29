@@ -7,8 +7,8 @@ use jiff::Timestamp;
 use rules::{Door, Kind, Leak, Level, State};
 use serde_json::{Map, Value, json};
 
-use super::Topics;
 use super::heard::{Said, Watts};
+use super::{Thermometer, Topics};
 use crate::settings::MAX_WATTS;
 
 /// A light's brightest.
@@ -80,7 +80,12 @@ fn to_level(raw: u16) -> Option<Level> {
 }
 
 /// Reads a message about a device of this kind. `None`: it makes no sense.
-pub(super) fn read(kind: Kind, dimmable: bool, payload: &[u8]) -> Option<Said> {
+pub(super) fn read(
+    kind: Kind,
+    dimmable: bool,
+    payload: &[u8],
+    thermometer: Option<Thermometer>,
+) -> Option<Said> {
     let message: Map<String, Value> = serde_json::from_slice(payload).ok()?;
     let mut said = Said {
         heard: message.get("last_seen").and_then(time),
@@ -106,6 +111,11 @@ pub(super) fn read(kind: Kind, dimmable: bool, payload: &[u8]) -> Option<Said> {
             let wet = part(&message, "water_leak", Value::as_bool)?;
             let leak = |wet| if wet { Leak::Wet } else { Leak::Dry };
             said.sensor = wet.map(leak).map(State::Leak);
+        }
+        Kind::Temperature => {
+            let thermometer = thermometer?;
+            let read = |value: &Value| thermometer.read(&message, value);
+            said.sensor = part(&message, "temperature", read)?;
         }
         Kind::Fan | Kind::Lock => return None,
     }

@@ -160,6 +160,7 @@ pub(crate) enum Speech {
 pub(crate) struct OnRadio {
     pub name: Arc<str>,
     pub speech: Speech,
+    pub unit: Option<Unit>,
     /// What Zigbee2MQTT calls it. On Z-Wave the name of the device and of its value, such as
     /// `lantern-fish/level`.
     pub topic: String,
@@ -167,6 +168,14 @@ pub(crate) struct OnRadio {
     pub max_age: Duration,
     /// Its watts matter to a rule.
     pub measured: bool,
+}
+
+/// The unit in a thermometer's radio messages.
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Unit {
+    Celsius,
+    Fahrenheit,
 }
 
 impl Apple {
@@ -187,7 +196,7 @@ pub(crate) struct DeviceSettings {
 }
 
 pub(crate) enum Role {
-    /// A fan, a light, a plug or a leak sensor.
+    /// A fan, light, plug, leak sensor or thermometer.
     Ordinary {
         kind: Kind,
         max_age: Duration,
@@ -298,6 +307,7 @@ struct DeviceEntry {
     has_meter: bool,
     zigbee: Option<String>,
     zwave: Option<String>,
+    unit: Option<Unit>,
 }
 
 #[derive(Deserialize)]
@@ -329,6 +339,7 @@ enum KindEntry {
     Plug,
     Door,
     Leak,
+    Temperature,
     Lock,
 }
 
@@ -340,6 +351,7 @@ impl From<KindEntry> for Kind {
             KindEntry::Plug => Self::Plug,
             KindEntry::Door => Self::Door,
             KindEntry::Leak => Self::Leak,
+            KindEntry::Temperature => Self::Temperature,
             KindEntry::Lock => Self::Lock,
         }
     }
@@ -634,6 +646,23 @@ impl File {
                 ));
             }
         }
+        if entry.kind == KindEntry::Temperature && entry.homekit_id.is_some() {
+            return bad(format!(
+                "{name}: thermometers aren't in Apple Home yet. Remove `homekit_id`"
+            ));
+        }
+        let thermometer = entry.kind == KindEntry::Temperature
+            && (entry.zigbee.is_some() || entry.zwave.is_some());
+        if thermometer && entry.unit.is_none() {
+            return bad(format!(
+                "{name}: set `unit` to \"celsius\" or \"fahrenheit\" to match the radio"
+            ));
+        }
+        if !thermometer && entry.unit.is_some() {
+            return bad(format!(
+                "{name}: only a thermometer on a radio takes `unit`"
+            ));
+        }
         let max_age = match entry.silent_after_minutes {
             Some(minutes) => Some(minutes_between(name, minutes, 1, 24 * 60)?),
             None => None,
@@ -645,6 +674,12 @@ impl File {
             (KindEntry::Door, None, Some(max_age)) => Role::Door { max_age },
             // No usual value: some speak every few minutes and some once a day.
             (KindEntry::Leak, None, max_age @ Some(_)) => ordinary(Kind::Leak, max_age),
+            (KindEntry::Temperature, None, Some(age)) => ordinary(Kind::Temperature, Some(age)),
+            (KindEntry::Temperature, None, None) => {
+                return bad(format!(
+                    "{name}: a thermometer needs `silent_after_minutes`"
+                ));
+            }
             (KindEntry::Lock, Some(door), Some(max_age)) => {
                 let sensor = self.find(door, KindEntry::Door, name)?;
                 let door_max_age = sensor.silent_after_minutes.map_or(Duration::ZERO, minutes);
@@ -810,7 +845,7 @@ impl File {
                 (Role::Door { max_age }, _) => *max_age,
                 _ => {
                     return bad(format!(
-                        "{name}: only lights, plugs, doors and leak sensors on a radio"
+                        "{name}: only lights, plugs, doors, leak sensors and thermometers on a radio"
                     ));
                 }
             };
@@ -844,6 +879,7 @@ impl File {
             on_radio.push(OnRadio {
                 name: device.name.clone(),
                 speech,
+                unit: entry.unit,
                 topic: topic.clone(),
                 max_age,
                 measured: self.heats_again.iter().any(|rule| rule.plug == *name),
@@ -916,7 +952,7 @@ impl File {
         // docs/homekit.md says what the others still need.
         let ready = |kind| match kind {
             Kind::Fan | Kind::Light => true,
-            Kind::Plug | Kind::Door | Kind::Leak | Kind::Lock => false,
+            Kind::Plug | Kind::Door | Kind::Leak | Kind::Temperature | Kind::Lock => false,
         };
         let not_ready = shown.iter().find(|shown| !ready(shown.kind));
         entry.check_reach(not_ready.map(|shown| &*shown.name))?;
