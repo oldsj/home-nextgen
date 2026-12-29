@@ -10,6 +10,7 @@ use std::fs::{self, DirBuilder};
 use std::io::{ErrorKind, Write as _};
 use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -23,7 +24,7 @@ use tokio::time::{Instant, sleep, timeout};
 
 use crate::hub::{Changes, Device, Front, Hub, SendError};
 use crate::settings::Apple;
-use crate::{announcer, log};
+use crate::{announcer, log, probe};
 
 /// A bolt takes longer to move than Apple Home likes to wait. When nothing was wrong for this long,
 /// the order counts as accepted, and what came of it follows as a change.
@@ -32,6 +33,11 @@ const ACCEPTED_AFTER: Duration = Duration::from_secs(1);
 const TRY_AGAIN: Duration = Duration::from_secs(10);
 /// The same reason, in the log.
 const SAY_AGAIN: Duration = Duration::from_secs(60 * 60);
+/// How often it looks whether Apple Home can reach it.
+const LOOK: Duration = Duration::from_secs(60);
+/// Somebody hears of it when Apple Home couldn't for this long. A restart of the service takes seconds,
+/// and one of the computer or the router a few minutes.
+const TOO_LONG: Duration = Duration::from_secs(10 * 60);
 
 type Error = Box<dyn std::error::Error>;
 
@@ -109,9 +115,54 @@ fn read_code(path: &Path) -> Result<SetupCode, Error> {
 /// When it can't start, it says why, now and every hour, and tries again. A network that isn't up
 /// yet, or a missing file, must not stop the rules.
 pub async fn serve(apple: Apple, hub: &Hub) -> Infallible {
+    let started = AtomicBool::new(false);
+    tokio::select! {
+        never = keep_showing(&apple, hub, &started) => never,
+        never = keep_looking(&apple, hub, &started) => never,
+    }
+}
+
+/// Whether Apple Home can reach the bridge, for a warning. `started` alone wouldn't do: the bridge goes on
+/// when its address goes away. And the address alone wouldn't either: another program can listen there.
+async fn keep_looking(apple: &Apple, hub: &Hub, started: &AtomicBool) -> Infallible {
+    let mut absence = Absence::default();
+    loop {
+        let is_there = started.load(Ordering::Relaxed) && probe::is_open_here(apple.listen).await;
+        absence.look(hub, is_there);
+        sleep(LOOK).await;
+    }
+}
+
+/// How long Apple Home hasn't been able to reach the house.
+#[derive(Default)]
+pub(crate) struct Absence {
+    since: Option<Instant>,
+    told: bool,
+}
+
+impl Absence {
+    pub fn look(&mut self, hub: &Hub, is_there: bool) {
+        if is_there {
+            self.since = None;
+            if std::mem::take(&mut self.told) {
+                log(format_args!("homekit: the alert is over"));
+                hub.no_apple_home(true);
+            }
+        } else if self.since.get_or_insert_with(Instant::now).elapsed() >= TOO_LONG && !self.told {
+            self.told = true;
+            log(format_args!(
+                "ALERT homekit: Apple Home can't reach the house, for {} minutes now",
+                TOO_LONG.as_secs() / 60
+            ));
+            hub.no_apple_home(false);
+        }
+    }
+}
+
+async fn keep_showing(apple: &Apple, hub: &Hub, started: &AtomicBool) -> Infallible {
     let mut said: Option<(String, Instant)> = None;
     loop {
-        let Err(error) = show(&apple, hub).await;
+        let Err(error) = show(apple, hub, started).await;
         let error = error.to_string();
         let known = said
             .as_ref()
@@ -126,7 +177,7 @@ pub async fn serve(apple: Apple, hub: &Hub) -> Infallible {
 
 /// It never returns, unless it can't start: a file is missing or wrong, or the address is taken or
 /// isn't on the network in the settings.
-async fn show(apple: &Apple, hub: &Hub) -> Result<Infallible, Error> {
+async fn show(apple: &Apple, hub: &Hub, started: &AtomicBool) -> Result<Infallible, Error> {
     if apple.announce_on.is_none() && !apple.listen.ip().is_loopback() {
         return Err("only an address of this computer".into());
     }
@@ -139,6 +190,7 @@ async fn show(apple: &Apple, hub: &Hub) -> Result<Infallible, Error> {
 
     let mut changes = house.front.changes();
     let bridge = Bridge::start(config, &accessories, Arc::clone(&house)).await?;
+    started.store(true, Ordering::Relaxed);
     log(format_args!("homekit: listening on {}", bridge.address()));
     if let Some(network) = &apple.announce_on {
         log(format_args!("homekit: everyone on {network} can see it"));

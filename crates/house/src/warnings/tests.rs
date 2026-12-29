@@ -10,6 +10,7 @@ use rules::{Bolt, Command, Door, Fan, Leak, Level, State, Turn};
 use tokio::time::{advance, timeout};
 
 use super::*;
+use crate::apple::Absence;
 use crate::hub::{Driver, Job, drive};
 use crate::pretend::{LeakMove, Pretend};
 use crate::{Front, Settings};
@@ -142,6 +143,30 @@ async fn a_leak_sensor_that_says_nothing_is_told_once() {
     assert_eq!(house.told(), [""; 0]);
     house.wait(MINUTE).await;
     assert_eq!(house.told(), ["QuietSensor kelp-sink"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn apple_home_that_stays_away_is_told_once_and_a_restart_isnt() {
+    let house = House::new();
+    let mut absence = Absence::default();
+    // Whether it is there, for how many minutes, and what is told by then.
+    for (is_there, minutes, told) in [
+        (false, 10, None),
+        (true, 1, None),
+        (false, 10, None),
+        (false, 1, Some("NoAppleHome apple-home")),
+        (false, 60, None),
+        (true, 1, Some("NoAppleHome apple-home over")),
+        (true, 60, None),
+        (false, 10, None),
+        (false, 1, Some("NoAppleHome apple-home")),
+    ] {
+        for _ in 0..minutes {
+            absence.look(&house.hub, is_there);
+            advance(MINUTE).await;
+        }
+        assert_eq!(house.told(), Vec::from_iter(told));
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -337,6 +362,7 @@ async fn nothing_tells_who_is_home() {
         What::Lock,
         What::QuietSensor,
         What::StillOn,
+        What::NoAppleHome,
         What::ScreenTime,
     ];
     let texts = all.map(|it| it.text("sea-bolt"));
@@ -344,6 +370,7 @@ async fn nothing_tells_who_is_home() {
     assert_eq!(lock, "Sea bolt needs a look.");
     for text in &texts {
         assert!(text.len() < 80, "{text}");
+        let text = text.replace("Apple Home", "");
         for word in [
             "lock", "open", "close", "home", "away", "door", "tv", "watch",
         ] {

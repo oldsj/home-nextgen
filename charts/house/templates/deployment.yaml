@@ -23,9 +23,6 @@ spec:
     spec:
       automountServiceAccountToken: false
       enableServiceLinks: false
-      # The first process of a container doesn't hear SIGTERM unless it asks for it, and this one doesn't. So
-      # each stop would take the whole time below, and then end the hard way.
-      shareProcessNamespace: true
       terminationGracePeriodSeconds: 10
       securityContext:
         runAsNonRoot: true

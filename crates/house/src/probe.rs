@@ -56,7 +56,7 @@ pub async fn ready(settings: &Settings) -> Result<(), String> {
 
 /// When this computer hasn't got the address, another one may answer there, such as an old copy of the
 /// service. To an address of its own, a computer speaks from that same address.
-async fn is_open_here(address: SocketAddr) -> bool {
+pub(crate) async fn is_open_here(address: SocketAddr) -> bool {
     let stream = timeout(ANSWERS_WITHIN, TcpStream::connect(address)).await;
     matches!(stream, Ok(Ok(stream)) if stream.local_addr().is_ok_and(|own| own.ip() == address.ip()))
 }

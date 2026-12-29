@@ -76,7 +76,7 @@ Two copies would both give orders to the same devices, and two with the same pai
 Both probes run the program itself inside the pod (`house alive` and `house ready`), so they need no open port.
 
 - **Alive:** the API answers on the pod's own loopback address. When it doesn't for two minutes, Kubernetes restarts the service. A device, a Bond, a broker or Apple Home that is out of reach doesn't count.
-- **Ready:** the bridge for Apple Home listens too. Nothing is restarted when it doesn't. But the Deployment shows it as not available, which is what Argo CD and most monitoring look at.
+- **Ready:** the bridge for Apple Home listens too. Nothing is restarted when it doesn't. But the Deployment shows it as not available, which is what Argo CD and most monitoring look at. After ten minutes, the service itself sends a [warning](../../docs/design.md#warnings-on-a-phone), if the settings have a phone for it.
 
 **When the home network isn't there:** if Multus can't attach it, the pod doesn't start, and the rules don't run either. If the pod did start without it, such as without the annotation or with another name or address, the rules run without Apple Home. The service looks for the network every ten seconds, but Multus only adds it to a new pod. A restart of the container doesn't help. So look at why, and then delete the pod.
 

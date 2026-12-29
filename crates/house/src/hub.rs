@@ -503,6 +503,13 @@ impl Hub {
         unread
     }
 
+    /// Apple Home hasn't been able to reach the house for too long, or that is over.
+    pub(crate) fn no_apple_home(&self, over: bool) {
+        let core = self.core();
+        core.warnings
+            .tell(Warning::NoAppleHome, &"apple-home".into(), over);
+    }
+
     /// Whether the rules still run.
     pub(crate) fn is_ticking(&self) -> bool {
         let ticked = self.core().ticked;

@@ -19,7 +19,7 @@ In the end a home should need no other home automation system beside this one. T
 3. **Something that already runs** by itself.
 4. **A small piece here.** That is for lights, fans, plugs, sensors, the lock and their rules, and for telling another service whether a TV is on.
 
-Cameras, thermostats, cars, solar panels and calendars should end at one of the first three. Screens are a project of their own, which uses the API.
+Cameras, thermostats, cars, solar panels and calendars should end at one of the first three.
 
 ## The parts
 
@@ -39,6 +39,8 @@ A device is a pretend one unless the settings say that it is on a Bond, on Zigbe
 Apple Home's own files are the exception. When one of them is missing or wrong, the check says no, but the house does start, with its rules and without Apple Home, and tries again every ten seconds.
 
 **In a Kubernetes cluster,** a container and a Helm chart run it: [charts/house](../charts/house/README.md) says how, and what it can't promise. Whoever looks after the service can ask it two things from the same computer, without a key. `house alive SETTINGS` says whether it answers, and `house ready SETTINGS` also whether it is open for Apple Home. No device counts for either.
+
+**SIGTERM or Ctrl-C ends the service at once,** with exit code 0. It waits for nothing: an order that a device already has goes on there, and whoever waits for the answer gets none. The pairing file is always a whole one. After the next start nothing is known at first, as after any other.
 
 ## Fans on a Bond
 
@@ -227,7 +229,7 @@ Five details:
 
 ## Warnings on a phone
 
-Five things need a person, wherever they are. Each is one short text, sent through a message service that the settings name, such as an ntfy server.
+Six things need a person, wherever they are. Each is one short text, sent through a message service that the settings name, such as an ntfy server.
 
 | What | When | The text |
 |---|---|---|
@@ -235,11 +237,14 @@ Five things need a person, wherever they are. Each is one short text, sent throu
 | The lock | The bolt jammed, auto-lock gave up, a person's order to lock failed, or the door [wasn't known to be locked for too long](#the-rules) | "Barnacle bolt needs a look." |
 | A quiet leak sensor | It has said nothing for as long as the settings allow. With an empty battery it wouldn't warn either | "Kelp sink went quiet. It wouldn't notice water now." |
 | An "off" at a set time | It gave up on a fan, a light or a plug. Or nobody was there at that time, and a plug that a rule turns on is still on. The same text comes when a plug that heats again didn't turn off | "Gull fan may still be on. A rule couldn't turn it off." |
+| Apple Home | It is in the settings, and hasn't been able to reach the house for ten minutes, such as when the network interface or a file is missing | "Apple Home can't reach the house." |
 | Screen time | [The app](#telling-a-screen-time-app-about-a-tv) hasn't taken the state of a TV for ten minutes | "Screen time may be wrong. The app doesn't hear from the house." |
 
 **No text says who is home.** So there is none about a door, none that says whether it is locked, and none when something is over, because then somebody was there. When a warning comes can still say a little: a bolt that jams was moving, and with the one about screen time, some TV went on or off, went silent or was heard again. It doesn't say which.
 
-**A text stays until it is delivered.** After trouble it tries again every 30 seconds, the most urgent first. One about the lock, a quiet sensor or screen time is dropped when that is over before it went out. After it was delivered, the same text about the same device waits for ten minutes, later and not never. So a sensor that changes all the time gives a text every ten minutes at most, and it never holds up or pushes out one about something else. When the service takes a text but its answer gets lost, the text comes again. A restart forgets what was waiting: a wet sensor and a jam are noticed again, something that a rule couldn't turn off isn't, apart from a plug that a rule turns on. It also gives a quiet leak sensor its whole time again, as does a jump of the clock.
+**A text stays until it is delivered.** After trouble it tries again every 30 seconds, the most urgent first. One about the lock, a quiet sensor, Apple Home or screen time is dropped when that is over before it went out. After it was delivered, the same text about the same device waits for ten minutes, later and not never. So a sensor that changes all the time gives a text every ten minutes at most, and it never holds up or pushes out one about something else. When the service takes a text but its answer gets lost, the text comes again. A restart forgets what was waiting: a wet sensor and a jam are noticed again, something that a rule couldn't turn off isn't, apart from a plug that a rule turns on. It also gives a quiet leak sensor its whole time again, as does a jump of the clock.
+
+**The one about Apple Home** means the same as `house ready`, and that the bridge itself has started. The service looks once a minute. Ten minutes, because a restart of the service takes seconds, and one of the computer or the router a few minutes. After a start the time begins again. A service that starts again and again never gets that far, but then "still here" stops. It comes once, until Apple Home was there again. It can't know whether a phone really finds the bridge, only that the bridge is open on its address.
 
 **The lock's text comes each time that something begins,** even when something else is still wrong with it, and for each of a person's orders to lock that fails. While the door goes on not being known to be locked, it comes again every 12 hours.
 
@@ -276,11 +281,11 @@ The key and the address are as safe as those of the warnings: the key in a file 
 
 Each caller has its own key and its own list: read, control, lock, unlock. Nothing is allowed by default, and unlocking is never part of something else. For a caller without `lock`, the lock doesn't exist. The settings file holds only hashes of keys.
 
-**A dashboard is a caller too,** like Apple Home, from a project of its own that fits closely with this one:
+**The family's screens** belong to an app that isn't part of this repo. It is one more caller of the API, like any other:
 
 - It has its own key, with `read` and `control`: orders for lights, fans and plugs. Never `unlock`.
-- It hears about a change at once, without asking again and again. Inside the service, front ends already do. The HTTP API can't yet, and gets it before a dashboard needs it.
-- Each keeps working when the other is down. The house never waits for a dashboard, and one that is too slow loses its connection and starts again with the whole state. A dashboard that has lost the house shows that it doesn't know, not the last thing it heard.
+- It hears about a change at once, without asking again and again. Inside the service, front ends already do. The HTTP API can't yet, and gets it before that app needs it.
+- Each keeps working when the other is down. The house never waits for the app. When the app is too slow, it loses its connection and starts again with the whole state. When it has lost the house, it shows that it doesn't know, not the last thing it heard.
 
 ## Apple Home
 
