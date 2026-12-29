@@ -221,6 +221,19 @@ impl Link {
         self.hub.report(&self.name, Some(state), at);
     }
 
+    /// The whole degree still on display. Silence and sleep both reset the rounding.
+    pub fn temperature(&self) -> Option<i16> {
+        self.hub.with(|core, now| {
+            let What::Ordinary(latest) = &core.slot(&self.name)?.known else {
+                return None;
+            };
+            match latest.get(now)? {
+                State::Temperature(degrees) => degrees,
+                _ => None,
+            }
+        })
+    }
+
     /// How many watts a plug used at that time, or `None` when what it says makes no sense. Only a rule
     /// hears of it: it is no part of the state, and no caller can see it.
     pub fn measured(&self, watts: Option<u32>, at: Instant) {
@@ -362,7 +375,7 @@ impl Listening {
 
 /// What is known about one device.
 enum What {
-    /// A fan, a light, a plug or a leak sensor.
+    /// A fan, light, plug, leak sensor or thermometer.
     Ordinary(Latest<Option<State>>),
     Door(Latest<Door>),
     Lock(Box<Lock>),

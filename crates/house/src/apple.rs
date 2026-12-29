@@ -233,12 +233,15 @@ fn prepare(apple: &Apple) -> Result<(Config, Vec<Accessory>), Error> {
     let code = read_code(code_file).map_err(|error| format!("{}: {error}", code_file.display()))?;
     let bridge = info(apple.name.clone(), 1, "Bridge");
     let config = Config::new(bridge, code, apple.listen, &apple.state_file);
-    let accessories = apple.shown.iter().map(|shown| Accessory {
-        id: shown.id,
-        info: info(title(&shown.name), shown.id, shown.model),
-        kind: accessory(shown.kind, shown.dimmable),
-    });
-    Ok((config, accessories.collect()))
+    let mut accessories = Vec::new();
+    for shown in &apple.shown {
+        accessories.push(Accessory {
+            id: shown.id,
+            info: info(title(&shown.name), shown.id, shown.model),
+            kind: accessory(shown.kind, shown.dimmable).ok_or("unsupported accessory")?,
+        });
+    }
+    Ok((config, accessories))
 }
 
 fn info(name: String, id: u64, model: &str) -> Info {
@@ -260,8 +263,8 @@ pub(crate) fn title(name: &str) -> String {
     title
 }
 
-const fn accessory(kind: Kind, dimmable: bool) -> homekit::Kind {
-    match kind {
+const fn accessory(kind: Kind, dimmable: bool) -> Option<homekit::Kind> {
+    Some(match kind {
         Kind::Fan => homekit::Kind::Fan,
         Kind::Light => homekit::Kind::Light { dimmable },
         Kind::Plug => homekit::Kind::Outlet,
@@ -269,7 +272,8 @@ const fn accessory(kind: Kind, dimmable: bool) -> homekit::Kind {
         // An order that got stuck on its way must not open the door later.
         Kind::Lock => homekit::Kind::Lock { timed: true },
         Kind::Leak => homekit::Kind::LeakSensor,
-    }
+        Kind::Temperature => return None,
+    })
 }
 
 /// What Apple Home is told about a device. When the state isn't known, there is a word for that only
@@ -310,7 +314,9 @@ fn states(state: State) -> Vec<Shown> {
             Shown::LockTarget(LockTarget::Unlocked),
         ],
         State::Lock(Bolt::Unknown) => vec![Shown::Lock(LockState::Unknown)],
-        State::Fan(None) | State::Light(None) | State::Plug(None) => Vec::new(),
+        State::Fan(None) | State::Light(None) | State::Plug(None) | State::Temperature(_) => {
+            Vec::new()
+        }
     }
 }
 
@@ -354,7 +360,7 @@ fn command(kind: Kind, states: &[Shown]) -> Option<Command> {
             brightness: level,
         },
         Kind::Plug => Setting::Plug { on: on? },
-        Kind::Door | Kind::Leak | Kind::Lock => return None,
+        Kind::Door | Kind::Leak | Kind::Temperature | Kind::Lock => return None,
     }))
 }
 
@@ -739,7 +745,7 @@ mod tests {
     fn a_lock_only_takes_an_order_in_time() {
         // Without this, an order that got stuck on its way could open the door later.
         let lock = accessory(Kind::Lock, false);
-        assert_eq!(lock, homekit::Kind::Lock { timed: true });
+        assert_eq!(lock, Some(homekit::Kind::Lock { timed: true }));
     }
 
     #[tokio::test(start_paused = true)]

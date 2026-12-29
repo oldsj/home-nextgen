@@ -116,7 +116,7 @@ impl Caller {
             || match kind {
                 Kind::Fan | Kind::Light | Kind::Plug => self.may(Permission::Control),
                 Kind::Lock => self.may(Permission::Lock),
-                Kind::Door | Kind::Leak => false,
+                Kind::Door | Kind::Leak | Kind::Temperature => false,
             }
     }
 

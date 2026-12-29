@@ -8,8 +8,8 @@ use jiff::Timestamp;
 use rules::{Door, Kind, Leak, Level, State};
 use serde_json::{Map, Value, json};
 
-use super::Topics;
 use super::heard::Said;
+use super::{Thermometer, Topics};
 use crate::settings::ZWave;
 
 /// A dimmer's brightest. A device takes 255 for "as it was the last time", and anything between is
@@ -78,7 +78,12 @@ pub(super) fn order(dimmable: bool, on: bool, brightness: Option<Level>) -> Stri
 }
 
 /// Reads a message about a value of a device of this kind. `None`: it makes no sense.
-pub(super) fn read(kind: Kind, dimmable: bool, payload: &[u8]) -> Option<Said> {
+pub(super) fn read(
+    kind: Kind,
+    dimmable: bool,
+    payload: &[u8],
+    thermometer: Option<Thermometer>,
+) -> Option<Said> {
     let message: Map<String, Value> = serde_json::from_slice(payload).ok()?;
     let value = message.get("value")?;
     let mut said = Said {
@@ -113,6 +118,7 @@ pub(super) fn read(kind: Kind, dimmable: bool, payload: &[u8]) -> Option<Said> {
                 _ => return None,
             }));
         }
+        Kind::Temperature => said.sensor = Some(thermometer?.read(&message, value)?),
         Kind::Fan | Kind::Lock => return None,
     }
     Some(said)

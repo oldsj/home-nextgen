@@ -66,7 +66,7 @@ Not there yet: the direction of a fan, its breeze mode, separate up and down lig
 
 ## Lights, plugs and sensors on Zigbee and Z-Wave
 
-We don't speak radio. [Zigbee2MQTT](https://www.zigbee2mqtt.io) and [Z-Wave JS UI](https://zwave-js.github.io/zwave-js-ui/) do, and they stay where they are, beside whatever else uses them. The driver (`crates/house/src/radio.rs`) talks to both through one MQTT broker. It runs lights, plugs, door sensors and leak sensors. What it knows about Zigbee2MQTT comes from the source of version 2.14.4, and about Z-Wave JS UI from trying version 11.28.1 with made-up devices.
+We don't speak radio. [Zigbee2MQTT](https://www.zigbee2mqtt.io) and [Z-Wave JS UI](https://zwave-js.github.io/zwave-js-ui/) do, and they stay where they are, beside whatever else uses them. The driver (`crates/house/src/radio.rs`) talks to both through one MQTT broker. It runs lights, plugs, door sensors, leak sensors and thermometers. What it knows about Zigbee2MQTT comes from the source of version 2.14.4, and about Z-Wave JS UI from trying version 11.28.1 with made-up devices.
 
 **Exact topics only.** It uses nothing but the topics that follow from the settings:
 
@@ -107,6 +107,15 @@ A clock that is set back does the same as one that is ahead: what a program reme
 **What the radio programs make up.** When a sensor says something about its battery, Zigbee2MQTT sends its last "closed" or "dry" along, with the new time. That is wrong if the sensor's last change never reached Zigbee2MQTT, such as during its restart, and nothing in the message shows it. With `filtered_cache: [contact]` for a door sensor, Zigbee2MQTT says "closed" only when the sensor did. Then the door is unknown after a restart until the sensor says it again, here and in everything else that listens. A door that a lock depends on will need that.
 
 On Z-Wave each value has its own time, so one about the battery says nothing about water. But Z-Wave JS can say "dry" by itself, as if it were new: when it knows nothing about the sensor yet, such as after its store folder was lost, and for some models 5 minutes after an alarm. Nothing in the message shows it. It doesn't do that with "closed".
+
+**Thermometers.** Each `temperature` on a radio needs `unit = "celsius"` or `unit = "fahrenheit"`. There is no default. If the message includes a `unit` that disagrees, the reading is unknown. Check the first reading against the radio program. A number alone can't tell us that the setting is wrong.
+
+- On Zigbee2MQTT look up `temperature` under [Exposes](https://www.zigbee2mqtt.io/guide/usage/exposes.html#numeric), usually °C. [Some devices](https://www.zigbee2mqtt.io/devices/KCTW1Z.html) have a separate `temperature_unit` for their own display. As with a door, Zigbee2MQTT can send the last reading again with a new time when it hears about the battery.
+- In Z-Wave JS UI give **Air temperature** under **Multilevel Sensor** a topic of its own and check the unit there. [JSON Time-Value](https://github.com/zwave-js/zwave-js-ui/blob/master/docs/usage/setup.md#gateway) gives us only the time and the number.
+
+The API shows whole degrees, such as `{"fahrenheit": 69}`. A pretend thermometer starts at 69 °F. To set the one in the Den, send `POST /pretend/den-air` with `{"fahrenheit": 80}`. The state is `"unknown"` when the radio sends something other than a number, the reading falls outside −60 to 160 °F before rounding, the thermometer goes quiet for longer than `silent_after_minutes`, or the computer sleeps. No warning goes out. A thermometer takes no orders, runs no rule and can't have a `homekit_id` yet.
+
+The first reading rounds to the nearest degree. After that the display holds until the reading is at least 0.75 °F away. So 69 goes up to 70 at 69.75 and comes back down at 69.25. Readings in between keep it fresh without sending another event on `/changes`. After a gap the first reading rounds afresh.
 
 **Orders** work as on a Bond: once, never repeated, and only to a device that was heard not long ago, and since its program was last gone. "Done" is only what the device itself says afterwards, within 10 seconds. While a light fades to its brightness, we wait. A device that says nothing at all after an order is unknown.
 
