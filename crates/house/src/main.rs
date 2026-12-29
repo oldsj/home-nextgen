@@ -14,6 +14,7 @@ use std::process::ExitCode;
 use house::keys::{KeyHash, new_key};
 use house::{Hub, Settings, announcer, apple, http, probe, warnings};
 use tokio::net::TcpListener;
+use tokio::signal::unix::{SignalKind, signal};
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -115,19 +116,38 @@ async fn test_warnings(path: &str) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-/// Runs until something breaks. Then the service manager should start it again: a house without
-/// its rules is worse than one that restarts.
-#[tokio::main(flavor = "current_thread")]
-async fn run(path: &str) -> Result<(), Box<dyn Error>> {
+/// Runs until somebody stops it.
+fn run(path: &str) -> Result<(), Box<dyn Error>> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let result = runtime.block_on(run_until_stopped(path));
+    // It drops everything that still runs, and gives nothing another turn. Without this, the end would
+    // wait for a slow disk, or for the address of a computer that nobody finds.
+    runtime.shutdown_background();
+    result
+}
+
+/// Ends with SIGTERM or Ctrl-C, or when something breaks. Then the service manager should start it
+/// again: a house without its rules is worse than one that restarts.
+///
+/// The pairing file is always whole: it is saved in one go, without giving up its turn, so no stop comes
+/// in between.
+async fn run_until_stopped(path: &str) -> Result<(), Box<dyn Error>> {
+    // First of all: the first process of a container never hears a signal that it didn't ask for.
+    let mut terminate = signal(SignalKind::terminate())?;
+    let mut interrupt = signal(SignalKind::interrupt())?;
     let mut settings = read(path)?;
     apple::log_too();
     let apple = settings.apple.take();
-    // First, and only once: when the address is taken, that is probably this service, and two of them
-    // would both act on the same devices.
+    // Before anything starts, and only once: when the address is taken, that is probably this service, and
+    // two of them would both act on the same devices.
     let listener = TcpListener::bind(settings.listen).await?;
     let hub = Hub::start(settings).map_err(|error| format!("{path}: {error}"))?;
     eprintln!("house: listening on {}", listener.local_addr()?);
     tokio::select! {
+        _ = terminate.recv() => Ok(()),
+        _ = interrupt.recv() => Ok(()),
         result = http::serve(listener, hub.clone()) => Ok(result?),
         () = hub.run() => Err("the rules stopped".into()),
         never = async {

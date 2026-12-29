@@ -38,6 +38,8 @@ pub(crate) enum What {
     QuietSensor,
     /// A rule at a set time didn't get it to turn off.
     StillOn,
+    /// Apple Home hasn't been able to reach the house for too long.
+    NoAppleHome,
     /// The screen-time app hasn't heard from the house for too long.
     ScreenTime,
 }
@@ -54,6 +56,7 @@ impl What {
             Self::Lock => format!("{device} needs a look."),
             Self::QuietSensor => format!("{device} went quiet. It wouldn't notice water now."),
             Self::StillOn => format!("{device} may still be on. A rule couldn't turn it off."),
+            Self::NoAppleHome => "Apple Home can't reach the house.".into(),
             Self::ScreenTime => {
                 "Screen time may be wrong. The app doesn't hear from the house.".into()
             }
@@ -65,7 +68,7 @@ impl What {
         match self {
             Self::Water => "5",
             Self::Lock => "4",
-            Self::QuietSensor | Self::StillOn | Self::ScreenTime => "3",
+            Self::QuietSensor | Self::StillOn | Self::NoAppleHome | Self::ScreenTime => "3",
         }
     }
 }

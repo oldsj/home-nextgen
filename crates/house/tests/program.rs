@@ -10,12 +10,13 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{Receiver, channel};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use house::keys::{KeyHash, new_key};
 use jiff::tz::TimeZone;
 use jiff::{Timestamp, ZonedDateTime};
 use pretend_app::{Mood, PretendApp};
+use rustix::process::{Pid, Signal, kill_process};
 
 #[path = "../examples/pretend-screen-time.rs"]
 mod pretend_app;
@@ -94,6 +95,30 @@ fn it_runs_the_rules() {
     let first = house.says("sea-morning: ").unwrap();
     std::fs::remove_file(&clock).unwrap();
     assert!(first.contains("turning off sea-fan"), "{first}");
+}
+
+/// Killed by the signal, it would have no exit code. As the first process of a container it wouldn't even
+/// end.
+#[test]
+fn it_ends_by_itself_when_told_to() {
+    for (name, signal) in [("term", Signal::TERM), ("int", Signal::INT)] {
+        let settings = r#"
+            listen = "127.0.0.1:0"
+            devices = [{ name = "sea-fan", kind = "fan" }]
+        "#;
+        let mut house = House::start(name, settings);
+        assert!(house.says("sea-fan: the state is known").is_some());
+        kill_process(Pid::from_child(&house.program), signal).unwrap();
+        let told = Instant::now();
+        let ended = loop {
+            if let Some(how) = house.program.try_wait().unwrap() {
+                break how;
+            }
+            assert!(told.elapsed() < Duration::from_secs(5), "it goes on");
+            thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(ended.code(), Some(0));
+    }
 }
 
 /// It finds what would stop the start, beside a running service, and touches nothing.
