@@ -4,7 +4,7 @@
 //! There is no queue in front of it: when a driver says that the door opened, the order to lock
 //! it is withdrawn before the call returns.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::future::Future;
 use std::path::PathBuf;
@@ -50,13 +50,16 @@ const LEAVE_WITHIN: Duration = Duration::from_secs(4);
 const WARN_AGAIN: Duration = Duration::from_secs(12 * 3600);
 /// Orders waiting for one device. More are refused.
 const WAITING_ORDERS: usize = 8;
-/// Changes kept for a front end that is slow to read them.
+/// Keep at least this many changes, and enough for every device to change twice.
 const WAITING_CHANGES: usize = 64;
+const STREAMS_PER_CALLER: usize = 2;
 
 /// A device as a front end sees it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Device {
     pub name: Arc<str>,
+    pub label: Arc<str>,
+    pub room: Option<Arc<str>>,
     /// A lock whose bolt may not hold the door is unlocked, wherever the bolt is.
     pub state: State,
     /// Only for the lock: the bolt is out, but it was so while the door was open, and it wasn't seen
@@ -288,10 +291,8 @@ pub struct Hub {
 struct Inner {
     /// The times that the rules get count from here.
     start: Instant,
-    changes: broadcast::Sender<Device>,
-    /// The same without the locks, for callers who may not see them. In one channel, a busy lock
-    /// would push out what they may see, and they could tell.
-    changes_without_locks: broadcast::Sender<Device>,
+    /// A hidden device must never wake a reader or push a visible change out of its queue.
+    callers: Vec<(Known, broadcast::Sender<Device>)>,
     /// For the rules at a set time.
     zone: TimeZone,
     clock_is_set_file: Option<PathBuf>,
@@ -300,7 +301,8 @@ struct Inner {
 
 struct Core {
     devices: Vec<Slot>,
-    callers: Vec<Known>,
+    /// Oldest first. Dropping a sender ends just that network connection.
+    streams: BTreeMap<Arc<str>, VecDeque<oneshot::Sender<()>>>,
     /// The rules at a set time, each with its name.
     timed: Vec<(Arc<str>, Timed)>,
     heats_again: Vec<(Arc<str>, HeatsAgain)>,
@@ -534,6 +536,8 @@ impl Hub {
             slots.push(Slot {
                 told: Device {
                     name: device.name.clone(),
+                    label: device.label,
+                    room: device.room,
                     state: State::unknown(kind),
                     may_not_hold_door: false,
                     alert: None,
@@ -570,17 +574,21 @@ impl Hub {
                 },
             });
         }
+        let capacity = WAITING_CHANGES.max(2 * slots.len());
         let start = Instant::now();
         let hub = Self {
             inner: Arc::new(Inner {
                 start,
-                changes: broadcast::Sender::new(WAITING_CHANGES),
-                changes_without_locks: broadcast::Sender::new(WAITING_CHANGES),
+                callers: settings
+                    .callers
+                    .into_iter()
+                    .map(|known| (known, broadcast::Sender::new(capacity)))
+                    .collect(),
                 zone: settings.zone,
                 clock_is_set_file: settings.clock_is_set_file,
                 core: Mutex::new(Core {
                     devices: slots,
-                    callers: settings.callers,
+                    streams: BTreeMap::new(),
                     timed: settings.timed,
                     heats_again: settings.heats_again,
                     last: (start, wall_clock(start)),
@@ -641,10 +649,11 @@ impl Hub {
     /// The house as the caller with this name from the settings sees it. `None`: no such caller.
     #[must_use]
     pub fn front(&self, caller: &str) -> Option<Front> {
-        let core = self.core();
-        let known = core.callers.iter();
-        let mut found = known.filter(|known| **known.caller.name() == *caller);
-        found.next().map(|known| self.front_for(known))
+        self.inner
+            .callers
+            .iter()
+            .find(|(known, _)| **known.caller.name() == *caller)
+            .map(|(known, changes)| self.front_for(known, changes))
     }
 
     /// The house as the caller with this key sees it. `None`: nobody has this key.
@@ -652,24 +661,24 @@ impl Hub {
     pub fn front_with_key(&self, key: &str) -> Option<Front> {
         let hash = KeyHash::of(key);
         // Looks at every caller, so the time says nothing about who matched.
-        let core = self.core();
         let mut found = None;
-        for known in &core.callers {
+        for (known, changes) in &self.inner.callers {
             if known
                 .key
                 .as_ref()
                 .is_some_and(|key| key.matches(&hash).into())
             {
-                found = Some(known);
+                found = Some((known, changes));
             }
         }
-        found.map(|known| self.front_for(known))
+        found.map(|(known, changes)| self.front_for(known, changes))
     }
 
-    fn front_for(&self, known: &Known) -> Front {
+    fn front_for(&self, known: &Known, changes: &broadcast::Sender<Device>) -> Front {
         Front {
             hub: self.clone(),
             caller: Arc::clone(&known.caller),
+            changes: changes.clone(),
         }
     }
 
@@ -855,10 +864,11 @@ impl Hub {
                         rule.changed(now, device.state.is_on());
                     }
                 }
-                // An error only means that nobody listens.
-                let _ = self.inner.changes.send(device.clone());
-                if device.kind() != Kind::Lock {
-                    let _ = self.inner.changes_without_locks.send(device.clone());
+                for (known, changes) in &self.inner.callers {
+                    if known.caller.sees_device(&device.name, device.kind()) {
+                        // An error only means that nobody listens.
+                        let _ = changes.send(device.clone());
+                    }
                 }
                 slot.told = device;
             }
@@ -978,6 +988,8 @@ impl Slot {
     fn device(&self, now: Duration) -> Device {
         let mut device = Device {
             name: Arc::clone(&self.name),
+            label: Arc::clone(&self.told.label),
+            room: self.told.room.clone(),
             state: State::unknown(self.told.kind()),
             may_not_hold_door: false,
             alert: None,
@@ -1242,15 +1254,26 @@ fn local_time(zone: &TimeZone) -> LocalTime {
 pub struct Front {
     hub: Hub,
     caller: Arc<Caller>,
+    changes: broadcast::Sender<Device>,
 }
 
 impl Front {
+    fn slot<'a>(&self, core: &'a mut Core, name: &str) -> Result<&'a mut Slot, SendError> {
+        if !self.caller.includes(name) {
+            return Err(SendError::NoSuchDevice);
+        }
+        core.slot(name).ok_or(SendError::NoSuchDevice)
+    }
+
     /// Every device this caller may see, in the order of the settings.
     #[must_use]
     pub fn devices(&self) -> Vec<Device> {
-        let core = self.hub.core();
+        self.visible(&self.hub.core())
+    }
+
+    fn visible(&self, core: &Core) -> Vec<Device> {
         let told = core.devices.iter().map(|slot| &slot.told);
-        told.filter(|device| self.caller.sees(device.kind()))
+        told.filter(|device| self.caller.sees_device(&device.name, device.kind()))
             .cloned()
             .collect()
     }
@@ -1258,8 +1281,8 @@ impl Front {
     /// One device. `None` also when this caller may not see it.
     #[must_use]
     pub fn device(&self, name: &str) -> Option<Device> {
-        let core = self.hub.core();
-        let slot = core.devices.iter().find(|slot| *slot.name == *name)?;
+        let mut core = self.hub.core();
+        let slot = self.slot(&mut core, name).ok()?;
         self.caller
             .sees(slot.told.kind())
             .then(|| slot.told.clone())
@@ -1268,9 +1291,7 @@ impl Front {
     /// What kind of device this is, for a caller who may see it or control it.
     #[must_use]
     pub fn kind(&self, name: &str) -> Option<Kind> {
-        let core = self.hub.core();
-        let slot = core.devices.iter().find(|slot| *slot.name == *name)?;
-        let kind = slot.told.kind();
+        let kind = self.slot(&mut self.hub.core(), name).ok()?.told.kind();
         self.caller.reaches(kind).then_some(kind)
     }
 
@@ -1287,7 +1308,7 @@ impl Front {
         let ordinary = self.hub.with(|core, now| {
             let sleeps = core.sleeps;
             let wakes_up = core.woke.is_some_and(|at| at.elapsed() < WAKES_UP);
-            let slot = core.slot(name).ok_or(SendError::NoSuchDevice)?;
+            let slot = self.slot(core, name)?;
             match self.caller.allow(slot.told.kind(), command) {
                 Ok(Allowed::Set(Setting::Light {
                     brightness: Some(_),
@@ -1347,7 +1368,7 @@ impl Front {
     /// When the caller may not, or it makes no sense for this device.
     pub fn pretend(&self, name: &str, what: Pretend) -> Result<(), SendError> {
         let mut core = self.hub.core();
-        let slot = core.slot(name).ok_or(SendError::NoSuchDevice)?;
+        let slot = self.slot(&mut core, name)?;
         let kind = slot.told.kind();
         if !self.caller.reaches(kind) {
             Err(SendError::NoSuchDevice)
@@ -1360,23 +1381,54 @@ impl Front {
         }
     }
 
+    fn subscribe(&self, core: &Core) -> (Vec<Device>, broadcast::Receiver<Device>) {
+        // Listen and look under one lock. No change can fall in between or come twice.
+        let listen = self.changes.subscribe();
+        (self.visible(core), listen)
+    }
+
+    /// A caller can always come back, even when its old connection still looks alive.
+    pub(crate) fn stream(&self) -> Result<Stream, SendError> {
+        if !self.caller.may(Permission::Read) {
+            return Err(SendError::Forbidden);
+        }
+        let mut core = self.hub.core();
+        let streams = core
+            .streams
+            .entry(Arc::clone(self.caller.name()))
+            .or_default();
+        streams.retain(|end| !end.is_closed());
+        if streams.len() >= STREAMS_PER_CALLER {
+            streams.pop_front();
+        }
+        let (end, replaced) = oneshot::channel();
+        streams.push_back(end);
+        let (first, changes) = self.subscribe(&core);
+        Ok(Stream {
+            first,
+            changes,
+            replaced,
+        })
+    }
+
     /// First every device as it is now, then each change.
     #[must_use]
     pub fn changes(&self) -> Changes {
-        let changes = if self.caller.sees(Kind::Lock) {
-            &self.hub.inner.changes
-        } else {
-            &self.hub.inner.changes_without_locks
-        };
-        // Listen first, then look: nothing falls in between.
-        let listen = changes.subscribe();
+        let (first, listen) = self.subscribe(&self.hub.core());
         Changes {
-            first: self.devices().into(),
+            first: first.into(),
             listen,
             front: self.clone(),
             told: Vec::new(),
         }
     }
+}
+
+/// Network readers start again with the whole list after a gap or a replacement.
+pub(crate) struct Stream {
+    pub first: Vec<Device>,
+    pub changes: broadcast::Receiver<Device>,
+    pub replaced: oneshot::Receiver<()>,
 }
 
 /// The devices one caller may see, as they change.
@@ -1397,8 +1449,7 @@ impl Changes {
             let device = match self.first.pop_front() {
                 Some(device) => device,
                 None => match self.listen.recv().await {
-                    Ok(device) if self.front.caller.sees(device.kind()) => device,
-                    Ok(_) => continue,
+                    Ok(device) => device,
                     // Too slow. Skip what is left and start again from how things are now.
                     Err(broadcast::error::RecvError::Lagged(_)) => {
                         let told = std::mem::take(&mut self.told);
@@ -1427,6 +1478,21 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn without_a_key_or_a_list_only_apple_home_gets_its_devices() {
+        let example = include_str!("../../../examples/tide-cottage.toml");
+        let settings = example.replace("homekit_id = 2\n", "");
+        let settings =
+            format!("{settings}\n[[callers]]\nname = \"guest\"\nmay = [\"read\", \"control\"]");
+        let (hub, _) = Hub::new(Settings::parse(&settings).unwrap());
+        let guest = hub.front("guest").unwrap();
+        assert!(guest.devices().is_empty());
+        assert_eq!(guest.kind("gull-fan"), None);
+        let apple = hub.front("homekit").unwrap();
+        assert_eq!(apple.kind("gull-fan"), None);
+        assert_eq!(apple.kind("porthole-fan"), Some(Kind::Fan));
+    }
+
     // The bolt may be silent for longer than the door, so that a mix-up of the two is noticed.
     const HOUSE: &str = r#"
         listen = "127.0.0.1:0"
@@ -1436,9 +1502,9 @@ mod tests {
         ]
         auto_lock = [{ lock = "sea-bolt", delay_minutes = 10 }]
         callers = [
-            { name = "captain", may = ["read", "lock", "unlock"] },
-            { name = "guest", may = ["read", "control"] },
-            { name = "button", may = ["control", "lock"] },
+            { name = "captain", devices = "all", may = ["read", "lock", "unlock"] },
+            { name = "guest", devices = "all", may = ["read", "control"] },
+            { name = "button", devices = "all", may = ["control", "lock"] },
         ]
     "#;
     const NOON: LocalTime = LocalTime {
@@ -1912,7 +1978,7 @@ mod tests {
         const PLUG: &str = r#"
             listen = "127.0.0.1:0"
             devices = [{ name = "sea-plug", kind = "plug" }]
-            callers = [{ name = "captain", may = ["read", "control"] }]
+            callers = [{ name = "captain", devices = "all", may = ["read", "control"] }]
         "#;
         for (waits, sleeps, counts) in [(3, 0, true), (5, 0, false), (1, 3600, false)] {
             let (hub, drivers) = Hub::new(Settings::parse(PLUG).unwrap());
@@ -1938,7 +2004,7 @@ mod tests {
         const PLUG: &str = r#"
             listen = "127.0.0.1:0"
             devices = [{ name = "sea-plug", kind = "plug", silent_after_minutes = 2 }]
-            callers = [{ name = "captain", may = ["read"] }]
+            callers = [{ name = "captain", devices = "all", may = ["read"] }]
         "#;
         let (hub, drivers) = Hub::new(Settings::parse(PLUG).unwrap());
         let plug = drivers.into_iter().next().unwrap().link;
@@ -1977,7 +2043,7 @@ mod tests {
                 { lock = "sea-bolt", delay_minutes = 10 },
                 { lock = "hill-bolt", delay_minutes = 10 },
             ]
-            callers = [{ name = "captain", may = ["read", "lock"] }]
+            callers = [{ name = "captain", devices = "all", may = ["read", "lock"] }]
         "#;
         let (hub, drivers) = Hub::new(Settings::parse(TWO).unwrap());
         let [sea_door, mut sea_bolt, hill_door, mut hill_bolt] = drivers.try_into().ok().unwrap();
@@ -2024,8 +2090,8 @@ mod tests {
                     { name = "sea-late", at = "07:30", turn = "off", devices = ["sea-kettle"] },
                 ]
                 callers = [
-                    { name = "captain", may = ["read", "control"] },
-                    { name = "guest", may = ["read"] },
+                    { name = "captain", devices = "all", may = ["read", "control"] },
+                    { name = "guest", devices = "all", may = ["read"] },
                 ]
             "#;
             let (hub, drivers) = Hub::new(Settings::parse(KETTLE).unwrap());
@@ -2190,7 +2256,7 @@ mod tests {
                 { name = "sea-early", at = "12:00", turn = "on", devices = ["sea-kettle"] },
                 { name = "sea-late", at = "13:00", turn = "off", devices = ["sea-kettle"] },
             ]
-            callers = [{ name = "captain", may = ["read", "control", "pretend"] }]
+            callers = [{ name = "captain", devices = "all", may = ["read", "control", "pretend"] }]
         "#;
         let (hub, drivers) = Hub::new(Settings::parse(PLUG).unwrap());
         let mut plug = drivers.into_iter().next().unwrap();

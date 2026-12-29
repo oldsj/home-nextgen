@@ -180,7 +180,7 @@ When the clock is set, it jumps, and that looks like a sleep. Everything is unkn
 
 A bolt that is already moving can't be called back. If the door opens in that second, the bolt comes out anyway.
 
-**An open door isn't locked,** wherever the bolt is. And when the bolt was out in an open door and the sensor then says "closed", the door may only be leaning on its bolt. So from then on a bolt that is out counts as unlocked for everybody, until it was known to be unlocked once: the API says "unlocked" with `"bolt": "may_not_hold_door"`, and Apple Home shows "unlocked". A person's order to lock is answered with "unlock it once, then lock again". That is also what it costs when a door sensor flickers while the door is locked, or when its "closed" arrives only after the "locked" of somebody who turned the bolt by hand. Before a real lock, that delay has to be measured and allowed for. A restart forgets it. Whoever may see the lock may see the door too.
+**An open door isn't locked,** wherever the bolt is. And when the bolt was out in an open door and the sensor then says "closed", the door may only be leaning on its bolt. So from then on a bolt that is out counts as unlocked for everybody, until it was known to be unlocked once: the API says "unlocked" with `"bolt": "may_not_hold_door"`, and Apple Home shows "unlocked". A person's order to lock is answered with "unlock it once, then lock again". That is also what it costs when a door sensor flickers while the door is locked, or when its "closed" arrives only after the "locked" of somebody who turned the bolt by hand. Before a real lock, that delay has to be measured and allowed for. A restart forgets it.
 
 **When the door isn't known to be locked for too long,** somebody hears of it, whatever the reason: a sensor or a lock that is silent, a door that stands open, a clock that jumps all the time, a driver that ended, or no auto-lock. "Locked" means that the door is known to be closed and the bolt known to be locked, that the door doesn't lean on it, and it only counts once that was so for a minute without a break. The time is `alert_after_minutes` of the lock:
 
@@ -279,13 +279,15 @@ The key and the address are as safe as those of the warnings: the key in a file 
 
 ## Who may do what
 
-Each caller has its own key and its own list: read, control, lock, unlock. Nothing is allowed by default, and unlocking is never part of something else. For a caller without `lock`, the lock doesn't exist. The settings file holds only hashes of keys.
+Each key needs `devices = "all"` or a list of device names. A name that doesn't exist stops the house from starting. A device left out of the list is as if it didn't exist, even for orders and pretend events. A caller with neither a key nor a list gets no devices, except that Apple Home gets those with a `homekit_id`.
 
-**The family's screens** belong to an app that isn't part of this repo. It is one more caller of the API, like any other:
+On that list, `read` shows state, `control` changes fans, lights and plugs, and `pretend` lets a caller play the world around a pretend device. Without `lock` the lock is hidden. Unlocking also needs `unlock`. The settings hold only hashes of keys. The agent for the family's screens gets its own key with `read`, `control` and `lock`. Neither the agent nor the screens ever get `unlock`.
 
-- It has its own key, with `read` and `control`: orders for lights, fans and plugs. Never `unlock`.
-- It hears about a change at once, without asking again and again. Inside the service, front ends already do. The HTTP API can't yet, and gets it before that app needs it.
-- Each keeps working when the other is down. The house never waits for the app. When the app is too slow, it loses its connection and starts again with the whole state. When it has lost the house, it shows that it doesn't know, not the last thing it heard.
+The lock and its door sensor are separate. Even without the sensor on its list, a caller that can lock still hears "the door is open" when that stops an order, and with `read` sees `needs_a_look` and whether the bolt may not hold the door.
+
+`GET /changes` needs `read`. The first event, `all`, is the answer to `GET /devices`. Each `device` after that is one whole device, as in `GET /devices/NAME`, with its label and, if given, its room. The house sends `: still here` every 15 seconds. After 40 seconds without a line the screens must show everything as unknown.
+
+Each caller has two places to listen, apart from ordinary requests. A third connection ends that caller's oldest one. The house ends a stream when the reader misses a change or the house can't pass another event to the writer for five seconds. In a quiet house the computer can keep taking messages long after the reader stops, so the house may take a long time to notice. A new connection always starts with `all`.
 
 ## Apple Home
 

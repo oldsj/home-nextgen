@@ -59,7 +59,7 @@ impl House {
             ]
             time_zone = "UTC"
             timed = [{{ name = "sea-morning", at = "10:30", turn = "off", devices = ["sea-fan"] }}]
-            callers = [{{ name = "captain", may = ["read", "control"] }}]
+            callers = [{{ name = "captain", devices = "all", may = ["read", "control"] }}]
             [[bonds]]
             name = "sea-bond"
             address = "{}"

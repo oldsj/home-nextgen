@@ -9,6 +9,7 @@
 
 use std::time::Duration;
 
+use rules::access::Devices;
 use rules::lock::{Act, Alert, Event, Keeper, Limits, Look, Outcome, Report};
 use rules::{Allowed, Bolt, BoltOrder, Caller, Command, Door, Kind, Permission, Turn};
 
@@ -52,7 +53,11 @@ fn keeper() -> Keeper {
 const START: u64 = 100;
 
 fn person(turn: Turn) -> BoltOrder {
-    let caller = Caller::new("captain", &[Permission::Lock, Permission::Unlock]);
+    let caller = Caller::new(
+        "captain",
+        &[Permission::Lock, Permission::Unlock],
+        Devices::All,
+    );
     match caller.allow(Kind::Lock, Command::Turn(turn)) {
         Ok(Allowed::Bolt(order)) => order,
         other => panic!("{other:?}"),

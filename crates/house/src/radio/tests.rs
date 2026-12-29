@@ -87,7 +87,7 @@ impl House {
             r#"
             listen = "127.0.0.1:0"
             devices = [{devices}]
-            callers = [{{ name = "captain", may = ["read", "control"] }}]
+            callers = [{{ name = "captain", devices = "all", may = ["read", "control"] }}]
             [mqtt]
             address = "{}"
             user = "sea"

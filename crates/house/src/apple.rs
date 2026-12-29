@@ -577,7 +577,7 @@ mod tests {
         ]
         callers = [
             { name = "homekit", may = ["read", "lock"] },
-            { name = "captain", may = ["read", "lock", "unlock", "pretend"] },
+            { name = "captain", devices = "all", may = ["read", "lock", "unlock", "pretend"] },
         ]
     "#;
     const DOOR: u64 = 2;

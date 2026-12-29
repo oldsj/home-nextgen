@@ -3,18 +3,23 @@
 //! | Request | Body | Answer |
 //! |---|---|---|
 //! | `GET /devices` | | every device the caller may see |
+//! | `GET /changes` | | an event stream with those devices, then each change |
 //! | `GET /devices/{name}` | | one device |
 //! | `PATCH /devices/{name}` | `{"state": {"on": true, "speed": 40}}` or `{"state": "locked"}` | 204 when the device has done it |
 //! | `POST /pretend/{name}` | `{"door": "open"}`, `{"jams": true}`: see [`crate::pretend`] | 204 |
 
 use std::convert::Infallible;
 use std::io;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
-use http_body_util::{BodyExt as _, Full, Limited};
-use hyper::body::{Bytes, Incoming};
-use hyper::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, WWW_AUTHENTICATE};
+use http_body_util::{BodyExt as _, Either, Full, Limited};
+use hyper::body::{Body, Bytes, Frame, Incoming};
+use hyper::header::{
+    AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, HeaderMap, HeaderValue, WWW_AUTHENTICATE,
+};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
@@ -25,19 +30,24 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
-use tokio::sync::Semaphore;
-use tokio::time::{sleep, timeout};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, mpsc};
+use tokio::time::{Instant, MissedTickBehavior, interval_at, sleep, timeout};
 
-use crate::hub::{Device, Hub, SendError};
+use crate::hub::{Device, Hub, SendError, Stream};
 use crate::log;
 
 const MAX_CONNECTIONS: usize = 32;
+const STILL_HERE: Duration = Duration::from_secs(15);
+const WRITE_WITHIN: Duration = Duration::from_secs(5);
 const MAX_BODY: usize = 4 * 1024;
 const MAX_HEAD: usize = 16 * 1024;
 /// For the head of a request, and again for its body.
 const READ_WITHIN: Duration = Duration::from_secs(5);
-/// For everything, so more than the slowest lock takes.
+/// For an ordinary request, so more than the slowest lock takes.
 const DONE_WITHIN: Duration = Duration::from_secs(40);
+
+type Reply = Response<Either<Full<Bytes>, Events>>;
+type Feed = (Stream, mpsc::Sender<Bytes>);
 
 /// Answers requests until the listener fails for good.
 ///
@@ -61,25 +71,43 @@ pub async fn serve(listener: TcpListener, hub: Hub) -> io::Result<()> {
         let Ok(place) = Arc::clone(&places).try_acquire_owned() else {
             continue;
         };
-        let hub = hub.clone();
-        tokio::spawn(async move {
-            let _place = place;
-            let service = service_fn(|request| async {
-                Ok::<_, Infallible>(
-                    answer(&hub, request)
-                        .await
-                        .unwrap_or_else(Problem::response),
-                )
-            });
-            let connection = http1::Builder::new()
-                .timer(TokioTimer::new())
-                .header_read_timeout(READ_WITHIN)
-                .keep_alive(false)
-                .max_buf_size(MAX_HEAD)
-                .serve_connection(TokioIo::new(stream), service);
-            // Whoever hung up or took too long doesn't need an answer.
-            let _ = timeout(DONE_WITHIN, connection).await;
-        });
+        tokio::spawn(serve_one(stream, hub.clone(), place));
+    }
+}
+
+async fn serve_one(
+    stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    hub: Hub,
+    place: OwnedSemaphorePermit,
+) {
+    let (start, mut started) = mpsc::channel(1);
+    let service = service_fn(|request| async {
+        Ok::<_, Infallible>(
+            answer(&hub, request, &start)
+                .await
+                .unwrap_or_else(Problem::response),
+        )
+    });
+    let connection = http1::Builder::new()
+        .timer(TokioTimer::new())
+        .header_read_timeout(READ_WITHIN)
+        .keep_alive(false)
+        .max_buf_size(MAX_HEAD)
+        .serve_connection(TokioIo::new(stream), service);
+    tokio::pin!(connection);
+    // Only an accepted stream trades its ordinary place and deadline for a stream place.
+    tokio::select! {
+        _ = &mut connection => {}
+        _ = sleep(DONE_WITHIN) => {}
+        Some((stream, send)) = started.recv() => {
+            drop(place);
+            tokio::select! {
+                biased;
+                _ = stream.replaced => {}
+                _ = connection => {}
+                _ = send_events(stream.first, stream.changes, send) => {}
+            }
+        }
     }
 }
 
@@ -89,7 +117,7 @@ const NOT_FOUND: Problem = Problem(StatusCode::NOT_FOUND, "there is no such thin
 const NOT_UNDERSTOOD: Problem = Problem(StatusCode::BAD_REQUEST, "the body makes no sense here");
 
 impl Problem {
-    fn response(self) -> Response<Full<Bytes>> {
+    fn response(self) -> Reply {
         let mut response = json_response(self.0, &json!({ "error": self.1 }));
         if self.0 == StatusCode::UNAUTHORIZED {
             let bearer = hyper::header::HeaderValue::from_static("Bearer");
@@ -126,34 +154,53 @@ impl From<SendError> for Problem {
     }
 }
 
-fn json_response(status: StatusCode, body: &Value) -> Response<Full<Bytes>> {
-    let mut response = Response::new(Full::new(Bytes::from(body.to_string())));
+fn json_response(status: StatusCode, body: &Value) -> Reply {
+    let mut response = Response::new(Either::Left(Full::new(Bytes::from(body.to_string()))));
     *response.status_mut() = status;
     let json = hyper::header::HeaderValue::from_static("application/json");
     response.headers_mut().insert(CONTENT_TYPE, json);
     response
 }
 
-fn done() -> Response<Full<Bytes>> {
-    let mut response = Response::new(Full::default());
+fn done() -> Reply {
+    let mut response = Response::new(Either::Left(Full::default()));
     *response.status_mut() = StatusCode::NO_CONTENT;
     response
 }
 
-async fn answer(hub: &Hub, request: Request<Incoming>) -> Result<Response<Full<Bytes>>, Problem> {
+async fn answer(
+    hub: &Hub,
+    request: Request<Incoming>,
+    start: &mpsc::Sender<Feed>,
+) -> Result<Reply, Problem> {
     // The key comes first: without one, nothing says what there is.
     let front = bearer(request.headers()).and_then(|key| hub.front_with_key(key));
     let front = front.ok_or(Problem(StatusCode::UNAUTHORIZED, "a key is needed"))?;
     let (head, body) = request.into_parts();
     let path: Vec<&str> = head.uri.path().split('/').skip(1).collect();
     match (&head.method, path.as_slice()) {
-        (&Method::GET, ["devices"]) => {
-            let devices: Vec<Value> = front.devices().iter().map(view).collect();
-            Ok(json_response(
-                StatusCode::OK,
-                &json!({ "devices": devices }),
-            ))
+        (&Method::GET, ["changes"]) => {
+            if !body.is_end_stream() {
+                return Err(NOT_UNDERSTOOD);
+            }
+            let stream = front.stream()?;
+            let (send, receive) = mpsc::channel(1);
+            start.try_send((stream, send)).map_err(|_| {
+                Problem(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "couldn't start listening",
+                )
+            })?;
+            let mut response = Response::new(Either::Right(Events(receive)));
+            response
+                .headers_mut()
+                .insert(CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
+            response
+                .headers_mut()
+                .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            Ok(response)
         }
+        (&Method::GET, ["devices"]) => Ok(json_response(StatusCode::OK, &all(&front.devices()))),
         (&Method::GET, ["devices", name]) => {
             let device = front.device(name).ok_or(NOT_FOUND)?;
             Ok(json_response(StatusCode::OK, &view(&device)))
@@ -175,6 +222,46 @@ async fn answer(hub: &Hub, request: Request<Incoming>) -> Result<Response<Full<B
     }
 }
 
+/// Hyper asks for frames only while it can write. Let just one wait for it.
+struct Events(mpsc::Receiver<Bytes>);
+
+impl Body for Events {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
+        self.0
+            .poll_recv(cx)
+            .map(|bytes| bytes.map(|data| Ok(Frame::data(data))))
+    }
+}
+
+/// End the connection on a gap or when Hyper can't take the next event in time.
+/// Until the socket buffers fill, a reader that stopped can still look healthy.
+async fn send_events(
+    first: Vec<Device>,
+    mut changes: broadcast::Receiver<Device>,
+    send: mpsc::Sender<Bytes>,
+) {
+    let mut heartbeat = interval_at(Instant::now() + STILL_HERE, STILL_HERE);
+    heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut event = Bytes::from(format!("event: all\ndata: {}\n\n", all(&first)));
+    drop(first);
+    while let Ok(Ok(())) = timeout(WRITE_WITHIN, send.send(event)).await {
+        event = tokio::select! {
+            biased;
+            _ = heartbeat.tick() => Bytes::from_static(b": still here\n\n"),
+            change = changes.recv() => match change {
+                Ok(device) => Bytes::from(format!("event: device\ndata: {}\n\n", view(&device))),
+                Err(_) => return,
+            },
+        };
+    }
+}
+
 fn bearer(headers: &HeaderMap) -> Option<&str> {
     headers
         .get(AUTHORIZATION)?
@@ -193,6 +280,11 @@ async fn read(body: Incoming) -> Result<Bytes, Problem> {
 
 fn parse<T: DeserializeOwned>(body: &[u8]) -> Option<T> {
     serde_json::from_slice(body).ok()
+}
+
+fn all(devices: &[Device]) -> Value {
+    let devices: Vec<_> = devices.iter().map(view).collect();
+    json!({ "devices": devices })
 }
 
 fn view(device: &Device) -> Value {
@@ -236,7 +328,11 @@ fn view(device: &Device) -> Value {
         ),
     };
     let state = state.unwrap_or_else(|| json!("unknown"));
-    let mut view = json!({ "name": &*device.name, "kind": kind, "state": state });
+    let mut view =
+        json!({ "name": &*device.name, "label": &*device.label, "kind": kind, "state": state });
+    if let (Some(room), Some(view)) = (&device.room, view.as_object_mut()) {
+        view.insert("room".into(), json!(&**room));
+    }
     if let (Some(alert), Some(view)) = (device.alert, view.as_object_mut()) {
         let alert = match alert {
             Alert::Jammed => "jammed",
@@ -321,4 +417,147 @@ fn command(kind: Kind, body: &[u8]) -> Option<Command> {
         }),
         Kind::Door | Kind::Leak => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use hyper::client::conn::http1::handshake;
+    use tokio::io::{AsyncRead, AsyncWrite, duplex};
+    use tokio::net::TcpStream;
+
+    use super::*;
+    use crate::Settings;
+    use crate::keys::{KeyHash, new_key};
+
+    async fn listen(
+        client: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        key: &str,
+    ) -> Response<Incoming> {
+        let (mut ask, connection) = handshake(TokioIo::new(client)).await.unwrap();
+        tokio::spawn(connection);
+        let request = Request::get("/changes")
+            .header(AUTHORIZATION, format!("Bearer {key}"))
+            .body(Full::<Bytes>::default())
+            .unwrap();
+        ask.send_request(request).await.unwrap()
+    }
+
+    async fn event(body: &mut Incoming) -> String {
+        let mut text = Vec::new();
+        while !text.ends_with(b"\n\n") {
+            let frame = body.frame().await.unwrap().unwrap();
+            text.extend_from_slice(frame.data_ref().unwrap());
+        }
+        String::from_utf8(text).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_third_stream_replaces_only_that_callers_oldest_connection() {
+        let [key, other] = std::array::from_fn(|_| new_key().unwrap());
+        let settings = format!(
+            r#"
+            listen = "127.0.0.1:0"
+            devices = [{{ name = "sea-lamp", kind = "plug" }}]
+            callers = [
+                {{ name = "watch", key_hash = "{}", devices = "all", may = ["read"] }},
+                {{ name = "other", key_hash = "{}", devices = "all", may = ["read"] }},
+            ]
+        "#,
+            KeyHash::of(&key).to_hex(),
+            KeyHash::of(&other).to_hex()
+        );
+        let (hub, drivers) = Hub::new(Settings::parse(&settings).unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(serve(listener, hub));
+        let mut bodies = Vec::new();
+        // The oldest connection overall belongs to somebody else.
+        for key in [&other, &key, &key, &key] {
+            let client = TcpStream::connect(address).await.unwrap();
+            let mut body = listen(client, key).await.into_body();
+            assert!(event(&mut body).await.starts_with("event: all\n"));
+            bodies.push(body);
+        }
+        let mut oldest = bodies.remove(1);
+        let end = timeout(Duration::from_secs(2), oldest.frame())
+            .await
+            .unwrap();
+        assert!(!matches!(end, Some(Ok(_))));
+        let [plug] = drivers.try_into().ok().unwrap();
+        plug.link.report(State::Plug(Some(true)));
+        for mut body in bodies {
+            assert!(event(&mut body).await.starts_with("event: device\n"));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stream_only_hears_its_devices_and_starts_over_after_a_gap() {
+        let key = new_key().unwrap();
+        let settings = format!(
+            r#"
+            listen = "127.0.0.1:0"
+            devices = [
+                {{ name = "sea-door", kind = "door", room = "Hall", silent_after_minutes = 5 }},
+                {{ name = "sea-bolt", kind = "lock", door = "sea-door", silent_after_minutes = 5, pretend = true }},
+            ]
+            [[callers]]
+            name = "watch"
+            key_hash = "{}"
+            may = ["read", "lock"]
+            devices = ["sea-door"]
+        "#,
+            KeyHash::of(&key).to_hex()
+        );
+        let (hub, drivers) = Hub::new(Settings::parse(&settings).unwrap());
+        let [door, bolt] = drivers.try_into().ok().unwrap();
+        let places = Arc::new(Semaphore::new(1));
+        let open = || {
+            let (client, server) = duplex(4096);
+            let place = Arc::clone(&places).try_acquire_owned().unwrap();
+            tokio::spawn(serve_one(server, hub.clone(), place));
+            listen(client, &key)
+        };
+        let response = open().await;
+        assert_eq!(
+            response.headers().get(CONTENT_TYPE).unwrap(),
+            "text/event-stream"
+        );
+        let mut body = response.into_body();
+        // Before reading even the first event, two visible changes, then a busy hidden lock.
+        door.link.report(State::Door(Door::Open));
+        door.link.report(State::Door(Door::Closed));
+        for _ in 0..128 {
+            bolt.link.report(State::Lock(Bolt::Locked));
+            bolt.link.report(State::Lock(Bolt::Unlocked));
+        }
+        let state = |state: &str| json!({"name":"sea-door","label":"Sea door","room":"Hall","kind":"door","state":state});
+        let first = |value| {
+            format!(
+                "event: all\ndata: {}\n\n",
+                json!({"devices":[state(value)]})
+            )
+        };
+        assert_eq!(event(&mut body).await, first("unknown"));
+        for value in ["open", "closed"] {
+            assert_eq!(
+                event(&mut body).await,
+                format!("event: device\ndata: {}\n\n", state(value))
+            );
+        }
+        // The ordinary place is free. The clock passes the ordinary deadline without a change.
+        assert_eq!(places.available_permits(), 1);
+        for _ in 0..3 {
+            assert_eq!(event(&mut body).await, ": still here\n\n");
+        }
+        // The connection gets no turn until the hub has already filled the queue.
+        for _ in 0..128 {
+            door.link.report(State::Door(Door::Open));
+            door.link.report(State::Door(Door::Closed));
+        }
+        door.link.report(State::Door(Door::Open));
+        let end = timeout(WRITE_WITHIN, body.frame()).await.unwrap();
+        assert!(!matches!(end, Some(Ok(_))));
+        let mut fresh = open().await.into_body();
+        assert_eq!(event(&mut fresh).await, first("open"));
+    }
 }

@@ -1,5 +1,6 @@
 //! Who may do what. Nothing is allowed unless a caller's own list says so.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use crate::device::{Command, Kind, Setting, Turn};
@@ -18,11 +19,19 @@ pub enum Permission {
     Pretend,
 }
 
+/// The devices a caller's permissions apply to. An empty list allows none.
+#[derive(Clone, Debug)]
+pub enum Devices {
+    All,
+    Only(BTreeSet<String>),
+}
+
 /// Someone or something that asks, with the list of what it may do.
 #[derive(Clone, Debug)]
 pub struct Caller {
     name: Arc<str>,
     may: Vec<Permission>,
+    devices: Devices,
 }
 
 /// An order for the bolt, already allowed.
@@ -63,11 +72,25 @@ pub enum Denied {
 
 impl Caller {
     #[must_use]
-    pub fn new(name: &str, may: &[Permission]) -> Self {
+    pub fn new(name: &str, may: &[Permission], devices: Devices) -> Self {
         Self {
             name: name.into(),
             may: may.to_vec(),
+            devices,
         }
+    }
+
+    #[must_use]
+    pub fn includes(&self, name: &str) -> bool {
+        match &self.devices {
+            Devices::All => true,
+            Devices::Only(names) => names.contains(name),
+        }
+    }
+
+    #[must_use]
+    pub fn sees_device(&self, name: &str, kind: Kind) -> bool {
+        self.includes(name) && self.sees(kind)
     }
 
     #[must_use]

@@ -8,8 +8,9 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use house::keys::{KeyHash, new_key};
-use house::{Hub, Settings, http};
-use rules::{Kind, State};
+use house::pretend::Pretend;
+use house::{Hub, SendError, Settings, http};
+use rules::{Command as Order, Kind, Setting, State};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -21,13 +22,14 @@ struct Service {
 }
 
 impl Service {
-    /// The example, with these callers: a name, a key and what each may do.
-    async fn start(callers: &[(&str, &str, &str)]) -> Self {
+    /// The example, with each caller's name, key, permissions and devices.
+    async fn start(callers: &[(&str, &str, &str, &str)]) -> Self {
         let mut settings = EXAMPLE.to_owned();
-        for (name, key, may) in callers {
+        for (name, key, may, devices) in callers {
             let hash = KeyHash::of(key).to_hex();
-            settings +=
-                &format!("\n[[callers]]\nname = \"{name}\"\nkey_hash = \"{hash}\"\nmay = {may}\n");
+            settings += &format!(
+                "\n[[callers]]\nname = \"{name}\"\nkey_hash = \"{hash}\"\nmay = {may}\ndevices = {devices}\n"
+            );
         }
         let hub = Hub::start(Settings::parse(&settings).unwrap()).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -68,11 +70,12 @@ fn status(answer: &str) -> &str {
 }
 
 const EVERYTHING: &str = r#"["read", "control", "lock", "unlock", "pretend"]"#;
+const ALL: &str = r#""all""#;
 
 #[tokio::test]
 async fn starts_from_the_example_and_answers() {
     let key = new_key().unwrap();
-    let service = Service::start(&[("captain", &key, EVERYTHING)]).await;
+    let service = Service::start(&[("captain", &key, EVERYTHING, ALL)]).await;
     service.ready().await;
     let sure = r#"{"fails_percent": 0}"#;
     for device in ["gull-fan", "barnacle-bolt"] {
@@ -122,12 +125,13 @@ async fn starts_from_the_example_and_answers() {
 
 #[tokio::test]
 async fn only_a_key_opens_the_api_and_only_as_far_as_it_may() {
-    let [captain, guest, mate, button] = std::array::from_fn(|_| new_key().unwrap());
+    let [captain, guest, mate, button, keeper] = std::array::from_fn(|_| new_key().unwrap());
     let service = Service::start(&[
-        ("captain", &captain, EVERYTHING),
-        ("guest", &guest, r#"["read", "control", "pretend"]"#),
-        ("mate", &mate, r#"["read", "lock"]"#),
-        ("button", &button, r#"["control"]"#),
+        ("captain", &captain, EVERYTHING, ALL),
+        ("guest", &guest, r#"["read", "control", "pretend"]"#, ALL),
+        ("mate", &mate, r#"["read", "lock"]"#, ALL),
+        ("button", &button, r#"["control"]"#, ALL),
+        ("keeper", &keeper, EVERYTHING, r#"["barnacle-bolt"]"#),
     ])
     .await;
     service.ready().await;
@@ -136,6 +140,7 @@ async fn only_a_key_opens_the_api_and_only_as_far_as_it_may() {
     for key in ["", "house_0000", &KeyHash::of(&captain).to_hex()] {
         for request in [
             "GET /devices",
+            "GET /changes",
             "PATCH /devices/barnacle-bolt",
             "GET /nothing",
         ] {
@@ -144,22 +149,52 @@ async fn only_a_key_opens_the_api_and_only_as_far_as_it_may() {
         }
     }
 
-    // For a guest the lock is the same as a device that doesn't exist.
-    for method in ["GET /devices", "PATCH /devices", "POST /pretend"] {
-        for body in [
-            "",
-            "nonsense",
-            r#"{"state": "unlocked"}"#,
-            r#"{"jams": true}"#,
-        ] {
-            let lock = format!("{method}/barnacle-bolt");
-            let lock = service.ask(&guest, &lock, body).await;
-            let nothing = format!("{method}/nothing-here");
-            let nothing = service.ask(&guest, &nothing, body).await;
-            assert_eq!(status(&lock), "404");
-            assert_eq!(lock, nothing);
+    // Neither the permissions nor the list can be bypassed, even with a bad body.
+    for (key, hidden) in [
+        (&guest, "barnacle-bolt"),
+        (&keeper, "driftwood-door"),
+        (&keeper, "gull-fan"),
+    ] {
+        for method in ["GET /devices", "PATCH /devices", "POST /pretend"] {
+            for body in [
+                "",
+                "nonsense",
+                r#"{"state": "unlocked"}"#,
+                r#"{"jams": true}"#,
+                r#"{"state":{"on":true}}"#,
+                r#"{"door":"open"}"#,
+            ] {
+                let answer = service.ask(key, &format!("{method}/{hidden}"), body).await;
+                let nothing = service
+                    .ask(key, &format!("{method}/nothing-here"), body)
+                    .await;
+                assert_eq!(status(&answer), "404");
+                assert_eq!(answer, nothing);
+            }
         }
     }
+    let listed = service.ask(&keeper, "GET /devices", "").await;
+    let lock = service.ask(&keeper, "GET /devices/barnacle-bolt", "").await;
+    assert_eq!(status(&lock), "200");
+    assert_eq!(
+        listed.lines().last().unwrap(),
+        format!(r#"{{"devices":[{}]}}"#, lock.lines().last().unwrap())
+    );
+    assert!(!listed.contains("driftwood-door"));
+    // A front end that skips the HTTP kind check still can't reach either device.
+    let front = service.hub.front("keeper").unwrap();
+    let fan = Order::Set(Setting::Fan {
+        on: Some(true),
+        speed: None,
+    });
+    assert_eq!(
+        front.send("gull-fan", fan).await,
+        Err(SendError::NoSuchDevice)
+    );
+    assert_eq!(
+        front.pretend("driftwood-door", Pretend::Silent(true)),
+        Err(SendError::NoSuchDevice)
+    );
     let all = service.ask(&guest, "GET /devices", "").await;
     assert!(all.contains("gull-fan") && !all.contains("lock"), "{all}");
     let front = service.hub.front("guest").unwrap();
@@ -195,6 +230,7 @@ async fn only_a_key_opens_the_api_and_only_as_far_as_it_may() {
             "403",
         ),
         (&button, "GET /devices/gull-fan", "", "404"),
+        (&button, "GET /changes", "", "403"),
         (
             &button,
             "PATCH /devices/barnacle-bolt",
@@ -214,6 +250,17 @@ async fn only_a_key_opens_the_api_and_only_as_far_as_it_may() {
         .ask(&captain, "PATCH /devices/gull-fan", &large)
         .await;
     assert_eq!(status(&answer), "413");
+}
+
+#[test]
+fn each_key_needs_a_list_of_known_devices() {
+    let hash = KeyHash::of(&new_key().unwrap()).to_hex();
+    let caller = format!("{EXAMPLE}\n[[callers]]\nname = \"guest\"\nkey_hash = \"{hash}\"\n");
+    let accepts = |setting: &str| Settings::parse(&format!("{caller}{setting}")).is_ok();
+    assert!(!accepts(""));
+    assert!(!accepts(r#"devices = "everything""#));
+    assert!(!accepts(r#"devices = ["gull-fan", "nothing-here"]"#));
+    assert!(accepts("devices = []"));
 }
 
 #[test]
@@ -281,6 +328,8 @@ fn refuses_settings_that_make_no_sense() {
         ("at = \"10:30\"", "at = \"23:51\""),
         ("name = \"mermaid-fan\"", "name = \"gull-fan\""),
         ("name = \"mermaid-fan\"", "name = \"Mermaid Fan\""),
+        ("label = \"Ceiling fan\"", r#"label = "Fan\nLamp""#),
+        ("room = \"Hall\"", r#"room = "Hall\u0007""#),
         ("127.0.0.1:7118", "0.0.0.0:7118"),
         ("127.0.0.1:7118", "192.0.2.7:7118"),
         ("kind = \"fan\"", "kind = \"fan\"\ndimmable = false"),
@@ -303,7 +352,7 @@ fn refuses_settings_that_make_no_sense() {
         ),
         (
             "may = [\"read\", \"control\", \"lock\"]",
-            "key_hash = \"captain\"",
+            "may = [\"read\", \"control\", \"lock\"]\ndevices = \"all\"\nkey_hash = \"captain\"",
         ),
     ] {
         let changed = EXAMPLE.replacen(from, to, 1);
@@ -351,7 +400,7 @@ fn the_longest_time_until_somebody_hears_is_twelve_hours() {
 #[tokio::test]
 async fn a_connection_too_many_is_closed_at_once() {
     let captain = new_key().unwrap();
-    let service = Service::start(&[("captain", &captain, r#"["read"]"#)]).await;
+    let service = Service::start(&[("captain", &captain, r#"["read"]"#, ALL)]).await;
     let mut idle = Vec::new();
     for _ in 0..32 {
         idle.push(TcpStream::connect(service.address).await.unwrap());

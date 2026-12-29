@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
+use rules::access::Devices;
 use rules::heats_again::{self, HeatsAgain};
 use rules::lock::Limits;
 use rules::timed::{Days, Timed, WINDOW_SECONDS, Weekday};
@@ -178,6 +179,8 @@ impl Apple {
 
 pub(crate) struct DeviceSettings {
     pub name: Arc<str>,
+    pub label: Arc<str>,
+    pub room: Option<Arc<str>>,
     pub role: Role,
     /// `false`: a light that can't dim.
     pub dimmable: bool,
@@ -281,6 +284,8 @@ struct WarningsEntry {
 #[serde(deny_unknown_fields)]
 struct DeviceEntry {
     name: String,
+    label: Option<String>,
+    room: Option<String>,
     kind: KindEntry,
     door: Option<String>,
     silent_after_minutes: Option<u64>,
@@ -488,8 +493,16 @@ struct AutoLockEntry {
 struct CallerEntry {
     name: String,
     key_hash: Option<String>,
+    devices: Option<DeviceList>,
     #[serde(default)]
     may: Vec<PermissionEntry>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum DeviceList {
+    Word(String),
+    Names(Vec<String>),
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -577,7 +590,7 @@ impl Settings {
             .iter()
             .map(|device| file.device(device))
             .collect::<Result<_, _>>()?;
-        let callers = callers(&file.callers)?;
+        let callers = callers(&file)?;
         let zone = file.zone()?;
         Ok(Self {
             listen: file.listen,
@@ -608,6 +621,19 @@ impl File {
 
     fn device(&self, entry: &DeviceEntry) -> Result<DeviceSettings, BadSettings> {
         let name = &entry.name;
+        for (field, text) in [("label", &entry.label), ("room", &entry.room)] {
+            let Some(text) = text else { continue };
+            if text.trim().is_empty()
+                || text.chars().count() > 64
+                || text
+                    .chars()
+                    .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+            {
+                return bad(format!(
+                    "{name}: `{field}` is one line of 1 to 64 characters"
+                ));
+            }
+        }
         let max_age = match entry.silent_after_minutes {
             Some(minutes) => Some(minutes_between(name, minutes, 1, 24 * 60)?),
             None => None,
@@ -698,6 +724,12 @@ impl File {
         }
         Ok(DeviceSettings {
             name: name.as_str().into(),
+            label: entry
+                .label
+                .clone()
+                .unwrap_or_else(|| crate::apple::title(name))
+                .into(),
+            room: entry.room.as_deref().map(Arc::from),
             role,
             dimmable: entry.dimmable.unwrap_or(true),
         })
@@ -900,7 +932,7 @@ impl File {
             if *id < 2 || !seen.insert(id) {
                 return bad(format!("{name}: `homekit_id` is 2 or more, and used once"));
             }
-            if !caller.caller.sees(*kind) {
+            if !caller.caller.sees_device(name, *kind) {
                 return bad(format!("homekit: {} may not see {name}", entry.caller));
             }
         }
@@ -1145,15 +1177,11 @@ fn ordinary(kind: Kind, max_age: Option<Duration>) -> Role {
     Role::Ordinary { kind, max_age }
 }
 
-fn callers(entries: &[CallerEntry]) -> Result<Vec<Known>, BadSettings> {
+fn callers(file: &File) -> Result<Vec<Known>, BadSettings> {
     let mut known: Vec<Known> = Vec::new();
-    for entry in entries {
+    for entry in &file.callers {
         let name = &entry.name;
         let may: Vec<Permission> = entry.may.iter().map(|&may| may.into()).collect();
-        let caller = Caller::new(name, &may);
-        if caller.may(Permission::Unlock) && !caller.may(Permission::Lock) {
-            return bad(format!("caller {name}: `unlock` needs `lock` too"));
-        }
         let key = match &entry.key_hash {
             None => None,
             Some(hex) => match KeyHash::parse(hex) {
@@ -1163,6 +1191,42 @@ fn callers(entries: &[CallerEntry]) -> Result<Vec<Known>, BadSettings> {
         };
         if key.is_some() && known.iter().any(|other| other.key == key) {
             return bad(format!("caller {name}: somebody else has this key"));
+        }
+        let devices = match &entry.devices {
+            Some(DeviceList::Word(word)) if word == "all" => Devices::All,
+            Some(DeviceList::Names(names)) => {
+                unique("device on a caller's list", names)?;
+                for device in names {
+                    if !file.devices.iter().any(|entry| entry.name == *device) {
+                        return bad(format!("caller {name}: there is no device {device}"));
+                    }
+                }
+                Devices::Only(names.iter().cloned().collect())
+            }
+            None if key.is_none() => {
+                if file
+                    .homekit
+                    .as_ref()
+                    .is_some_and(|apple| apple.caller == *name)
+                {
+                    let shown = file
+                        .devices
+                        .iter()
+                        .filter(|device| device.homekit_id.is_some());
+                    Devices::Only(shown.map(|device| device.name.clone()).collect())
+                } else {
+                    Devices::Only(Default::default())
+                }
+            }
+            _ => {
+                return bad(format!(
+                    "caller {name}: set `devices` to \"all\" or a list of names"
+                ));
+            }
+        };
+        let caller = Caller::new(name, &may, devices);
+        if caller.may(Permission::Unlock) && !caller.may(Permission::Lock) {
+            return bad(format!("caller {name}: `unlock` needs `lock` too"));
         }
         known.push(Known {
             caller: Arc::new(caller),
