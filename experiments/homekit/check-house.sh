@@ -16,10 +16,10 @@ cd "$here/../.."
 cargo build -q --locked -p house
 # The example, but Apple Home may unlock too, and everything it writes is in a folder that goes away.
 sed -e "s|127.0.0.1:7117|127.0.0.1:$((port + 1))|" -e "s|127.0.0.1:7118|127.0.0.1:$port|" -e "s|\"data/|\"$tmp/|" \
-  -e 's|^may = \["read", "control", "lock"\]|may = ["read", "control", "lock", "unlock"]|' \
+  -e '/^name = "homekit"$/,/^\[\[callers\]\]$/s|^may = \["read", "control", "lock"\]|may = ["read", "control", "lock", "unlock"]|' \
   examples/tide-cottage.toml >"$tmp/house.toml"
 key=$(target/debug/house new-key | tee "$tmp/key" | sed -n 's/^key, .*: //p')
-printf '\n[[callers]]\nname = "captain"\nmay = ["read", "control", "lock", "unlock", "pretend"]\nkey_hash = "%s"\n' \
+printf '\n[[callers]]\nname = "captain"\ndevices = "all"\nmay = ["read", "control", "lock", "unlock", "pretend"]\nkey_hash = "%s"\n' \
   "$(sed -n 's/^key_hash.*: //p' "$tmp/key")" >>"$tmp/house.toml"
 target/debug/house new-bridge "$tmp/house.toml" >/dev/null
 target/debug/house run "$tmp/house.toml" 2>"$tmp/log" &

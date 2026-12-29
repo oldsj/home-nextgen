@@ -23,6 +23,7 @@ time_zone = "Atlantic/Azores"
 # clock_is_set_file = "/run/systemd/timesync/synchronized"
 
 # --- Devices. Names are lower-case letters, digits and dashes.
+# The screens show the label, or the name with spaces and one capital, and the room if given.
 #
 # Apple Home shows the ones with a `homekit_id`: 2 or more, and never the same number for another
 # device later, because it hangs rooms and scenes on it.
@@ -34,31 +35,43 @@ time_zone = "Atlantic/Azores"
 
 [[devices]]
 name = "gull-fan"
+label = "Ceiling fan"
+room = "Deck"
 kind = "fan"
 homekit_id = 2
 
 [[devices]]
 name = "porthole-fan"
+label = "Ceiling fan"
+room = "Den"
 kind = "fan"
 homekit_id = 3
 
 [[devices]]
 name = "mermaid-fan"
+label = "Ceiling fan"
+room = "Kitchen"
 kind = "fan"
 homekit_id = 4
 
 [[devices]]
 name = "jellyfish-lamp"
+label = "Lamp"
+room = "Deck"
 kind = "light"
 homekit_id = 5
 
 [[devices]]
 name = "lantern-fish"
+label = "Lantern"
+room = "Den"
 kind = "light"
 homekit_id = 6
 
 [[devices]]
 name = "whale-kettle"
+label = "Kettle"
+room = "Kitchen"
 kind = "plug"
 homekit_id = 7
 # It says how many watts it uses, and a rule below wants to know. Only on Zigbee, so as long as this is a
@@ -67,6 +80,8 @@ has_meter = true
 
 [[devices]]
 name = "driftwood-door"
+label = "Cottage door"
+room = "Hall"
 kind = "door"
 homekit_id = 8
 # Without a report for this long, nobody knows whether the door is closed.
@@ -74,6 +89,8 @@ silent_after_minutes = 5
 
 [[devices]]
 name = "barnacle-bolt"
+label = "Cottage door lock"
+room = "Hall"
 kind = "lock"
 homekit_id = 9
 door = "driftwood-door"
@@ -90,6 +107,8 @@ pretend = true
 
 [[devices]]
 name = "kelp-sink"
+label = "Sink leak sensor"
+room = "Kitchen"
 kind = "leak"
 homekit_id = 10
 # When it has said nothing for this long, that is a warning too: its battery may be empty.
@@ -252,7 +271,16 @@ setup_code_file = "data/setup-code"
 name = "homekit"
 may = ["read", "control", "lock"]
 
+# Each key needs `devices = "all"` or a list such as `devices = ["gull-fan", "jellyfish-lamp"]`.
+# Give the agent its own key by filling in the hash below. It can lock the door but never unlock it.
+[[callers]]
+name = "agent"
+# key_hash = "the 64 digits that `house new-key` prints"
+devices = "all"
+may = ["read", "control", "lock"]
+
 # [[callers]]
 # name = "captain"
 # key_hash = "the 64 digits that `house new-key` prints"
+# devices = "all"
 # may = ["read", "control", "lock", "unlock", "pretend"]

@@ -1,5 +1,6 @@
 //! Who may do what, for every possible list of permissions.
 
+use rules::access::Devices;
 use rules::{Allowed, Caller, Command, Denied, Kind, Level, Permission, Setting, Turn};
 
 const PERMISSIONS: [Permission; 5] = [
@@ -42,7 +43,7 @@ fn every_list_of_permissions_allows_only_what_it_says() {
             .enumerate()
             .filter_map(|(bit, permission)| (bits & (1 << bit) != 0).then_some(permission))
             .collect();
-        let caller = Caller::new("somebody", &may);
+        let caller = Caller::new("somebody", &may, Devices::All);
         let has = |permission| may.contains(&permission);
 
         for kind in KINDS {
@@ -87,7 +88,7 @@ fn every_list_of_permissions_allows_only_what_it_says() {
 
 #[test]
 fn the_right_permissions_are_enough() {
-    let everything = Caller::new("captain", &PERMISSIONS);
+    let everything = Caller::new("captain", &PERMISSIONS, Devices::All);
     for (kind, command) in [
         (Kind::Fan, commands()[0]),
         (Kind::Light, commands()[1]),

@@ -261,7 +261,7 @@ fn every_order_to_a_bolt_is_in_the_log() {
             {{ name = "sea-door", kind = "door", silent_after_minutes = 5 }},
             {{ name = "sea-bolt", kind = "lock", door = "sea-door", silent_after_minutes = 5, pretend = true }},
         ]
-        callers = [{{ name = "captain", key_hash = "{}", may = ["read", "lock", "unlock"] }}]
+        callers = [{{ name = "captain", key_hash = "{}", devices = "all", may = ["read", "lock", "unlock"] }}]
         "#,
         KeyHash::of(&key).to_hex()
     );
@@ -314,6 +314,7 @@ async fn only_the_app_hears_about_a_tv() {
         [[callers]]
         name = "captain"
         key_hash = "{}"
+        devices = "all"
         may = ["read", "control", "lock", "unlock", "pretend"]
         [screen_time]
         send_to = "http://{}/tv"

@@ -30,7 +30,7 @@ const HOUSE: &str = r#"
     auto_lock = [{ lock = "sea-bolt", delay_minutes = 10 }]
     time_zone = "UTC"
     timed = [{ name = "sea-morning", at = "10:30", turn = "off", devices = ["sea-fan"] }]
-    callers = [{ name = "captain", may = ["read", "control", "lock", "unlock"] }]
+    callers = [{ name = "captain", devices = "all", may = ["read", "control", "lock", "unlock"] }]
 "#;
 const MINUTE: Duration = Duration::from_secs(60);
 
@@ -574,7 +574,7 @@ async fn a_house_with_warnings_in_its_settings_sends_them() {
     let (key, still_here) = (secret(KEY), secret(&format!("http://{address}/still-here")));
     let settings = format!(
         r#"{HOUSE}
-        callers = [{{ name = "tester", may = ["read", "pretend"] }}]
+        callers = [{{ name = "tester", devices = "all", may = ["read", "pretend"] }}]
         [warnings]
         send_to = "http://{address}/tide-cottage"
         key_file = {key:?}
