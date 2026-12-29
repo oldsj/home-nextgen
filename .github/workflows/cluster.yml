@@ -42,6 +42,9 @@ jobs:
             --memory 64m -v "$PWD/examples:/examples:ro" house run /examples/tide-cottage.toml
           sleep 1
           docker exec house /house alive /examples/tide-cottage.toml || { docker logs house; exit 1; }
+          # It ends by itself, though it is the first process. Otherwise this is 137, after ten seconds.
+          docker stop house
+          test "$(docker inspect -f '{{.State.ExitCode}}' house)" = 0
 
   chart:
     runs-on: ubuntu-24.04
