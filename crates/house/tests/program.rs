@@ -195,6 +195,37 @@ fn a_check_changes_nothing() {
     std::fs::remove_dir_all(folder).unwrap();
 }
 
+/// Kubernetes restarts what isn't alive. That must never happen because of Apple Home or a device.
+#[test]
+fn without_apple_home_it_is_alive_but_not_ready() {
+    let free = || std::net::TcpListener::bind("127.0.0.1:0").and_then(|it| it.local_addr());
+    let (api, homekit) = (free().unwrap(), free().unwrap());
+    let settings = format!(
+        r#"
+        listen = "{api}"
+        callers = [{{ name = "apple", may = ["read", "control"] }}]
+        devices = [{{ name = "sea-fan", kind = "fan", homekit_id = 2 }}]
+        [homekit]
+        name = "Tide Cottage"
+        listen = "{homekit}"
+        caller = "apple"
+        state_file = "not-there/bridge.json"
+        setup_code_file = "not-there/setup-code"
+        "#
+    );
+    let house = House::start("probe", &settings);
+    assert!(house.says("not in Apple Home").is_some());
+    let is = |what: &str| {
+        let mut program = Command::new(env!("CARGO_BIN_EXE_house"));
+        let done = program.arg(what).arg(&house.settings).output().unwrap();
+        done.status.success()
+    };
+    assert!(is("alive") && !is("ready"));
+    // It only looks whether something listens there, on this computer.
+    let _apple_home = std::net::TcpListener::bind(homekit).unwrap();
+    assert!(is("ready"));
+}
+
 #[test]
 fn every_order_to_a_bolt_is_in_the_log() {
     let key = new_key().unwrap();

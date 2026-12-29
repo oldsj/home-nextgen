@@ -26,6 +26,7 @@ pub mod keys;
 mod lines;
 mod outside;
 pub mod pretend;
+pub mod probe;
 mod radio;
 mod screen_time;
 mod secrets;

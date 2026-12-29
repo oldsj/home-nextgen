@@ -1,5 +1,7 @@
 //! - `house run SETTINGS` runs the service.
 //! - `house check SETTINGS` says whether it would start with these, and changes nothing.
+//! - `house alive SETTINGS` says whether the service that runs with these answers.
+//! - `house ready SETTINGS` says that too, and whether Apple Home can reach it.
 //! - `house new-key` makes a key for a caller.
 //! - `house new-bridge SETTINGS` makes the bridge for Apple Home and its setup code, once.
 //! - `house forget-controllers SETTINGS` unpairs everyone, while the service is stopped.
@@ -10,7 +12,7 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use house::keys::{KeyHash, new_key};
-use house::{Hub, Settings, announcer, apple, http, warnings};
+use house::{Hub, Settings, announcer, apple, http, probe, warnings};
 use tokio::net::TcpListener;
 
 fn main() -> ExitCode {
@@ -19,6 +21,8 @@ fn main() -> ExitCode {
     let result = match args.as_slice() {
         ["run", path] => run(path),
         ["check", path] => check(path),
+        ["alive", path] => alive(path),
+        ["ready", path] => ready(path),
         ["new-key"] => print_new_key(),
         ["new-bridge", path] => new_bridge(path),
         ["forget-controllers", path] => forget_controllers(path),
@@ -26,9 +30,9 @@ fn main() -> ExitCode {
         // Only the service itself starts this: see `announcer`.
         ["announce", network] => announcer::announce(network).map_err(Into::into),
         _ => Err(
-            "usage: house run SETTINGS | house check SETTINGS | house new-key | \
-                  house new-bridge SETTINGS | house forget-controllers SETTINGS | \
-                  house test-warnings SETTINGS"
+            "usage: house run SETTINGS | house check SETTINGS | house alive SETTINGS | \
+                  house ready SETTINGS | house new-key | house new-bridge SETTINGS | \
+                  house forget-controllers SETTINGS | house test-warnings SETTINGS"
                 .into(),
         ),
     };
@@ -67,6 +71,16 @@ fn check(path: &str) -> Result<(), Box<dyn Error>> {
         println!("There is no [warnings], so nobody hears when something is wrong.");
     }
     Ok(())
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn alive(path: &str) -> Result<(), Box<dyn Error>> {
+    Ok(probe::alive(&read(path)?).await?)
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn ready(path: &str) -> Result<(), Box<dyn Error>> {
+    Ok(probe::ready(&read(path)?).await?)
 }
 
 fn new_bridge(path: &str) -> Result<(), Box<dyn Error>> {
