@@ -451,15 +451,12 @@ impl House {
     }
 
     /// The same for who reads and who listens. While an order is on its way, the target is where
-    /// that wants the bolt.
+    /// that wants the bolt, also when nobody knows where the bolt is.
     fn shown(&self, id: u64, state: State) -> Vec<Shown> {
         let mut states = states(state);
         if let Some(wanted) = open(&self.wanted).target(id) {
-            for state in &mut states {
-                if let Shown::LockTarget(target) = state {
-                    *target = wanted;
-                }
-            }
+            states.retain(|state| !matches!(state, Shown::LockTarget(_)));
+            states.push(Shown::LockTarget(wanted));
         }
         states
     }
@@ -507,14 +504,18 @@ async fn give<T: Send + 'static>(order: impl Future<Output = T> + Send + 'static
 impl Devices for House {
     async fn read(&self, id: u64, property: Property) -> Result<Shown, Refusal> {
         let device = self.device(id).ok_or(Refusal::Unreachable)?;
+        let states = self.shown(id, device.state);
         // An error, not a guess: Apple Home then says that it doesn't respond. Only whether a sensor
-        // works is known even then.
+        // works is known even then, and where an order on its way wants the bolt.
         let is_status = matches!(property, Property::Working | Property::Fault);
-        if device.state.is_unknown() && !is_status {
+        let is_wanted = states
+            .iter()
+            .any(|state| state.property() == Property::LockTarget);
+        if device.state.is_unknown() && !is_status && !is_wanted {
             return Err(Refusal::Unreachable);
         }
-        let mut states = self.shown(id, device.state).into_iter();
         states
+            .into_iter()
             .find(|state| state.property() == property)
             .ok_or(Refusal::Unreachable)
     }
@@ -848,12 +849,14 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn an_accepted_order_that_fails_or_is_replaced_goes_back_to_what_is() {
-        const IS_LOCKED: Shown = Shown::Lock(LockState::Locked);
         const IS_UNLOCKED: Shown = Shown::Lock(LockState::Unlocked);
         let (house, mut listener, captain) = house("captain");
         sleep(Duration::from_secs(2)).await;
         assert_eq!(house.write(BOLT, UNLOCKED).await, Ok(()));
-        assert_eq!(listener.hear(&house).await, [IS_LOCKED, UNLOCKED]);
+        // The bolt is moving, so it isn't known to be locked any more.
+        let unlocking = [Shown::Lock(LockState::Unknown), UNLOCKED];
+        assert_eq!(listener.hear(&house).await, unlocking);
+        assert_eq!(read_bolt(&house).await, unlocking);
         sleep(Duration::from_secs(2)).await;
         assert_eq!(listener.hear(&house).await, [IS_UNLOCKED, UNLOCKED]);
 

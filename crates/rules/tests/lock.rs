@@ -210,6 +210,8 @@ struct Witness {
     lately: Lately,
     /// The bolt was out in an open door, and since then it wasn't seen unlocked.
     may_lean: bool,
+    /// When a driver last took an order to unlock.
+    unlock_taken: Option<u64>,
 }
 
 /// When the door was last known to be locked, on a clock that only ever goes on.
@@ -236,6 +238,7 @@ struct Seen {
     in_vain: u64,
     not_locked: u64,
     leaned: u64,
+    unlocking: u64,
 }
 
 impl Witness {
@@ -252,11 +255,22 @@ impl Witness {
             touched: START,
             lately: Lately::default(),
             may_lean: false,
+            unlock_taken: None,
         }
     }
 
+    /// Where people may think that the bolt is. A "locked" from before an unlock is worth nothing to them. For the
+    /// rules, everything that the lock said still counts.
+    fn shown_bolt(&self, now: u64) -> Option<Bolt> {
+        let is_old = self
+            .unlock_taken
+            .is_some_and(|taken| !self.bolt.news_since(taken));
+        let bolt = self.bolt.now(now);
+        bolt.filter(|bolt| !is_old || *bolt != Bolt::Locked)
+    }
+
     fn is_locked(&self, now: u64) -> bool {
-        let is_so = (self.door.now(now), self.bolt.now(now));
+        let is_so = (self.door.now(now), self.shown_bolt(now));
         is_so == (Some(Door::Closed), Some(Bolt::Locked)) && !self.may_lean
     }
 
@@ -293,6 +307,7 @@ impl Witness {
                 if self.now < self.told {
                     self.touched = self.touched.min(self.now);
                     self.start_over();
+                    self.unlock_taken = None;
                 }
                 Event::Tick
             }
@@ -336,9 +351,6 @@ impl Witness {
 
         let door = self.door.now(self.now).unwrap_or_default();
         let bolt = self.bolt.now(self.now).unwrap_or_default();
-        if (keeper.door(), keeper.bolt()) != (door, bolt) {
-            return Err(format!("the witness knows {door:?} and {bolt:?}"));
-        }
         if bolt == Bolt::Locked || door == Door::Open {
             self.rule_orders = 0;
             self.jammed = false;
@@ -396,7 +408,15 @@ impl Witness {
         }
         if let (Step::Taken, Some(order)) = (step, &mut self.on_its_way) {
             order.taken.get_or_insert(self.now);
+            if order.turn == Turn::Unlock {
+                self.unlock_taken = Some(self.now);
+            }
         }
+        let shown = self.shown_bolt(self.now).unwrap_or_default();
+        if (keeper.door(), keeper.bolt()) != (door, shown) {
+            return Err(format!("the witness knows {door:?} and {shown:?}"));
+        }
+        seen.unlocking += u64::from(shown != bolt);
         // An order that can still move the bolt must be safe now, not only when it was given.
         if let Some(order) = self.on_its_way {
             let answer = self.answer(order);
@@ -614,6 +634,23 @@ fn every_sequence_from_the_last_try() {
     first.extend([CLOSED, UNLOCKED, SECOND]);
     let seen = every_sequence_after(&first, 5);
     assert!(seen.gave_up > 1000 && seen.not_confirmed > 1000, "{seen:?}");
+}
+
+/// A person's order to lock failed. Then the bolt was locked after all, and now a driver has an order to unlock.
+#[test]
+fn every_sequence_from_an_unlock_on_its_way() {
+    const LOCKED: Step = Step::Bolt(Bolt::Locked, 0);
+    let first = [
+        CLOSED,
+        Step::Person(Turn::Lock),
+        Step::Wait(CONFIRM),
+        CLOSED,
+        LOCKED,
+        Step::Person(Turn::Unlock),
+        Step::Taken,
+    ];
+    let seen = every_sequence_after(&first, 4);
+    assert!(seen.unlocking > 10_000 && seen.in_vain > 10_000, "{seen:?}");
 }
 
 #[test]

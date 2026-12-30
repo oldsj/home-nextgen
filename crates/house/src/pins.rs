@@ -728,6 +728,12 @@ pub(crate) mod tests {
             file.try_lock().is_ok()
         }
 
+        /// Whether a service has it.
+        pub fn is_in_use(&self) -> bool {
+            let file = File::open(beside(&self.pins(), SERVICE)).unwrap();
+            file.try_lock().is_err()
+        }
+
         pub fn allow(&self, mode: u32) {
             fs::set_permissions(self.pins(), fs::Permissions::from_mode(mode)).unwrap();
         }

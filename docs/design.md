@@ -175,7 +175,7 @@ It saves some power, and can't promise more. The watts come from Zigbee2MQTT, as
 
 **A clock that isn't right yet.** A small computer without a battery for its clock doesn't know the time after a power cut. It goes on from an old time, which looks fine, until it has asked the network. `clock_is_set_file` names a file that exists from then on, such as the one that systemd-timesyncd makes. Until it is there, no rule at a set time runs. The log says so once, and once more when they begin. Without the internet they never begin. Without the setting, the clock is trusted from the start.
 
-When the clock is set, it jumps, and that looks like a sleep. Everything is unknown until each device speaks again, orders on their way are dropped, auto-lock starts its delay again, and a leak sensor gets its whole quiet time again. An "off" still runs if its ten minutes aren't over, and an "on" whose time has passed is skipped. Before that, what a radio program says can come from "the future", and then it isn't believed. A warning may not get out either, because TLS needs the right date.
+When the clock is set, it jumps, and that looks like a sleep. Everything is unknown until each device speaks again, also for whoever asks first after it. Orders on their way are dropped, auto-lock starts its delay again, and a leak sensor gets its whole quiet time again. An "off" still runs if its ten minutes aren't over, and an "on" whose time has passed is skipped. Before that, what a radio program says can come from "the future", and then it isn't believed. A warning may not get out either, because TLS needs the right date.
 
 **Auto-lock.** Lock the door when, for the whole delay and without a break, the door was known to be closed and the bolt was known to be unlocked. What follows from that:
 
@@ -190,9 +190,11 @@ When the clock is set, it jumps, and that looks like a sleep. Everything is unkn
 
 A bolt that is already moving can't be called back. If the door opens in that second, the bolt comes out anyway.
 
+**Once a driver took an unlock, a "locked" from before that counts for nothing.** The bolt may be in by then. So it is `unknown`, in the API and in Apple Home, until the lock says something newer. With every unlock it is so for a moment. When the lock stays silent, the time below runs until somebody hears of it. An older "unlocked" after an order to lock does count: it is the careful answer, and auto-lock goes by it.
+
 **An open door isn't locked,** wherever the bolt is. And when the bolt was out in an open door and the sensor then says "closed", the door may only be leaning on its bolt. So from then on a bolt that is out counts as unlocked for everybody, until it was known to be unlocked once: the API says "unlocked" with `"bolt": "may_not_hold_door"`, and Apple Home shows "unlocked". A person's order to lock is answered with "unlock it once, then lock again". That is also what it costs when a door sensor flickers while the door is locked, or when its "closed" arrives only after the "locked" of somebody who turned the bolt by hand. Before a real lock, that delay has to be measured and allowed for. A restart forgets it.
 
-**When the door isn't known to be locked for too long,** somebody hears of it, whatever the reason: a sensor or a lock that is silent, a door that stands open, a clock that jumps all the time, a driver that ended, or no auto-lock. "Locked" means that the door is known to be closed and the bolt known to be locked, that the door doesn't lean on it, and it only counts once that was so for a minute without a break. The time is `alert_after_minutes` of the lock:
+**When the door isn't known to be locked for too long,** somebody hears of it, whatever the reason: a sensor or a lock that is silent, a door that stands open, a clock that jumps all the time, a driver that ended, or no auto-lock. "Locked" means that the door is known to be closed and the bolt known to be locked, that no driver took an unlock since the lock said so, that the door doesn't lean on the bolt, and it only counts once that was so for a minute without a break. The time is `alert_after_minutes` of the lock:
 
 - Auto-lock's delay and 120 more if it says nothing.
 - At least 10 more than the delay, so that all its tries come first.
@@ -215,12 +217,13 @@ When a person's order to lock fails, there is no waiting: somebody hears of it a
 8. After a sleep, or a clock that was set back, no order from before it is on its way.
 9. An order that ends in another way than in 5 gives the true reason: its time is up; it would lock, and the door is known to be open, or for a rule's order, wasn't known to be closed all the time or a report said otherwise; a person gave the next one; or it is from before a sleep or a clock that was set back.
 10. A person's order always goes out, unless it is to lock and the door is known to be open.
-11. When the door wasn't known to be locked, for a minute without a break, at any moment of the time in the settings, somebody should look, whatever the alert of 6 says. And at once when a person's order to lock fails, unless a person gave the next order. Both last until the door is known to be locked for that minute, and no longer. A bolt that was out in an open door doesn't count until it was known to be unlocked. No sleep, no clock that is set back, no silence and no shorter "locked" starts the time over.
+11. When the door wasn't known to be locked, for a minute without a break, at any moment of the time in the settings, somebody should look, whatever the alert of 6 says. And at once when a person's order to lock fails, unless a person gave the next order. Both last until the door is known to be locked for that minute, and no longer. A bolt that was out in an open door doesn't count until it was known to be unlocked. And once a driver took an order to unlock, a "locked" from before that doesn't count either. No sleep, no clock that is set back, no silence and no shorter "locked" starts the time over.
 
 "Known" means what the newest report says, if it isn't too old, isn't from the future, and nothing was thrown away since. "Three" is the number of tries in the settings. `history.rs` says all of this once more, exactly, in terms of what happened and not of what the code remembers.
 
-Five details:
+Six details:
 
+- A "locked" from before an unlock that a driver took counts for nothing in 11, and nobody is shown it any more. For everything else it counts as what the lock did say: auto-lock gets its new tries from it, the alert of 6 ends with it, and a bolt that was out in an open door still was. Otherwise auto-lock would lock less often, and 11 would miss a door that leans on its bolt.
 - Time alone tells the code nothing. When the last "closed" gets too old, a rule's order ends with the next event, and the hub sends one every second. The same goes for an order whose time is up.
 - "Last locked or open" is the time of the report that said so. So a late report of a jam can give an alert although the door stayed open after it: rather too often than too rarely.
 - A bolt that is known to be jammed counts as jammed now, even when that report is older than the door's last "open".
@@ -230,7 +233,7 @@ Five details:
 **What isn't proved:**
 
 - That these are the right promises, and enough of them. People have to read them.
-- The hub's part: who asked, the time stamps, a sleep, the right door, the number of tries, the times in the settings, that a late unlock isn't handed over and one right after a sleep is refused, an event every second, that it keeps one keeper from start to end, and that a driver gets a live order once and one that has ended never. That is tested.
+- The hub's part: who asked, the time stamps, a sleep, the right door, the number of tries, the times in the settings, that a late unlock isn't handed over and one right after a sleep is refused, an event every second, a look at the clocks before anybody reads, that it keeps one keeper from start to end, and that a driver gets a live order once and one that has ended never. That is tested.
 - The drivers, and what the lock and the sensors say.
 - `rules::lock`, the way in. It only turns times into numbers and orders into `BoltOrder`s and back. Without a person's order it can't make an unlock, whatever `crates/bolt` says.
 - The prover itself, and the compiler.
@@ -433,7 +436,7 @@ While the files in `[pins]` aren't right, a check answers `pins_off`, because no
 
 We speak HomeKit's own protocol, with our own small server in Rust. [homekit.md](homekit.md) has the comparison, the numbers and what isn't proven yet.
 
-Apple Home has no word for a door that nobody hears from. Whoever asks gets an error. Who only listens is told that the sensor doesn't work, and the same goes for a leak sensor. Whether the Home app shows that, we don't know yet: it may keep showing the last known state until it asks again. For the bolt there is a word, and it is sent. A bolt that [may not hold the door](#the-rules) is "unlocked" there, so a tap asks to lock, and that is refused. To pull the bolt back in, turn it by hand or use the API.
+Apple Home has no word for a door that nobody hears from. Whoever asks gets an error. Who only listens is told that the sensor doesn't work, and the same goes for a leak sensor. Whether the Home app shows that, we don't know yet: it may keep showing the last known state until it asks again. For the bolt there is a word, and it is sent. With each unlock the bolt is unknown for a moment, too. While an order from Apple Home is on its way, whoever asks hears that word as well, and no error, and where the order wants the bolt. A bolt that [may not hold the door](#the-rules) is "unlocked" there, so a tap asks to lock, and that is refused. To pull the bolt back in, turn it by hand or use the API.
 
 ## The cloud: only warnings and screen time
 
@@ -475,6 +478,6 @@ What a garage door and an alarm need, on top of what the lock's driver does:
 - **An order that only opens.** Many openers have one button for both ways. An opener like that could close the door on somebody, so it can't be used.
 - **A sensor on the door** that says whether it is closed, and one that sees whether somebody stands under it, before anything here may close it.
 - **More time.** A real door can take longer than the 20 seconds after which an order is "not confirmed".
-- **An alarm that never falls silent when it is told to be on.** The house doesn't send that to one that is known to ring. But it can begin to ring while the order is on its way.
+- **An alarm that never falls silent when it is told to be on.** The house doesn't send that to one that is known to ring. But it can begin to ring while the order is on its way. And when a driver took an order to turn it off, after a right PIN, and the alarm never answered, its state is unknown. Then an order to turn it on does go out, although it may still ring.
 - **An alarm that is quick to go off.** An order to turn it on that waits behind a slow one to turn it off is over after 4 seconds. The same happens when the alarm says once more that it rings in between. Then it ends off, although the newest order was to turn it on. Whoever asked hears that it failed.
 - **Somebody who hears of it:** a warning on the phone when it rings, and when it was quiet for too long.

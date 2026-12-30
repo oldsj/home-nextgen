@@ -239,6 +239,33 @@ impl History {
         0 <= k < self.last().acts.len() && self.last().acts[k] == Act::End(outcome) && self.order_after(k) == Some(order)
     }
 
+    /// When a driver last took an order to unlock. `None`: never, or not since the clock was set back.
+    pub open spec fn unlock_taken(self) -> Option<u64>
+        decreases self.moments.len(),
+    {
+        if self.moments.len() == 0 || self.went_back(self.end()) {
+            None
+        } else if self.last().event is Taken && (self.on_its_way() matches Some(order) && order.turn is Unlock) {
+            Some(self.last().now)
+        } else {
+            self.before().unlock_taken()
+        }
+    }
+
+    /// A driver took an order to unlock, and there is no news about the bolt from after that. So the bolt may be in by now,
+    /// whatever was known before.
+    pub open spec fn may_have_unlocked(self) -> bool {
+        self.unlock_taken() matches Some(taken) && self.newest_at(about_bolt()) <= taken
+    }
+
+    /// The same as `bolt_known`, but such an unlock ends a "locked". This is what people are told, and what 11 goes by.
+    ///
+    /// Everything else goes by `bolt_known`, and so counts what the lock did say: a rule gets its new tries from a "locked", an
+    /// alert ends with it, and a bolt that was out in an open door still was.
+    pub open spec fn bolt_still_known(self, time: int, state: Bolt) -> bool {
+        self.bolt_known(time, state) && !(state is Locked && self.may_have_unlocked())
+    }
+
     /// Its driver took this order at moment `t`.
     pub open spec fn was_taken(self, order: Order, t: int) -> bool {
         order.given < t <= self.end() && self.moments[t].event is Taken
@@ -382,10 +409,10 @@ impl History {
             || self.door_known(self.now(), Door::Open) && self.bolt_known(self.now(), Bolt::Locked))
     }
 
-    /// At this time, the door is known to be closed and the bolt to be locked, and the bolt holds the door. Nothing less will do: a
-    /// bolt can be out in an open door, and then the lock says "locked" too.
+    /// At this time, the door is known to be closed and the bolt to be locked, also after the last unlock, and the bolt holds the
+    /// door. Nothing less will do: a bolt can be out in an open door, and then the lock says "locked" too.
     pub open spec fn is_locked(self, time: int) -> bool {
-        self.door_known(time, Door::Closed) && self.bolt_known(time, Bolt::Locked) && !self.may_lean_on_bolt()
+        self.door_known(time, Door::Closed) && self.bolt_still_known(time, Bolt::Locked) && !self.may_lean_on_bolt()
     }
 
     /// For how long the door has been known to be locked by now, without a break: right after each moment, and all the time up to

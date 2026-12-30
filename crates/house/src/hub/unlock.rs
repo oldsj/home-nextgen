@@ -569,6 +569,18 @@ mod tests {
             Self::new(folder)
         }
 
+        /// Waits until the next one can have the file. A save in the background can outlive this one, and needs it.
+        pub async fn ends(self, folder: &Folder) {
+            drop(self);
+            // Of the real time, because the save runs on a thread of its own.
+            let began = std::time::Instant::now();
+            while folder.is_in_use() {
+                assert!(began.elapsed() < Duration::from_secs(10), "it never ends");
+                std::thread::sleep(Duration::from_millis(1));
+                tokio::task::yield_now().await;
+            }
+        }
+
         pub fn front(&self, name: &str) -> Front {
             self.hub.front(name).unwrap()
         }
@@ -815,7 +827,7 @@ mod tests {
         }
         assert_eq!(house.turned(), None);
         // The count outlives a restart.
-        drop(house);
+        house.ends(&folder).await;
         let mut house = House::new(&folder);
         let ticket = house.ticket("wall").await;
         let entered = house.enter("wall", ticket, RIGHT);
@@ -892,7 +904,7 @@ mod tests {
         is_saved(&folder, |saved| saved.waited >= Duration::from_secs(9 * 60)).await;
         assert_eq!((house.wrong_so_far(), house.turned()), (5, None));
 
-        drop(house);
+        house.ends(&folder).await;
         let mut house = House::new(&folder);
         let Err(PinError::Paused { left }) = house.front("wall").ticket("sea-bolt").await else {
             panic!("a ticket in a pause");
@@ -924,7 +936,7 @@ mod tests {
         house.seconds(10 * 60).await;
         let waited = |saved: &Saved| saved.screens.get("phone").map(|it| it.waited.as_secs());
         is_saved(&folder, |saved| waited(&saved) >= Some(9 * 60)).await;
-        drop(house);
+        house.ends(&folder).await;
 
         // While it is gone from the settings, its count stays. A new name starts with none.
         let renamed = settings_text(&folder).replacen("\"phone\"", "\"tablet\"", 1);
@@ -932,7 +944,7 @@ mod tests {
         assert_eq!(house.right("tablet").await, 0);
         house.seconds(10 * 60).await;
         house.wrong("tablet").await;
-        drop(house);
+        house.ends(&folder).await;
         let mut house = House::new(&folder);
         let left = pause(&house).await;
         assert!((5 * 60 - 1..=6 * 60).contains(&left), "{left}");
@@ -1070,7 +1082,7 @@ mod tests {
         for _ in 0..5 {
             house.wrong("wall").await;
         }
-        drop(house);
+        house.ends(&folder).await;
         let house = House::new(&folder);
         house.hub.tick(NOON);
         let counts = async {
@@ -1203,7 +1215,7 @@ mod tests {
         let other = House::new(&folder);
         let ticket = other.front("wall").ticket("sea-bolt").await;
         assert_eq!(ticket.err(), Some(PinError::Off));
-        drop(house);
+        house.ends(&folder).await;
         other.ticket("wall").await;
     }
 

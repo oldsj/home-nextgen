@@ -44,7 +44,11 @@ impl Memory {
     }
 
     pub(crate) open spec fn known_locked(self) -> bool {
-        self.known_door() == Some(Door::Closed) && self.known_bolt() == Some(Bolt::Locked) && !self.may_lean
+        self.known_door() == Some(Door::Closed) && self.known_bolt() == Some(Bolt::Locked) && !self.may_be_in() && !self.may_lean
+    }
+
+    pub(crate) open spec fn may_be_in(self) -> bool {
+        self.unlock_taken matches Some(taken) && self.bolt.at <= taken
     }
 
     pub(crate) open spec fn known_bolt(self) -> Option<Bolt> {
@@ -58,7 +62,8 @@ impl Memory {
 
     pub(crate) open spec fn starts(self, now: u64) -> (Self, Seq<Act>) {
         let (keeper, acts) = if now < self.now {
-            self.fresh().forgets(now, seq![])
+            let (keeper, acts) = self.fresh().forgets(now, seq![]);
+            (Memory { unlock_taken: None, ..keeper }, acts)
         } else {
             (self.fresh(), seq![])
         };
@@ -111,15 +116,22 @@ impl Memory {
                 }
             },
             Event::Person(turn) => self.person_asks(turn, acts),
-            Event::Taken => match self.sent {
-                Some(sent) if sent.taken is None => (
-                    Memory { sent: Some(Sent { taken: Some(now), ..sent }), ..self },
-                    acts,
-                ),
-                _ => (self, acts),
-            },
+            Event::Taken => (self.takes(now), acts),
             Event::Forget => self.forgets(now, acts),
         }
+    }
+
+    pub(crate) open spec fn takes(self, now: u64) -> Self {
+        let unlock_taken = if self.sent matches Some(sent) && sent.turn is Unlock {
+            Some(now)
+        } else {
+            self.unlock_taken
+        };
+        let sent = match self.sent {
+            Some(sent) if sent.taken is None => Some(Sent { taken: Some(now), ..sent }),
+            _ => self.sent,
+        };
+        Memory { unlock_taken, sent, ..self }
     }
 
     pub(crate) open spec fn person_asks(self, turn: Turn, acts: Seq<Act>) -> (Self, Seq<Act>) {
@@ -380,7 +392,7 @@ impl Memory {
 
     pub(crate) open spec fn time_agrees(self, history: History) -> bool {
         &&& self.failed == history.a_lock_failed() && self.in_vain == history.was_asked_in_vain()
-        &&& self.may_lean == history.may_lean_on_bolt()
+        &&& self.may_lean == history.may_lean_on_bolt() && self.unlock_taken == history.unlock_taken()
         &&& 0 <= history.locked_for() && self.locked_for == capped(history.locked_for())
         &&& 0 <= history.not_locked_for() && self.not_locked_for == capped(history.not_locked_for())
     }
@@ -490,6 +502,7 @@ impl Memory {
             self.bolt == (Latest { value: None::<Bolt>, at: self.now, max_age: self.limits.bolt_max_age }),
             self.waiting_since is None && self.sent is None && self.tries == 0 && self.alert is None && self.good_at == self.now,
             self.locked_for == 0 && self.not_locked_for == 0 && !self.failed && !self.in_vain && !self.may_lean,
+            self.unlock_taken is None,
         ensures
             self.agrees(),
             self.history@.keeps_every_promise(),
@@ -519,6 +532,7 @@ impl Memory {
         assert(!history.a_lock_failed());
         assert(!history.bolt_known(history.now(), Bolt::Locked) && !history.before().may_lean_on_bolt());
         assert(!history.may_lean_on_bolt() && !history.is_locked(history.now()));
+        assert(history.before().unlock_taken() is None);
         assert(history.before().not_locked_for() == 0 && !history.before().was_asked_in_vain());
         assert(history.not_locked_for() == 0 && !history.was_asked_in_vain());
         assert(self.time_agrees(history));
@@ -539,6 +553,7 @@ impl Memory {
         ensures
             self.agrees() ==> forall|time: int, state: Bolt| #[trigger]
                 self.history@.bolt_known(time, state) <==> self.bolt.says(time) == Some(state),
+            self.agrees() ==> self.history@.newest_at(about_bolt()) == self.bolt.at,
     {
         if self.agrees() {
             known_is_remembered(self.bolt, about_bolt(), self.history@);
@@ -1075,7 +1090,7 @@ impl Memory {
                     assert(old.was_taken(order, old.end()) && old.moments[old.end()].now == now);
                     assert(keeper.sent_agrees(old));
                 } else {
-                    assert(keeper == self);
+                    assert(keeper.sent == self.sent && keeper.failed == self.failed);
                 }
                 assert(so_far(keeper, before, now, event, acts, seen));
             },
@@ -1264,6 +1279,7 @@ impl Memory {
                 let after = self.counts_time(passed, was_locked);
                 &&& after.same_sensors(self) && after.same_tries(self)
                 &&& after.sent == self.sent && after.failed == self.failed && after.waiting_since == self.waiting_since
+                &&& after.unlock_taken == self.unlock_taken
             }),
     {
     }
@@ -1489,6 +1505,12 @@ impl Memory {
     {
     }
 
+    proof fn taking_leaves_the_rest(self, now: u64)
+        ensures
+            self.takes(now).same_tries(self) && self.takes(now).same_sensors(self),
+    {
+    }
+
     /// What comes after the tries changes nothing about them.
     proof fn after_the_tries(self, now: u64, event: Event)
         ensures
@@ -1560,6 +1582,7 @@ impl Memory {
         hide(Memory::steps);
         hide(Memory::waits);
         hide(Memory::looks_after_order);
+        hide(Memory::takes);
         self.after_the_tries(now, event);
         let (one, acts1) = self.starts(now);
         let (two, acts2) = one.waits().looks_after_order(acts1);
@@ -1569,6 +1592,7 @@ impl Memory {
         self.waiting_next(now, event);
         one.some_steps_leave_tries(acts1);
         one.waits().some_steps_leave_tries(acts1);
+        two.taking_leaves_the_rest(now);
         three.some_steps_leave_tries(acts3);
         three.waits().some_steps_leave_tries(acts3);
         one.only_events_change_sensors(acts1);
@@ -1961,9 +1985,11 @@ impl Memory {
         self.knows_the_door();
         self.knows_the_bolt();
         self.order_stays(now, event);
+        self.unlock_next(now, event);
         self.sensors_next(now, event);
         earlier_moments_stay(before, next.last());
         assert(next.went_back(next.end()) == (now < self.now));
+        assert(after.unlock_taken == next.unlock_taken());
         assert(next.just_passed() == passed(self.now, now));
         assert(after.known_door() == Some(Door::Open) <==> next.door_known(next.now(), Door::Open));
         assert(after.known_bolt() == Some(Bolt::Unlocked) <==> next.bolt_known(next.now(), Bolt::Unlocked));
@@ -1976,6 +2002,71 @@ impl Memory {
         assert(after.may_lean == next.may_lean_on_bolt());
         assert(after.known_locked() == next.is_locked(next.now()));
         assert(before.moments.len() == 1 ==> before.locked_for() == 0);
+    }
+
+    /// A driver took an unlock when the event says so and an order to unlock is on its way. Nothing else changes when that was.
+    proof fn unlock_next(self, now: u64, event: Event)
+        requires
+            self.agrees(),
+        ensures
+            ({
+                let after = self.after(now, event);
+                after.unlock_taken == if now < self.now {
+                    None
+                } else if event is Taken && (after.sent matches Some(sent) && sent.turn is Unlock) {
+                    Some(now)
+                } else {
+                    self.unlock_taken
+                }
+            }),
+    {
+        hide(Memory::is_over);
+        hide(Memory::waits);
+        hide(Memory::looks_after_order);
+        hide(Memory::counts_tries);
+        hide(Memory::locks);
+        hide(Memory::counts_time);
+        self.order_before(now);
+        let (one, acts1) = self.starts(now);
+        let (two, acts2) = one.waits().looks_after_order(acts1);
+        let (three, acts3) = two.hears(now, event, acts2);
+        let (four, acts4) = three.waits().looks_after_order(acts3);
+        let six = four.counts_tries().locks(acts4).0;
+        one.few_steps_change_unlocks(acts1);
+        one.waits().few_steps_change_unlocks(acts1);
+        three.few_steps_change_unlocks(acts3);
+        three.waits().few_steps_change_unlocks(acts3);
+        four.few_steps_change_unlocks(acts4);
+        four.counts_tries().few_steps_change_unlocks(acts4);
+        six.only_counts(passed(self.now, now), one.known_locked());
+        if event is Taken && two.unlocks() {
+            two.taking_ends_no_unlock(now, acts3);
+        }
+    }
+
+    spec fn unlocks(self) -> bool {
+        self.sent matches Some(sent) && sent.turn is Unlock
+    }
+
+    proof fn few_steps_change_unlocks(self, acts: Seq<Act>)
+        ensures
+            self.waits().unlock_taken == self.unlock_taken && self.waits().sent == self.sent,
+            self.looks_after_order(acts).0.unlock_taken == self.unlock_taken,
+            self.looks_after_order(acts).0.unlocks() ==> self.unlocks(),
+            self.counts_tries().unlock_taken == self.unlock_taken && self.counts_tries().sent == self.sent,
+            self.locks(acts).0.unlock_taken == self.unlock_taken && self.locks(acts).0.unlocks() == self.unlocks(),
+    {
+        hide(Memory::is_over);
+    }
+
+    /// What the lock said before its driver took an order is no answer to it.
+    proof fn taking_ends_no_unlock(self, now: u64, acts: Seq<Act>)
+        requires
+            self.now == now && self.bolt.at <= now,
+            self.unlocks() && self.is_over(self.sent->0) is None,
+        ensures
+            self.takes(now).waits().looks_after_order(acts).0.unlocks(),
+    {
     }
 
     /// Nothing else changes them.
