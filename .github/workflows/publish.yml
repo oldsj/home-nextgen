@@ -1,0 +1,116 @@
+# Makes the image and the chart public, for a cluster. Only when somebody starts it by hand, only from main,
+# and only after the checks of that commit passed.
+name: Publish
+
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish
+  cancel-in-progress: false
+
+env:
+  IMAGE: ghcr.io/oldsj/home-nextgen
+  CHARTS: oci://ghcr.io/oldsj/charts
+
+jobs:
+  checked:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run list -R "$GITHUB_REPOSITORY" --commit "$GITHUB_SHA" --event push --json workflowName,conclusion >runs
+          cat runs
+          jq -e 'any(.workflowName == "CI") and all(.conclusion == "success")' runs
+
+  image:
+    needs: checked
+    strategy:
+      matrix:
+        include:
+          - { runner: ubuntu-24.04, arch: amd64 }
+          - { runner: ubuntu-24.04-arm, arch: arm64 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          push: true
+          tags: ${{ env.IMAGE }}:${{ github.sha }}-${{ matrix.arch }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          provenance: mode=max
+          sbom: true
+
+  publish:
+    needs: image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      packages: write
+      # For the signed note of where the image was built: `gh attestation verify`.
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: One image for both kinds of processor
+        id: image
+        run: |
+          docker buildx imagetools create -t "$IMAGE:$GITHUB_SHA" "$IMAGE:$GITHUB_SHA-amd64" "$IMAGE:$GITHUB_SHA-arm64"
+          digest=$(docker buildx imagetools inspect "$IMAGE:$GITHUB_SHA" --format '{{.Manifest.Digest}}')
+          echo "digest=$digest" >>"$GITHUB_OUTPUT"
+          echo "Image: \`$IMAGE@$digest\`" >>"$GITHUB_STEP_SUMMARY"
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.image.outputs.digest }}
+          push-to-registry: true
+      # A version that is out never changes. Whoever changes the chart also raises its version.
+      - name: The chart, if this version isn't out yet
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          printf %s "$GH_TOKEN" | helm registry login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          version=$(helm show chart charts/house | sed -n 's/^version: //p')
+          mkdir new old
+          helm package charts/house -d new
+          if helm pull "$CHARTS/house" --version "$version" -d old 2>problem; then
+            tar -xzf old/*.tgz -C old
+            tar -xzf new/*.tgz -C new
+            diff -r old/house new/house || { echo "Chart $version is out already, with other contents." >&2; exit 1; }
+          elif grep -qiE 'not found|unknown' problem; then
+            helm push new/*.tgz "$CHARTS"
+          else
+            cat problem >&2
+            exit 1
+          fi
+          echo "Chart: \`$CHARTS/house\`, version $version" >>"$GITHUB_STEP_SUMMARY"

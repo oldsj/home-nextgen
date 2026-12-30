@@ -1,6 +1,6 @@
 # README.md explains these. Anything that isn't in here is refused, such as a number of replicas.
 
-# Yours, with its digest: registry.example/house@sha256:... Nobody publishes one yet.
+# With its digest: ghcr.io/oldsj/home-nextgen@sha256:... README.md says where to find it.
 image: ""
 imagePullSecrets: []
 
