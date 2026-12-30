@@ -11,20 +11,22 @@
 //! Something else can lie where one of these files should be, so nothing here waits for a file to open, takes
 //! one that isn't a plain file, or deletes one that it didn't make.
 
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fmt::Display;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, ErrorKind, Read as _, Write as _};
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use argon2::password_hash::phc::PasswordHash;
 use argon2::password_hash::{Error as HashError, PasswordHasher as _, PasswordVerifier as _};
 use argon2::{Algorithm, Argon2, Params, Version};
-use rules::pins::Saved;
+use rules::Caller;
+use rules::pins::{Guard, MOST_COUNTS, Saved, TooMany, Tries};
 use rustix::fs::OFlags;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -32,7 +34,8 @@ use sha2::{Digest as _, Sha256};
 use crate::settings::{PinFiles, Settings};
 use crate::{keys, secrets};
 
-const VERSION: u32 = 1;
+/// The first one had no counts for single screens.
+const VERSION: u32 = 2;
 /// Looking at a PIN goes through all of them, so there can't be many.
 const MOST_PARENTS: usize = 8;
 /// Far more than the largest of these files.
@@ -118,6 +121,12 @@ impl Secret {
     }
 }
 
+/// The part of the file that every version has.
+#[derive(Deserialize)]
+struct Written {
+    version: u32,
+}
+
 /// What is in the file.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -129,7 +138,17 @@ pub(crate) struct Book {
     wrong: u32,
     /// How much time has passed for sure since the last of them.
     waited_seconds: u64,
+    /// The same for each screen alone, by its name in the settings. One that has no wrong ones isn't in here. One
+    /// that is gone from the settings is: see [`Guard`].
+    screens: BTreeMap<String, Screen>,
     parents: Vec<Parent>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Screen {
+    wrong: u32,
+    waited_seconds: u64,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -142,10 +161,51 @@ struct Parent {
 
 impl Book {
     pub fn saved(&self) -> Saved {
+        let screens = self.screens.iter().map(|(name, screen)| {
+            let tries = Tries {
+                wrong: screen.wrong,
+                waited: Duration::from_secs(screen.waited_seconds),
+            };
+            (name.as_str().into(), tries)
+        });
         Saved {
             wrong: self.wrong,
             waited: Duration::from_secs(self.waited_seconds),
+            screens: screens.collect(),
         }
+    }
+
+    /// Rounded down: less time is always safe.
+    fn count(&mut self, now: &Saved) {
+        self.wrong = now.wrong;
+        self.waited_seconds = now.waited.as_secs();
+        let screens = now.screens.iter().map(|(name, tries)| {
+            let screen = Screen {
+                wrong: tries.wrong,
+                waited_seconds: tries.waited.as_secs(),
+            };
+            (name.to_string(), screen)
+        });
+        self.screens = screens.collect();
+    }
+
+    /// Goes on with the counts in here.
+    ///
+    /// # Errors
+    /// When there wouldn't be room for one more of each screen in the settings.
+    pub fn guard<'a>(
+        &self,
+        callers: impl IntoIterator<Item = &'a Caller>,
+        locks: Vec<Arc<str>>,
+        now: Duration,
+    ) -> Result<Guard, String> {
+        Guard::start(callers, locks, self.saved(), now).map_err(|TooMany { gone }| {
+            format!(
+                "the file still counts wrong PINs from {gone} screens that aren't in the settings any more, and \
+                 there is no room for the new screens. Give those the names of old ones, or delete the file and \
+                 set every PIN again"
+            )
+        })
     }
 
     /// Whose PIN this is. It looks at everybody's, so the time that it takes says nothing.
@@ -261,10 +321,7 @@ impl PinFile {
         now: impl FnOnce() -> Option<Saved>,
     ) -> Result<(Book, Secret), String> {
         let (mut book, secret) = self.read()?;
-        let now = now().ok_or("nobody counts the tries")?;
-        book.wrong = now.wrong;
-        // Rounded down: less is always safe.
-        book.waited_seconds = now.waited.as_secs();
+        book.count(&now().ok_or("nobody counts the tries")?);
         replace(&self.files.file, &book)?;
         Ok((book, secret))
     }
@@ -317,10 +374,12 @@ fn read_with(files: &PinFiles, secret: &Secret) -> Result<Option<Book>, String> 
 /// # Errors
 /// When one is missing or not right.
 pub fn check(settings: &Settings) -> Result<(), String> {
-    match &settings.pins {
-        Some(files) => read_all(files).map(drop),
-        None => Ok(()),
-    }
+    let Some(files) = &settings.pins else {
+        return Ok(());
+    };
+    let (book, _) = read_all(files)?;
+    let callers = settings.callers.iter().map(|known| &*known.caller);
+    book.guard(callers, Vec::new(), Duration::ZERO).map(drop)
 }
 
 /// Makes a new secret, in a new file.
@@ -375,6 +434,7 @@ pub(crate) fn set_with(
         secret_check: secret.check(),
         wrong: 0,
         waited_seconds: 0,
+        screens: BTreeMap::new(),
         parents: Vec::new(),
     });
     book.parents.retain(|parent| parent.name != name);
@@ -508,11 +568,15 @@ fn read(path: &Path) -> Result<Option<Book>, String> {
     if lines.next() != Some(checksum(json).as_bytes()) {
         return Err(DAMAGED.into());
     }
-    let book: Book = serde_json::from_slice(json).map_err(|_| DAMAGED)?;
-    if book.version != VERSION {
-        return Err("another version of this program wrote it".into());
+    let Written { version } = serde_json::from_slice(json).map_err(|_| DAMAGED)?;
+    if version != VERSION {
+        return Err(
+            "another version of this program wrote it: use that one, or delete the file and set every PIN again".into(),
+        );
     }
-    if book.parents.len() > MOST_PARENTS || !book.parents.iter().all(|it| is_ours(&it.hash)) {
+    let book: Book = serde_json::from_slice(json).map_err(|_| DAMAGED)?;
+    let too_many = book.parents.len() > MOST_PARENTS || book.screens.len() > MOST_COUNTS;
+    if too_many || !book.parents.iter().all(|it| is_ours(&it.hash)) {
         return Err(DAMAGED.into());
     }
     Ok(Some(book))
@@ -676,10 +740,13 @@ pub(crate) mod tests {
         lock(&folder.pins()).unwrap()
     }
 
-    const fn wrong(wrong: u32) -> Saved {
+    /// All of them on the wall.
+    fn wrong(wrong: u32) -> Saved {
+        let waited = Duration::from_secs(70);
         Saved {
             wrong,
-            waited: Duration::from_secs(70),
+            waited,
+            screens: [("wall".into(), Tries { wrong, waited })].into(),
         }
     }
 
@@ -745,6 +812,40 @@ pub(crate) mod tests {
         replace(&folder.pins(), &book).unwrap();
         assert_eq!(folder.whose("918304").unwrap(), "ezra");
         assert_eq!(folder.whose("918305"), None);
+    }
+
+    #[test]
+    fn a_file_with_as_much_as_there_can_be_is_read_and_one_from_before_is_not() {
+        let folder = Folder::new("full-file");
+        for number in 0..MOST_PARENTS {
+            let name = format!("ezra-{number:0>35}");
+            folder.set(&name, &format!("40716{number}")).unwrap();
+        }
+        let most = Tries {
+            wrong: u32::MAX,
+            waited: Duration::from_secs(u64::MAX / 1_000_000_000),
+        };
+        let screens = (0..MOST_COUNTS).map(|it| (format!("wall-{it:0>35}").into(), most));
+        let all = Saved {
+            wrong: most.wrong,
+            waited: most.waited,
+            screens: screens.collect(),
+        };
+        let service = PinFile::new(folder.files());
+        service.save(|| Some(all.clone())).unwrap();
+        assert_eq!(service.open().unwrap().saved(), all);
+
+        // It had no counts for single screens.
+        let json = r#"{"version":1,"secret_check":"","wrong":4,"waited_seconds":0,"parents":[]}"#;
+        let old = format!("{json}\n{}\n", checksum(json.as_bytes()));
+        fs::write(folder.pins(), &old).unwrap();
+        for why in [
+            service.open().err().unwrap(),
+            folder.set("noor", "918304").unwrap_err(),
+        ] {
+            assert!(why.contains("another version"), "{why}");
+        }
+        assert_eq!(fs::read_to_string(folder.pins()).unwrap(), old);
     }
 
     #[test]

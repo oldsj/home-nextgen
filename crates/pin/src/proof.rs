@@ -5,8 +5,10 @@
 use vstd::prelude::*;
 
 use crate::guard::{Given, Memory};
-use crate::history::{History, Moment, left, pause, tries_left};
-use crate::words::{Answer, Event, LONGEST_PAUSE, SCREENS, Saved, TICKET_LASTS, Ticket, Unlock};
+use crate::history::{History, Moment, fewer, left, longer, pause, tries_left};
+use crate::words::{
+    Answer, Event, LONGEST_PAUSE, SCREENS, Saved, TICKET_LASTS, Ticket, Tries, Unlock,
+};
 
 verus! {
 
@@ -21,25 +23,45 @@ pub(crate) open spec fn capped(time: int) -> u64 {
     }
 }
 
+/// So much time passed after `saved`, and nothing else.
+pub(crate) open spec fn later(saved: Saved, time: int, new: Saved) -> bool {
+    &&& new.wrong == saved.wrong && new.waited == capped(saved.waited + time)
+    &&& forall|screen: int| 0 <= screen < SCREENS ==> later_for(saved.screens[screen], time, #[trigger] new.screens[screen])
+}
+
+pub(crate) open spec fn later_for(own: Tries, time: int, new: Tries) -> bool {
+    new.wrong == own.wrong && new.waited == capped(own.waited + time)
+}
+
 impl Memory {
     pub(crate) open spec fn is_fresh_now(self, given: Given) -> bool {
         self.now - given.at <= TICKET_LASTS
     }
 
-    pub(crate) open spec fn left(self) -> int {
-        left(self.saved.wrong as int, self.saved.waited as int)
+    pub(crate) open spec fn left(self, screen: usize) -> int {
+        let own = self.saved.screens[screen as int];
+        longer(screen, left(self.saved.wrong as int, self.saved.waited as int), left(own.wrong as int, own.waited as int))
     }
 
     /// The first part of a step: time passed, and nothing else.
     pub(crate) open spec fn wakes(self, now: u64, event: Event, new: Self) -> bool {
-        &&& new.now == now && new.saved.wrong == self.saved.wrong
+        &&& new.now == now
         &&& if now < self.now || event is Forget {
-            &&& new.saved.waited == self.saved.waited && new.looking is None
+            &&& new.saved == self.saved && new.looking is None
             &&& forall|screen: int| 0 <= screen < SCREENS ==> #[trigger] new.tickets[screen] is None
         } else {
-            &&& new.saved.waited == capped(self.saved.waited + (now - self.now)) && new.looking == self.looking
-            &&& new.tickets == self.tickets
+            later(self.saved, now - self.now, new.saved) && new.looking == self.looking && new.tickets == self.tickets
         }
+    }
+
+    /// Whoever looks at a PIN, it came from a screen.
+    pub(crate) open spec fn looks_from_a_screen(self) -> bool {
+        self.looking matches Some(given) ==> given.ticket.screen < SCREENS
+    }
+
+    /// Only this screen's own count changed, to this.
+    pub(crate) open spec fn has_own(self, screen: usize, own: Tries, new: Self) -> bool {
+        new.saved.screens@ == self.saved.screens@.update(screen as int, own)
     }
 
     /// The second part: the answer, and what it changes.
@@ -58,8 +80,8 @@ impl Memory {
     }
 
     pub(crate) open spec fn asks(self, ticket: Ticket, new: Self, answer: Answer) -> bool {
-        if self.left() > 0 {
-            answer == (Answer::Paused { left: self.left() as u64 }) && self.stays(new)
+        if self.left(ticket.screen) > 0 {
+            answer == (Answer::Paused { left: self.left(ticket.screen) as u64 }) && self.stays(new)
         } else if ticket.screen >= SCREENS {
             answer is NoTicket && self.stays(new)
         } else {
@@ -78,14 +100,16 @@ impl Memory {
     }
 
     pub(crate) open spec fn tries(self, ticket: Ticket, new: Self, answer: Answer) -> bool {
-        if self.left() > 0 {
-            answer == (Answer::Paused { left: self.left() as u64 }) && self.stays(new)
+        if self.left(ticket.screen) > 0 {
+            answer == (Answer::Paused { left: self.left(ticket.screen) as u64 }) && self.stays(new)
         } else if self.is_busy() {
             answer is Busy && self.stays(new)
         } else if !self.has(ticket) {
             answer is NoTicket && self.stays(new)
         } else {
-            &&& answer is Look && new.saved == Saved { wrong: (self.saved.wrong + 1) as u32, waited: 0 }
+            let own = self.saved.screens[ticket.screen as int];
+            &&& answer is Look && new.saved.wrong == self.saved.wrong + 1 && new.saved.waited == 0
+            &&& own.wrong < u32::MAX && self.has_own(ticket.screen, Tries { wrong: (own.wrong + 1) as u32, waited: 0 }, new)
             &&& new.looking == self.tickets[ticket.screen as int]
             &&& new.tickets@ == self.tickets@.update(ticket.screen as int, None)
         }
@@ -93,14 +117,17 @@ impl Memory {
 
     pub(crate) open spec fn hears(self, ticket: Ticket, right: bool, new: Self, answer: Answer) -> bool {
         if self.is_busy() && self.looking->0.ticket == ticket {
+            let own = self.saved.screens[ticket.screen as int];
             &&& new.looking is None && new.tickets == self.tickets && new.saved.waited == self.saved.waited
             &&& if right {
                 &&& answer matches Answer::Unlock(unlock) && unlock.ticket == ticket && (self.saved.wrong > 0 ==> unlock.wrong
                     == self.saved.wrong - 1)
-                &&& new.saved.wrong == 0
+                &&& new.saved.wrong == 0 && self.has_own(ticket.screen, Tries { wrong: 0, waited: own.waited }, new)
             } else {
-                answer == (Answer::Wrong { tries_left: tries_left(self.saved.wrong as int) as u32 }) && new.saved.wrong
-                    == self.saved.wrong
+                &&& answer == (Answer::Wrong {
+                    tries_left: fewer(tries_left(self.saved.wrong as int), tries_left(own.wrong as int)) as u32,
+                })
+                &&& new.saved == self.saved
             }
         } else {
             answer is NoTicket && self.stays(new)
@@ -154,13 +181,19 @@ impl Memory {
     pub(crate) open spec fn agrees(self, history: History) -> bool {
         &&& history.moments.len() > 0 && history.now() == self.now
         &&& self.counts(history.wrong(), history.waited())
+        &&& forall|screen: usize| screen < SCREENS ==> #[trigger] self.counts_own(screen, history.own_wrong(screen), history.own_waited(screen))
         &&& forall|screen: int| 0 <= screen < SCREENS ==> #[trigger] history.has_ticket(screen, self.tickets[screen])
         &&& forall|g: int, ticket: Ticket| #[trigger] history.holds(g, ticket) ==> ticket.screen < SCREENS
-        &&& history.has_look(self.looking) && (self.looking is Some ==> history.wrong() > 0)
+        &&& history.has_look(self.looking) && (self.looking is Some ==> history.wrong() > 0) && self.looks_from_a_screen()
     }
 
     pub(crate) open spec fn counts(self, wrong: int, waited: int) -> bool {
         self.saved.wrong == wrong && 0 <= waited && self.saved.waited == capped(waited)
+    }
+
+    pub(crate) open spec fn counts_own(self, screen: usize, wrong: int, waited: int) -> bool {
+        let own = self.saved.screens[screen as int];
+        own.wrong == wrong && 0 <= waited && own.waited == capped(waited)
     }
 }
 
@@ -420,6 +453,14 @@ impl Memory {
         assert(history.before().moments.len() == 0);
         assert(history.before().wrong() == saved.wrong && history.before().waited() == saved.waited);
         assert(history.wrong() == saved.wrong && history.waited() == saved.waited);
+        assert forall|screen: usize| screen < SCREENS implies #[trigger] self.counts_own(
+            screen,
+            history.own_wrong(screen),
+            history.own_waited(screen),
+        ) by {
+            assert(history.before().own_wrong(screen) == saved.screens[screen as int].wrong);
+            assert(history.before().own_waited(screen) == saved.screens[screen as int].waited);
+        }
         assert forall|before: History| #[trigger] before.a_restart_wins_nothing(history) by {
             assert forall|n: int| #[trigger] before.may_be_followed_by(history, n) implies {
                 let start = history.until(0);
@@ -428,6 +469,16 @@ impl Memory {
             } by {
                 assert(history.until(0).moments =~= history.moments);
                 without_a_look(before, n);
+            }
+            assert forall|n: int, screen: usize, number: usize| #[trigger] before.goes_on_as(history, n, screen, number) implies {
+                let start = history.until(0);
+                &&& start.own_wrong(number) >= before.own_wrong(screen)
+                &&& start.own_wrong(number) == before.own_wrong(screen) ==> start.own_pause_left_after(number)
+                    >= before.own_pause_left_after(screen)
+            } by {
+                assert(history.until(0).moments =~= history.moments);
+                assert(self.counts_own(number, history.own_wrong(number), history.own_waited(number)));
+                without_an_own_look(before, n, screen);
             }
         }
     }
@@ -452,8 +503,8 @@ impl Memory {
         looks_next(history, moment);
         assert(next.breaks(end) == (now < self.now || event is Forget));
         assert(awake.counts(history.wrong(), history.waited() + next.just_passed()));
-        assert(awake.left() == next.pause_left());
         assert(new.counts(next.wrong(), next.waited()));
+        self.keeps_own_counts(awake, new, next);
         self.finds_tickets(now, event, awake, next);
         self.finds_look(now, event, awake, next);
         new.keeps_tickets(self, awake, next);
@@ -470,7 +521,72 @@ impl Memory {
         assert(next.a_pause_tells_nothing());
         assert(next.a_sleep_wins_nothing());
         assert(next.a_try_counts_first());
-        assert(next.every_answer_is_true());
+        assert(next.every_answer_is_true()) by {
+            if let Event::Looked { ticket, right } = event {
+                if answer is Wrong {
+                    assert(new.counts_own(ticket.screen, next.own_wrong(ticket.screen), next.own_waited(ticket.screen)));
+                }
+            }
+        }
+    }
+
+    /// What there is to save about each screen is true, and so is how long nobody looks at a PIN from it.
+    pub(crate) proof fn says_own_counts(self, history: History)
+        requires
+            self.agrees(history),
+        ensures
+            forall|screen: usize| screen < SCREENS ==> history.is_to_save_for(screen, #[trigger] self.saved.screens[screen as int]),
+            forall|screen: usize| #[trigger] self.left(screen) == history.pause_left_for_after(screen),
+    {
+        assert forall|screen: usize| screen < SCREENS implies history.is_to_save_for(
+            screen,
+            #[trigger] self.saved.screens[screen as int],
+        ) by {
+            assert(self.counts_own(screen, history.own_wrong(screen), history.own_waited(screen)));
+        }
+        assert forall|screen: usize| #[trigger] self.left(screen) == history.pause_left_for_after(screen) by {
+            if screen < SCREENS {
+                assert(self.counts_own(screen, history.own_wrong(screen), history.own_waited(screen)));
+            }
+        }
+    }
+
+    /// What the memory says about each screen's own count is true, before the answer and after it.
+    proof fn keeps_own_counts(self, awake: Memory, new: Memory, next: History)
+        requires
+            self.agrees(self.history@),
+            next == self.history@.plus(next.last()),
+            self.wakes(next.last().now, next.last().event, awake),
+            awake.answers(next.last().event, new, next.last().answer),
+        ensures
+            forall|screen: usize| screen < SCREENS ==> #[trigger] new.counts_own(screen, next.own_wrong(screen), next.own_waited(screen)),
+            forall|screen: usize| #[trigger] awake.left(screen) == next.pause_left_for(screen),
+    {
+        let history = self.history@;
+        earlier_moments_stay(history, next.last());
+        assert(awake.counts(history.wrong(), history.waited() + next.just_passed()));
+        assert forall|screen: usize| screen < SCREENS implies #[trigger] awake.counts_own(
+            screen,
+            history.own_wrong(screen),
+            history.own_waited(screen) + next.just_passed(),
+        ) by {
+            assert(self.counts_own(screen, history.own_wrong(screen), history.own_waited(screen)));
+            assert(later_for(self.saved.screens[screen as int], next.just_passed(), awake.saved.screens[screen as int]));
+        }
+        assert forall|screen: usize| #[trigger] awake.left(screen) == next.pause_left_for(screen) by {
+            if screen < SCREENS {
+                assert(awake.counts_own(screen, history.own_wrong(screen), history.own_waited(screen) + next.just_passed()));
+            }
+        }
+        assert forall|screen: usize| screen < SCREENS implies #[trigger] new.counts_own(
+            screen,
+            next.own_wrong(screen),
+            next.own_waited(screen),
+        ) by {
+            assert(awake.counts_own(screen, history.own_wrong(screen), history.own_waited(screen) + next.just_passed()));
+            assert(new.saved.screens[screen as int] == new.saved.screens@[screen as int]);
+            assert(awake.saved.screens[screen as int] == awake.saved.screens@[screen as int]);
+        }
     }
 
     /// What the memory says about tickets when the last moment comes is true.
@@ -650,6 +766,44 @@ proof fn without_a_look(history: History, n: int)
             assert(before.moments[l] == history.moments[l]);
         }
         without_a_look(before, n);
+    }
+}
+
+/// The same for one screen.
+proof fn without_an_own_look(history: History, n: int, screen: usize)
+    requires
+        0 <= n <= history.end(),
+        forall|l: int| n < l <= history.end() ==> !(#[trigger] history.moments[l].answer is Look && history.until(l).is_about(screen)),
+    ensures
+        history.until(n).own_wrong(screen) >= history.own_wrong(screen) >= 0,
+        0 <= history.until(n).own_waited(screen) <= history.own_waited(screen),
+    decreases history.end() - n,
+{
+    are_never_negative_either(history, screen);
+    if n == history.end() {
+        assert(history.until(n).moments =~= history.moments);
+    } else {
+        let before = history.before();
+        assert(before.until(n).moments =~= history.until(n).moments);
+        assert(history.until(history.end()).moments =~= history.moments);
+        assert forall|l: int| n < l <= before.end() implies !(#[trigger] before.moments[l].answer is Look && before.until(l).is_about(
+            screen,
+        )) by {
+            assert(before.moments[l] == history.moments[l]);
+            assert(before.until(l).moments =~= history.until(l).moments);
+        }
+        assert(!(history.moments[history.end()].answer is Look && history.until(history.end()).is_about(screen)));
+        without_an_own_look(before, n, screen);
+    }
+}
+
+proof fn are_never_negative_either(history: History, screen: usize)
+    ensures
+        history.own_wrong(screen) >= 0 && history.own_waited(screen) >= 0,
+    decreases history.moments.len(),
+{
+    if history.moments.len() > 0 {
+        are_never_negative_either(history.before(), screen);
     }
 }
 

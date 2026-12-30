@@ -1,7 +1,7 @@
 //! When a PIN may be looked at, and when it unlocks a door.
 //!
-//! Every try to unlock with a PIN goes through one [`Guard`], from all screens together. It never sees a PIN: somebody else
-//! compares it, and only when the guard says so. `make prove` has the prover check its code for every sequence of events, not
+//! Every try to unlock with a PIN goes through one [`Guard`]. It counts the wrong ones from all screens together, and those from
+//! each screen alone. It never sees a PIN: somebody else compares it, and only when the guard says so. `make prove` has the prover check its code for every sequence of events, not
 //! only for the tested ones. To see what is proved, read `history.rs`: first what its words mean, then the promises. `guard.rs`
 //! is the code, and `proof.rs` says why it keeps them.
 //!
@@ -16,5 +16,5 @@ mod proof;
 mod words;
 
 pub use guard::Guard;
-pub use words::{Answer, Event, Saved, Ticket, Unlock};
+pub use words::{Answer, Event, Saved, Ticket, Tries, Unlock};
 pub use words::{FIRST_PAUSE, LONGEST_PAUSE, SCREENS, TICKET_LASTS, TRIES};

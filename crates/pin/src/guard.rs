@@ -3,16 +3,18 @@ use vstd::prelude::*;
 
 use crate::history::History;
 #[cfg(verus_keep_ghost)]
-use crate::history::{Moment, pause};
+use crate::history::{Moment, left, pause, tries_left};
 #[cfg(verus_keep_ghost)]
-use crate::proof::stays_the_longest;
+use crate::proof::{later, later_for, stays_the_longest};
 use crate::words::{
-    Answer, Event, FIRST_PAUSE, LONGEST_PAUSE, SCREENS, Saved, TICKET_LASTS, TRIES, Ticket, Unlock,
+    Answer, Event, FIRST_PAUSE, LONGEST_PAUSE, SCREENS, Saved, TICKET_LASTS, TRIES, Ticket, Tries,
+    Unlock,
 };
 
 verus! {
 
-/// Decides which PIN may be looked at, and which one unlocks. There is one for the whole house, so all screens share the tries.
+/// Decides which PIN may be looked at, and which one unlocks. There is one for the whole house, so all screens share its tries.
+/// Beside that, each screen has a count of its own.
 ///
 /// It can't be copied: a copy would have tries of its own.
 pub struct Guard {
@@ -85,11 +87,12 @@ impl Guard {
     {
         proof {
             use_type_invariant(self);
+            self.memory.says_own_counts(self.history());
         }
         self.memory.saved
     }
 
-    /// For how much longer nobody looks at a PIN. 0: there is no pause.
+    /// For how much longer nobody looks at a PIN from any screen. 0: there is no pause for the whole house.
     pub fn pause_left(&self) -> (left: u64)
         ensures
             left == self.history().pause_left_after(),
@@ -97,7 +100,19 @@ impl Guard {
         proof {
             use_type_invariant(self);
         }
-        self.memory.left_now()
+        left_after(self.memory.saved.wrong, self.memory.saved.waited)
+    }
+
+    /// For how much longer nobody looks at a PIN from this screen: the longer one of the house's pause and its own. 0: there is none.
+    pub fn pause_left_for(&self, screen: usize) -> (left: u64)
+        ensures
+            left == self.history().pause_left_for_after(screen),
+    {
+        proof {
+            use_type_invariant(self);
+            self.memory.says_own_counts(self.history());
+        }
+        self.memory.left_for(screen)
     }
 
     /// Takes one event and says what to do. Nothing else may change a guard.
@@ -136,7 +151,7 @@ impl Memory {
             self.tickets = [None; SCREENS];
             self.looking = None;
         } else {
-            self.saved.waited = self.saved.waited.saturating_add(now - self.now);
+            self.saved = wait(self.saved, now - self.now);
         }
         self.now = now;
         let ghost awake = *self;
@@ -154,6 +169,8 @@ impl Memory {
     }
 
     fn answer(&mut self, event: Event) -> (answer: Answer)
+        requires
+            old(self).looks_from_a_screen(),
         ensures
             old(self).answers(event, *final(self), answer),
     {
@@ -169,7 +186,7 @@ impl Memory {
         ensures
             old(self).asks(ticket, *final(self), answer) && final(self).now == old(self).now,
     {
-        let left = self.left_now();
+        let left = self.left_for(ticket.screen);
         if left > 0 {
             return Answer::Paused { left };
         }
@@ -185,7 +202,7 @@ impl Memory {
         ensures
             old(self).tries(ticket, *final(self), answer) && final(self).now == old(self).now,
     {
-        let left = self.left_now();
+        let left = self.left_for(ticket.screen);
         if left > 0 {
             return Answer::Paused { left };
         }
@@ -202,7 +219,10 @@ impl Memory {
                 self.tickets[ticket.screen] = None;
                 self.looking = Some(given);
                 // It counts as wrong until somebody says that it is right.
-                self.saved = Saved { wrong: self.saved.wrong + 1, waited: 0 };
+                self.saved.wrong += 1;
+                self.saved.waited = 0;
+                let own = self.saved.screens[ticket.screen];
+                self.saved.screens[ticket.screen] = Tries { wrong: own.wrong + 1, waited: 0 };
                 return Answer::Look;
             }
         }
@@ -210,6 +230,8 @@ impl Memory {
     }
 
     fn looked(&mut self, ticket: Ticket, right: bool) -> (answer: Answer)
+        requires
+            old(self).looks_from_a_screen(),
         ensures
             old(self).hears(ticket, right, *final(self), answer) && final(self).now == old(self).now,
     {
@@ -220,13 +242,17 @@ impl Memory {
             return Answer::NoTicket;
         }
         self.looking = None;
+        let own = self.saved.screens[ticket.screen];
         if right {
             // Without this one.
             let wrong = self.saved.wrong.saturating_sub(1);
             self.saved.wrong = 0;
+            // The other screens keep theirs.
+            self.saved.screens[ticket.screen] = Tries { wrong: 0, waited: own.waited };
             Answer::Unlock(Unlock { ticket, wrong })
         } else {
-            Answer::Wrong { tries_left: (TRIES - self.saved.wrong % TRIES) % TRIES }
+            let (house, own) = (until_a_pause(self.saved.wrong), until_a_pause(own.wrong));
+            Answer::Wrong { tries_left: if own < house { own } else { house } }
         }
     }
 
@@ -237,21 +263,61 @@ impl Memory {
         self.now.saturating_sub(given.at) <= TICKET_LASTS
     }
 
-    /// For how much longer nobody looks at a PIN.
-    fn left_now(&self) -> (left: u64)
+    /// For how much longer nobody looks at a PIN from this screen.
+    fn left_for(&self, screen: usize) -> (left: u64)
         ensures
-            left == self.left(),
+            left == self.left(screen),
     {
-        let wrong = self.saved.wrong;
-        if wrong == u32::MAX {
-            // The count can't go on.
-            LONGEST_PAUSE
-        } else if wrong % TRIES == 0 {
-            length(wrong / TRIES).saturating_sub(self.saved.waited)
-        } else {
-            0
+        let house = left_after(self.saved.wrong, self.saved.waited);
+        if screen < SCREENS {
+            let own = self.saved.screens[screen];
+            let own = left_after(own.wrong, own.waited);
+            if own > house {
+                return own;
+            }
         }
+        house
     }
+}
+
+/// How much is left of the pause after this many wrong ones, when so much time has passed since the last.
+fn left_after(wrong: u32, waited: u64) -> (after: u64)
+    ensures
+        after == left(wrong as int, waited as int),
+{
+    if wrong == u32::MAX {
+        // The count can't go on.
+        LONGEST_PAUSE
+    } else if wrong % TRIES == 0 {
+        length(wrong / TRIES).saturating_sub(waited)
+    } else {
+        0
+    }
+}
+
+/// How many more wrong ones there can be before the next pause, after this many.
+fn until_a_pause(wrong: u32) -> (left: u32)
+    ensures
+        left == tries_left(wrong as int),
+{
+    (TRIES - wrong % TRIES) % TRIES
+}
+
+/// Time passed, for the house and for each screen.
+fn wait(saved: Saved, time: u64) -> (new: Saved)
+    ensures
+        later(saved, time as int, new),
+{
+    let mut screens = saved.screens;
+    for screen in 0..SCREENS
+        invariant
+            forall|it: int| 0 <= it < screen ==> later_for(saved.screens[it], time as int, #[trigger] screens[it]),
+            forall|it: int| screen <= it < SCREENS ==> #[trigger] screens[it] == saved.screens[it],
+    {
+        let own = screens[screen];
+        screens[screen] = Tries { wrong: own.wrong, waited: own.waited.saturating_add(time) };
+    }
+    Saved { wrong: saved.wrong, waited: saved.waited.saturating_add(time), screens }
 }
 
 /// How long this pause is: the first, the second and so on. 0: there was none.

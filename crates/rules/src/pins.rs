@@ -10,7 +10,11 @@
 //! 2. [`Guard::try_pin`] when a PIN comes in with that number. If it says [`Answer::Look`]:
 //! 3. Save [`Guard::to_save`], so that the try counts whatever happens next. If that fails, go on with `false`.
 //! 4. Look at the PIN, and say with [`Guard::looked`] whether it is right.
+//!
+//! Each screen has a count of its own beside the one for the whole house. The crate `pin` knows a screen by its
+//! number, and what is saved knows it by its name, because a change of the settings can give it another number.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -22,24 +26,46 @@ use crate::lock::nanoseconds;
 
 /// More callers than this can't have a ticket.
 pub const MOST_SCREENS: usize = pin::SCREENS;
+/// There are never more counts than this, those of screens that are gone from the settings included.
+pub const MOST_COUNTS: usize = 64;
 /// How long a ticket is good.
 pub const TICKET_LASTS: Duration = Duration::from_nanos(pin::TICKET_LASTS);
 
-/// Looks after all tries, from all screens together. There must be one for the whole house.
+/// Looks after all tries, from all screens. There must be one for the whole house.
 pub struct Guard {
     guard: pin::Guard,
     /// Every caller who may unlock with a PIN. Its place is its number.
     screens: Vec<Arc<str>>,
+    /// The counts of those who can't any more. They stay as they are, so that taking a screen out of the settings
+    /// and putting it back wins nothing. That goes for the rest of a pause too.
+    gone: BTreeMap<Arc<str>, Tries>,
     locks: Vec<Arc<str>>,
 }
 
 /// What has to outlive a restart.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Saved {
     /// How many PINs in a row were wrong, or never turned out to be right.
     pub wrong: u32,
     /// How much time has passed for sure since the last of them. Less is always safe.
     pub waited: Duration,
+    /// The same for each screen alone. Who isn't in here has no wrong ones.
+    pub screens: BTreeMap<Arc<str>, Tries>,
+}
+
+/// What has to outlive a restart about one screen.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Tries {
+    pub wrong: u32,
+    pub waited: Duration,
+}
+
+/// There wouldn't be room to count for every screen. To drop a count could give somebody new tries, so there is no
+/// guard at all then.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TooMany {
+    /// How many are for screens that are gone from the settings.
+    pub gone: usize,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -57,7 +83,7 @@ pub enum Answer {
     },
     /// It is wrong. After as many more there is a pause, and with 0 it has begun.
     Wrong { tries_left: u32 },
-    /// For this long, nobody looks at a PIN. This one wasn't looked at.
+    /// For this long, nobody looks at a PIN from this screen. This one wasn't looked at.
     Paused { left: Duration },
     /// Somebody is looking at another PIN right now. This one wasn't looked at and doesn't count.
     Busy,
@@ -71,40 +97,83 @@ pub struct Looking(pin::Ticket);
 
 impl Guard {
     /// Goes on with what was saved before. `callers` can be all there are.
-    #[must_use]
+    ///
+    /// # Errors
+    /// When there wouldn't be room to count for every screen.
     pub fn start<'a>(
         callers: impl IntoIterator<Item = &'a Caller>,
         locks: Vec<Arc<str>>,
         saved: Saved,
         now: Duration,
-    ) -> Self {
+    ) -> Result<Self, TooMany> {
         let callers = callers.into_iter();
         let screens = callers.filter(|caller| needs_pin(caller).is_ok());
-        let saved = pin::Saved {
+        let screens: Vec<_> = screens.map(|caller| Arc::clone(caller.name())).collect();
+        let mut gone = saved.screens;
+        let mut before = pin::Saved {
             wrong: saved.wrong,
             waited: nanoseconds(saved.waited),
+            ..pin::Saved::default()
         };
-        Self {
-            screens: screens.map(|caller| Arc::clone(caller.name())).collect(),
-            locks,
-            guard: pin::Guard::start(saved, nanoseconds(now)),
+        for (name, own) in screens.iter().zip(&mut before.screens) {
+            if let Some(tries) = gone.remove(name) {
+                own.wrong = tries.wrong;
+                own.waited = nanoseconds(tries.waited);
+            }
         }
+        if gone.len() + screens.len() > MOST_COUNTS {
+            return Err(TooMany { gone: gone.len() });
+        }
+        Ok(Self {
+            screens,
+            gone,
+            locks,
+            guard: pin::Guard::start(before, nanoseconds(now)),
+        })
     }
 
     #[must_use]
     pub fn to_save(&self) -> Saved {
         let saved = self.guard.to_save();
+        let mut screens = self.gone.clone();
+        for (name, own) in self.screens.iter().zip(saved.screens) {
+            // Who isn't in it starts with none.
+            if own.wrong > 0 {
+                let tries = Tries {
+                    wrong: own.wrong,
+                    waited: Duration::from_nanos(own.waited),
+                };
+                screens.insert(Arc::clone(name), tries);
+            }
+        }
         Saved {
             wrong: saved.wrong,
             waited: Duration::from_nanos(saved.waited),
+            screens,
         }
     }
 
-    /// For how much longer nobody looks at a PIN. `None`: there is no pause.
+    /// For how much longer nobody looks at a PIN from any screen. `None`: there is no pause for the whole house.
     #[must_use]
     pub fn pause_left(&self) -> Option<Duration> {
-        let left = Duration::from_nanos(self.guard.pause_left());
-        (!left.is_zero()).then_some(left)
+        some(self.guard.pause_left())
+    }
+
+    /// For how much longer nobody looks at a PIN from this caller: the longer one of the house's pause and its own.
+    #[must_use]
+    pub fn pause_left_for(&self, caller: &Caller) -> Option<Duration> {
+        let screen = place(&self.screens, caller.name());
+        some(screen.map_or_else(
+            || self.guard.pause_left(),
+            |screen| self.guard.pause_left_for(screen),
+        ))
+    }
+
+    /// Whether there is a pause now, for the house or for any screen.
+    #[must_use]
+    pub fn is_any_pause(&self) -> bool {
+        let mut screens = 0..self.screens.len();
+        self.guard.pause_left() > 0 || screens.any(|screen| self.guard.pause_left_for(screen) > 0)
     }
 
     /// Somebody wants to unlock, and asks for a ticket. `number` is new, and nobody can guess it.
@@ -159,7 +228,6 @@ impl Guard {
         if !caller.includes(lock) {
             return Err(Denied::Unseen);
         }
-        let place = |names: &[Arc<str>], name: &str| names.iter().position(|it| **it == *name);
         Ok(pin::Ticket {
             screen: place(&self.screens, caller.name()).ok_or(Denied::Unseen)?,
             device: place(&self.locks, lock).ok_or(Denied::Unseen)?,
@@ -194,6 +262,14 @@ impl Guard {
             pin::Answer::NoTicket | pin::Answer::Nothing => Answer::NoTicket,
         }
     }
+}
+
+fn place(names: &[Arc<str>], name: &str) -> Option<usize> {
+    names.iter().position(|it| **it == *name)
+}
+
+fn some(left: u64) -> Option<Duration> {
+    (left > 0).then_some(Duration::from_nanos(left))
 }
 
 /// Whether this caller may unlock, and only with a PIN. Somebody who may do it without one gets no ticket.

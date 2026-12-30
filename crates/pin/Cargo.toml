@@ -25,3 +25,4 @@ indexing_slicing = "allow"
 # The prover reads plain steps, and has no word for some of the shorter ways.
 collapsible_if = "allow"
 manual_is_multiple_of = "allow"
+needless_range_loop = "allow"
