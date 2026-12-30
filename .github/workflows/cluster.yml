@@ -1,4 +1,4 @@
-# The image and the chart, only when something in them changes. Nothing is published.
+# The image and the chart, only when something in them changes. publish.yml makes them public.
 name: Cluster
 
 on:

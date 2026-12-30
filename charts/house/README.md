@@ -2,7 +2,7 @@
 
 This chart runs one copy of the [service](../../docs/design.md), with its settings from a Secret of yours and its pairing with Apple Home on a small volume. It opens no port in the cluster: no Service, no Ingress.
 
-**Nobody publishes an image or this chart yet.** Build the image from the root of this repo with `docker build -t registry.example/house .` and push it to a registry of yours.
+**The image and the chart are on GitHub:** `ghcr.io/oldsj/home-nextgen` and `oci://ghcr.io/oldsj/charts/house`. They come out when the owner starts [Publish](../../.github/workflows/publish.yml), whose summary names the image with its digest. Each image has the commit as its tag, and `gh attestation verify oci://IMAGE --repo oldsj/home-nextgen` says whether it was built here. Or build your own, from the root of this repo: `docker build -t registry.example/house .`
 
 It was tried in a throwaway cluster, with the made-up house and a network card that leads nowhere. Not yet with Multus, a real network or a real device.
 
@@ -40,7 +40,7 @@ A Secret that something else makes, such as an operator for a password manager, 
 [examples/cluster-values.yaml](../../examples/cluster-values.yaml) has them for the made-up house, and [values.yaml](values.yaml) explains each. Two are needed: `image` and `secretName`. A value that the chart doesn't know is refused.
 
 ```sh
-helm install house charts/house -f my-values.yaml
+helm install house oci://ghcr.io/oldsj/charts/house --version 0.1.0 -f my-values.yaml
 ```
 
 ## 3. Apple Home, once
