@@ -60,7 +60,7 @@ pub enum PinError {
     Send(SendError),
     /// After as many more wrong ones there is a pause. With 0 it has begun.
     Wrong { tries_left: u32 },
-    /// Nobody looks at a PIN for this long.
+    /// Nobody looks at a PIN from this screen for this long.
     Paused { left: Duration },
     /// Somebody else's PIN is being looked at right now. The ticket is still good.
     Busy,
@@ -139,7 +139,7 @@ impl Pins {
             return Some(Due::Open { first });
         };
         guard.tick(now);
-        let is_paused = guard.pause_left().is_some();
+        let is_paused = guard.is_any_pause();
         let save = match self.saved {
             // The last time, when it is over.
             Some(at) => !is_paused || is_due(at),
@@ -196,9 +196,19 @@ impl Look {
     fn is_wrong(&self, guard: &Guard, why: &str) {
         let (who, lock) = (self.front.caller.name(), &self.lock);
         record(format_args!("{who}: wrong PIN for {lock}{why}"));
-        if let Some(left) = guard.pause_left() {
+        let house = guard.pause_left();
+        if let Some(left) = house {
             record(format_args!(
                 "pins: nobody looks at a PIN for {} minutes, because too many were wrong",
+                minutes(left)
+            ));
+        }
+        let own = guard.pause_left_for(&self.front.caller);
+        if let Some(left) = own
+            && own > house
+        {
+            record(format_args!(
+                "pins: nobody looks at a PIN from {who} for {} minutes, because too many from there were wrong",
                 minutes(left)
             ));
         }
@@ -225,10 +235,10 @@ impl Hub {
             if let Some(pins) = &mut core.pins
                 && pins.guard.is_none()
             {
-                pins.guard = Some(Guard::start(callers, locks, book.saved(), now));
+                pins.guard = Some(book.guard(callers, locks, now)?);
             }
-        });
-        Ok(())
+            Ok(())
+        })
     }
 
     fn pin_file(&self) -> Option<Arc<PinFile>> {
@@ -280,7 +290,7 @@ impl Front {
             let guard = core.guard().ok_or(PinError::Off)?;
             guard.tick(now);
             guard
-                .pause_left()
+                .pause_left_for(&self.caller)
                 .map_or(Ok(()), |left| Err(PinError::Paused { left }))
         })?;
         // On a full disk the file can be read, and every PIN would count as wrong, because its try can't be saved.
@@ -433,7 +443,11 @@ mod tests {
 
     impl House {
         fn new(folder: &Folder) -> Self {
-            let (hub, drivers) = Hub::new(settings(folder));
+            Self::start(settings(folder))
+        }
+
+        fn start(settings: Settings) -> Self {
+            let (hub, drivers) = Hub::new(settings);
             let [door, bolt] = drivers.try_into().ok().unwrap();
             door.link.report(State::Door(Door::Closed));
             bolt.link.report(State::Lock(Bolt::Locked));
@@ -467,6 +481,17 @@ mod tests {
         async fn wrong(&self, name: &str) -> PinError {
             let ticket = self.ticket(name).await;
             self.enter(name, ticket, WRONG).await.unwrap().unwrap_err()
+        }
+
+        /// Unlocks with the right PIN, and locks again. How many were wrong before it.
+        async fn right(&mut self, name: &str) -> u32 {
+            let ticket = self.ticket(name).await;
+            let entered = self.enter(name, ticket, RIGHT);
+            self.unlocks().await;
+            let right = entered.await.unwrap().unwrap();
+            assert_eq!(right.done, Ok(()));
+            self.moves(Bolt::Locked).await;
+            right.wrong_tries
         }
 
         fn turned(&mut self) -> Option<Turn> {
@@ -510,8 +535,12 @@ mod tests {
     type Try = JoinHandle<Result<RightPin, PinError>>;
 
     fn settings(folder: &Folder) -> Settings {
+        Settings::parse(&settings_text(folder)).unwrap()
+    }
+
+    fn settings_text(folder: &Folder) -> String {
         let key = |name| KeyHash::of(name).to_hex();
-        let text = format!(
+        format!(
             r#"
             listen = "127.0.0.1:0"
             devices = [
@@ -537,8 +566,7 @@ mod tests {
             key("den"),
             folder.pins(),
             folder.secret(),
-        );
-        Settings::parse(&text).unwrap()
+        )
     }
 
     /// Waits until this is in the file.
@@ -657,6 +685,45 @@ mod tests {
         let entered = house.enter("wall", ticket, RIGHT);
         house.unlocks().await;
         assert_eq!(entered.await.unwrap().unwrap().wrong_tries, 5);
+    }
+
+    /// Somebody took the phone along. At the wall, the parents go on unlocking.
+    #[tokio::test(start_paused = true)]
+    async fn neither_a_right_pin_elsewhere_nor_other_settings_clear_a_screens_wrong_ones() {
+        let folder = Folder::new("own");
+        let mut house = House::with_pin(&folder);
+        for left in [4, 3, 2, 1, 0] {
+            let wrong = PinError::Wrong { tries_left: left };
+            assert_eq!(house.wrong("phone").await, wrong);
+            assert_eq!(house.right("wall").await, 1);
+        }
+        let pause = async |house: &House| match house.front("phone").ticket("sea-bolt").await {
+            Err(PinError::Paused { left }) => left.as_secs(),
+            other => panic!("no pause: {:?}", other.err()),
+        };
+        assert!(pause(&house).await > 14 * 60);
+        house.seconds(10 * 60).await;
+        let waited = |saved: &Saved| saved.screens.get("phone").map(|it| it.waited.as_secs());
+        is_saved(&folder, |saved| waited(&saved) >= Some(9 * 60)).await;
+        drop(house);
+
+        // While it is gone from the settings, its count stays. A new name starts with none.
+        let renamed = settings_text(&folder).replacen("\"phone\"", "\"tablet\"", 1);
+        let mut house = House::start(Settings::parse(&renamed).unwrap());
+        assert_eq!(house.right("tablet").await, 0);
+        house.seconds(10 * 60).await;
+        house.wrong("tablet").await;
+        drop(house);
+        let mut house = House::new(&folder);
+        let left = pause(&house).await;
+        assert!((5 * 60 - 1..=6 * 60).contains(&left), "{left}");
+        house.seconds(6 * 60).await;
+        assert_eq!(house.right("phone").await, 1);
+        // Only the tablet's is left.
+        is_saved(&folder, |saved| {
+            saved.screens.keys().eq(["tablet".into()].iter())
+        })
+        .await;
     }
 
     #[tokio::test(start_paused = true)]

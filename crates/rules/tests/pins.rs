@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rules::access::Devices;
-use rules::pins::{Answer, Guard, Looking, Saved};
+use rules::pins::{Answer, Guard, Looking, MOST_COUNTS, Saved, TooMany, Tries};
 use rules::{Caller, Denied, Permission, Turn};
 
 const MINUTE: Duration = Duration::from_secs(60);
@@ -28,7 +28,13 @@ fn locks() -> Vec<Arc<str>> {
 }
 
 fn guard(saved: Saved, now: Duration) -> Guard {
-    Guard::start(&[screen("buoy"), screen("lantern")], locks(), saved, now)
+    with_screens(&["buoy", "lantern"], saved, now).unwrap()
+}
+
+/// The settings have these screens, in this order.
+fn with_screens(names: &[&str], saved: Saved, now: Duration) -> Result<Guard, TooMany> {
+    let screens: Vec<_> = names.iter().map(|name| screen(name)).collect();
+    Guard::start(&screens, locks(), saved, now)
 }
 
 /// One whole try at the first lock.
@@ -123,13 +129,20 @@ fn a_ticket_and_the_look_at_a_pin_end_after_30_seconds_and_with_a_sleep() {
 
 #[test]
 fn five_wrong_ones_from_all_screens_and_then_longer_and_longer_pauses() {
-    let screens = [screen("buoy"), screen("lantern")];
+    // So many that none has a pause of its own, with four wrong ones at most.
+    let screens: Vec<_> = (0..12).map(|it| screen(&format!("buoy-{it}"))).collect();
     let mut now = MINUTE;
-    let mut guard = guard(Saved::default(), now);
+    let mut guard = Guard::start(&screens, locks(), Saved::default(), now).unwrap();
+    // Which screen is next, and how many tries it has left of its own after that.
+    let mut turns = (0..4)
+        .rev()
+        .flat_map(|own| screens.iter().map(move |it| (own + 1, it)));
     for minutes in [15, 30, 60, 120, 240, 480, 960, 1440, 1440] {
-        for (tries_left, screen) in (0..5).rev().zip(screens.iter().cycle()) {
+        for tries_left in (0..5).rev() {
+            let (own, screen) = turns.next().unwrap();
             now += Duration::from_secs(1);
             let answer = enter(&mut guard, now, screen, false);
+            let tries_left = own.min(tries_left);
             assert_eq!(answer, Answer::Wrong { tries_left });
         }
         let pause = minutes * MINUTE;
@@ -153,6 +166,73 @@ fn five_wrong_ones_from_all_screens_and_then_longer_and_longer_pauses() {
     assert_eq!(guard.to_save().wrong, 0);
     let answer = enter(&mut guard, now, &screens[0], false);
     assert_eq!(answer, Answer::Wrong { tries_left: 4 });
+}
+
+/// Somebody took the lantern along and goes on guessing for a year. On the buoy, parents type right PINs all the time.
+#[test]
+fn a_right_pin_helps_nobody_on_another_screen() {
+    let (buoy, lantern) = (screen("buoy"), screen("lantern"));
+    let mut now = MINUTE;
+    let mut guard = guard(Saved::default(), now);
+    let year = now + 365 * DAY;
+    let (mut tries, mut minutes) = (0, 15);
+    while now < year {
+        for tries_left in (0..5).rev() {
+            let answer = enter(&mut guard, now, &lantern, false);
+            assert_eq!(answer, Answer::Wrong { tries_left });
+            tries += 1;
+            now += Duration::from_nanos(1);
+            // They hear of it, and nobody is in their way.
+            let answer = enter(&mut guard, now, &buoy, true);
+            assert!(
+                matches!(answer, Answer::Unlock { wrong: 1, .. }),
+                "{answer:?}"
+            );
+            assert_eq!(guard.pause_left(), None);
+        }
+        let left = minutes * MINUTE - Duration::from_nanos(1);
+        for right in [true, false] {
+            let answer = enter(&mut guard, now, &lantern, right);
+            assert_eq!(answer, Answer::Paused { left });
+        }
+        now += left;
+        minutes = (2 * minutes).min(24 * 60);
+    }
+    assert_eq!(tries, 1855);
+
+    // A right one on the lantern itself starts its count over.
+    enter(&mut guard, now, &lantern, true);
+    let answer = enter(&mut guard, now, &lantern, false);
+    assert_eq!(answer, Answer::Wrong { tries_left: 4 });
+}
+
+/// A screen whose count is dropped would start over once it is back in the settings.
+#[test]
+fn no_count_is_dropped_when_there_is_no_room_for_more() {
+    let tries = Tries {
+        wrong: 4,
+        waited: MINUTE,
+    };
+    let gone = |many: usize| Saved {
+        screens: (0..many)
+            .map(|it| (format!("old-{it}").into(), tries))
+            .collect(),
+        ..Saved::default()
+    };
+    let screens = ["buoy", "lantern"];
+    let most = MOST_COUNTS - screens.len();
+    let mut guard = with_screens(&screens, gone(most), MINUTE).unwrap();
+    for name in screens {
+        enter(&mut guard, MINUTE, &screen(name), false);
+    }
+    let saved = guard.to_save().screens;
+    assert_eq!(saved.len(), MOST_COUNTS);
+    assert_eq!(saved["old-7"], tries);
+    let full = with_screens(&screens, gone(most + 1), MINUTE);
+    assert_eq!(full.err(), Some(TooMany { gone: most + 1 }));
+    // It isn't one more when it gets an old name.
+    let screens = ["old-7", "lantern"];
+    with_screens(&screens, gone(most + 1), MINUTE).unwrap();
 }
 
 #[test]
@@ -191,11 +271,25 @@ fn only_who_needs_a_pin_gets_a_ticket() {
     assert_eq!(answer, Err(Denied::Unseen));
 }
 
-/// Somebody who tries as often as they can, while the service restarts, the computer sleeps and the clock is set back at random.
-/// The test keeps its own books, in real time.
+/// Somebody who tries as often as they can on two screens, while the service restarts, with other settings too, the computer
+/// sleeps and the clock is set back at random. The test keeps its own books, in real time.
 #[test]
 fn restarts_and_clocks_give_no_new_tries() {
+    // With each of these, a screen has another number, or is gone for a while.
+    let settings: [&[&str]; 5] = [
+        &["buoy", "lantern"],
+        &["lantern", "buoy"],
+        &["whelk", "lantern", "buoy"],
+        &["buoy"],
+        &["whelk", "lantern"],
+    ];
     let screens = [screen("buoy"), screen("lantern")];
+    // Whether a pause is over by now that began after so many wrong ones.
+    let is_over = |wrong: u32, waited: Duration| {
+        wrong == 0
+            || !wrong.is_multiple_of(5)
+            || waited >= (15 * MINUTE * 2_u32.pow(wrong / 5 - 1)).min(DAY)
+    };
     let mut random = 0x9e37_79b9_7f4a_7c15_u64;
     let mut below = |n: u64| {
         random ^= random << 13;
@@ -203,14 +297,17 @@ fn restarts_and_clocks_give_no_new_tries() {
         random ^= random << 17;
         random % n
     };
-    let mut longest = 0;
+    let (mut longest, mut own_longest) = (0, 0);
     for _ in 0..200 {
         let mut real = Duration::ZERO;
         // What the service takes for now.
         let mut clock = DAY;
+        let mut has = settings[0];
         let mut house = guard(Saved::default(), clock);
         let mut wrong = 0;
         let mut last = Duration::ZERO;
+        // For each screen, how many were wrong and when the last was.
+        let mut own = [(0, Duration::ZERO); 2];
         for _ in 0..300 {
             let passed = Duration::from_secs(match below(4) {
                 0 => below(3),
@@ -223,10 +320,14 @@ fn restarts_and_clocks_give_no_new_tries() {
                 0 => house.forget(clock),
                 1 => {
                     // Whole seconds, as in the file.
-                    let saved = house.to_save();
+                    let mut saved = house.to_save();
+                    for tries in saved.screens.values_mut() {
+                        tries.waited = Duration::from_secs(tries.waited.as_secs());
+                    }
                     let waited = Duration::from_secs(saved.waited.as_secs());
                     clock = Duration::from_secs(below(100_000));
-                    house = guard(Saved { waited, ..saved }, clock);
+                    has = settings[usize::try_from(below(5)).unwrap()];
+                    house = with_screens(has, Saved { waited, ..saved }, clock).unwrap();
                 }
                 2 => {
                     clock = clock.saturating_sub(passed);
@@ -234,18 +335,31 @@ fn restarts_and_clocks_give_no_new_tries() {
                 }
                 _ => {
                     clock += passed;
-                    let screen = &screens[usize::from(below(2) == 0)];
+                    let number = usize::from(below(2) == 0);
+                    let screen = &screens[number];
+                    if !has.contains(&&**screen.name()) {
+                        house.tick(clock);
+                        continue;
+                    }
+                    let (own_wrong, own_last) = &mut own[number];
                     let right = below(40) == 0;
                     match enter(&mut house, clock, screen, right) {
                         answer @ (Answer::Wrong { .. } | Answer::Unlock { .. }) => {
-                            assert_eq!(matches!(answer, Answer::Unlock { .. }), right);
-                            if wrong > 0 && wrong % 5 == 0 {
-                                let pause = (15 * MINUTE * 2_u32.pow(wrong / 5 - 1)).min(DAY);
-                                assert!(real - last >= pause, "{wrong} wrong: {:?}", real - last);
-                                longest = longest.max(wrong / 5);
+                            assert!(is_over(wrong, real - last), "{wrong} {:?}", real - last);
+                            let waited = real - *own_last;
+                            assert!(is_over(*own_wrong, waited), "{own_wrong} {waited:?}");
+                            longest = longest.max(wrong / 5);
+                            own_longest = own_longest.max(*own_wrong / 5);
+                            let count = |wrong: u32| if right { 0 } else { wrong + 1 };
+                            (wrong, last) = (count(wrong), real);
+                            (*own_wrong, *own_last) = (count(*own_wrong), real);
+                            match answer {
+                                Answer::Wrong { tries_left } => {
+                                    let left = |wrong: u32| (5 - wrong % 5) % 5;
+                                    assert_eq!(tries_left, left(wrong).min(left(*own_wrong)));
+                                }
+                                _ => assert!(right),
                             }
-                            wrong = if right { 0 } else { wrong + 1 };
-                            last = real;
                         }
                         answer => assert!(matches!(answer, Answer::Paused { .. }), "{answer:?}"),
                     }
@@ -254,5 +368,5 @@ fn restarts_and_clocks_give_no_new_tries() {
         }
     }
     // It got as far as the pauses that don't get longer any more.
-    assert!(longest > 7, "{longest}");
+    assert!(longest > 7 && own_longest > 7, "{longest} {own_longest}");
 }

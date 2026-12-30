@@ -242,23 +242,25 @@ Five details:
 `make prove` checks `crates/pin` in the same way. Its guard never sees a PIN: it says when somebody may look at one, and hears whether it was right. These seven promises hold for every sequence of events, and have the same numbers in `crates/pin/src/history.rs`:
 
 1. An unlock comes only from a right PIN, with a ticket that was given out to this screen and for this lock at most 30 seconds ago. Each ticket is good for one try, so for one unlock. The answer says how many were wrong since the last right one.
-2. After every fifth wrong PIN in a row, all screens together, nobody looks at the next one before a pause is over: 15 minutes, then twice as long each time, up to a day. Only a right PIN starts the count over.
-3. In a pause nobody looks at a PIN, not even at a right one, and there are no tickets. The answer says how long the pause still is, and nothing else.
-4. A sleep, or a clock that was set back, gives no new tries and makes no pause shorter. After it, no ticket from before is good, and a PIN that was being looked at doesn't unlock.
-5. Before anybody looks at a PIN, what has to be saved already counts it as a wrong one. So pulling the plug gives no free try.
-6. Every answer is true, and nobody is refused without a reason: outside of a pause, a screen gets its ticket, a PIN with a good ticket is looked at unless somebody is looking at another one, and a right one unlocks if that took no longer than the ticket is good. Doing nothing would keep the promises before this one.
-7. A restart gives no new tries and makes no pause shorter, wherever it comes in between, as long as 5 was saved before each look.
+2. After every fifth wrong PIN in a row, all screens together, nobody looks at the next one before a pause is over: 15 minutes, then twice as long each time, up to a day. Only a right PIN starts the count over. Beside that, each screen has a count of its own. After every fifth wrong PIN in a row from one screen, nobody looks at the next one from there before such a pause is over, and only a right PIN from that same screen starts its count over.
+3. In a pause nobody looks at a PIN, not even at a right one, and there are no tickets: in the house's pause for no screen, and in a screen's own not for that one. The answer says how long the longer of the two still is, and nothing else.
+4. A sleep, or a clock that was set back, gives no new tries and makes no pause shorter, neither the house's nor a screen's own. After it, no ticket from before is good, and a PIN that was being looked at doesn't unlock.
+5. Before anybody looks at a PIN, what has to be saved already counts it as a wrong one, for the house and for its screen. So pulling the plug gives no free try.
+6. Every answer is true, and nobody is refused without a reason: outside of the house's pause and its own, a screen gets its ticket, a PIN with a good ticket is looked at unless somebody is looking at another one, and a right one unlocks if that took no longer than the ticket is good. After a wrong one, the answer says how many more there can be before the next pause, whichever of the two comes first. Doing nothing would keep the promises before this one.
+7. A restart gives no new tries and makes no pause shorter, neither for the house nor for a screen, wherever it comes in between, as long as 5 was saved before each look and each screen gets its own count back.
 
 **A pause counts only time that has passed for sure,** while the service runs. So a sleep makes it longer, and after a restart it goes on from what was saved last.
 
-**How many tries that is:** as long as nobody types a right PIN, less than 2,000 in a year, of a million PINs. But every right one starts the count over and gives whoever is guessing four more tries without a pause. A house where parents type a right one ten times a day allows up to 40 more tries a day. With two parents' PINs, guessing for a year then finds one with a chance of about 3%, if nobody does anything about the wrong tries that they are shown each time.
+**How many tries that is:** whoever has a stolen screen gets fewer than 1,900 in a year, of a million PINs, whatever the parents do on the others. With two parents' PINs, that finds one with a chance of about 0.4%. Two stolen screens give up to twice as many.
 
-**Anybody at a screen can keep the pad closed.** One pause is a day at most, but five wrong ones after each keep it closed for good. Then what is left is whoever may `unlock` without a PIN (Apple Home only if the settings allow it that), the key, and the inside, where the bolt turns by hand.
+A right PIN on the same screen is another matter. It starts both counts over, so the next pauses are short ones again. Where parents type a right one ten times a day, somebody with the best timing gets up to 190 tries a day on that screen. In a year that finds one of two PINs with a chance of about 13%, if nobody does anything about the wrong tries that they are shown each time. That has to get better before a real door: see [below](#before-a-real-house).
+
+**Anybody at a screen can keep the pad closed.** One pause is a day at most, but five wrong ones after each keep it closed for good. A right PIN on another screen, if it comes before the next five, makes the house's next pause a short one again, but not that screen's own. So a screen where a child plays with the pad can stay closed for a day while the others work again. Its own count never fades: where nobody types a right one, wrong ones from months ago still make the next pause longer. When all are closed, what is left is whoever may `unlock` without a PIN (Apple Home only if the settings allow it that), the key, and the inside, where the bolt turns by hand.
 
 **What isn't proved:**
 
 - That these are the right promises, and enough of them. What they allow is above. That is why whoever types a right PIN hears how many were wrong before it, and the log has each.
-- The way in, `rules::pins`: which screen and which lock it is, and the times. That an unlock with a PIN needs the guard's word is a matter of types: nothing outside of `crates/pin` can make that word or copy it, and without it, `crates/rules` can only make an unlock for a caller who needs no PIN.
+- The way in, `rules::pins`: which screen and which lock it is, and the times. The guard knows a screen only by its number. That each gets its own count back by its name, and that one that is gone from the settings keeps it, is tested. That an unlock with a PIN needs the guard's word is a matter of types: nothing outside of `crates/pin` can make that word or copy it, and without it, `crates/rules` can only make an unlock for a caller who needs no PIN.
 - Everything else around it: that a ticket's number is new and nobody can guess it, that the PIN is compared rightly, that the file is saved before somebody looks and never goes back to an older one, that a newer order beats an older PIN, that there is one guard for the whole house, and that it hears of a sleep. That is tested: see [below](#unlocking-with-a-parents-pin).
 - That a PIN is a secret. Somebody who watched it being typed needs only a screen.
 
@@ -333,8 +335,8 @@ Each caller has two places to listen, apart from ordinary requests. A third conn
 
 | `code` | Status | What it means |
 |---|---|---|
-| `wrong_pin` | 403 | With `tries_left` before the next pause. With 0 it has begun. |
-| `paused` | 423 | Nobody looks at a PIN for so many `seconds`. |
+| `wrong_pin` | 403 | With `tries_left` before the next pause, the house's or this screen's own. With 0 it has begun. |
+| `paused` | 423 | Nobody looks at a PIN from this screen for so many `seconds`. |
 | `ticket_gone` | 409 | The ticket was used, is too old, or was never good. Get a new one. |
 | `busy` | 409 | Somebody is unlocking on another screen. The ticket is still good. |
 | `pins_off` | 409 | Nobody can unlock with a PIN now. The log says why. |
@@ -344,19 +346,26 @@ For a lock that isn't on the caller's list, both answer what they answer for a d
 
 **Everything about an unlock still holds.** The 4 seconds begin when the PIN comes in, and right after the service stood still, no PIN is looked at. A ticket's 30 seconds only have to last until the house has looked at the PIN: after that, only the 4 seconds count. Whoever hangs up before the house has looked has made a wrong try, and nothing unlocks.
 
-**The newest order of a person wins,** and a PIN's place in that order is when it came in, not when the house was done looking at it. So when somebody locks the door in between, it stays locked, and the right PIN gets `replaced`. It still starts the count over, and `wrong_tries` comes with it. An order to lock that is refused, because the door is open, cancels the PIN too: then type it again. Auto-lock isn't a person: when it locks in between, the PIN still unlocks. Whoever typed it stands at the door now, and had the look taken no time, their unlock would have come first and stopped auto-lock. After it, auto-lock begins its whole delay again.
+**The newest order of a person wins,** and a PIN's place in that order is when it came in, not when the house was done looking at it. So when somebody locks the door in between, it stays locked, and the right PIN gets `replaced`. It still starts the counts over, and `wrong_tries` comes with it. An order to lock that is refused, because the door is open, cancels the PIN too: then type it again. Auto-lock isn't a person: when it locks in between, the PIN still unlocks. Whoever typed it stands at the door now, and had the look taken no time, their unlock would have come first and stopped auto-lock. After it, auto-lock begins its whole delay again.
 
-**Two files** are named in `[pins]`. `file` holds the hash of each parent's PIN and the count of wrong tries, belongs to one user alone, and is always replaced as a whole. Only one service can count in it. `secret_file` holds 32 random bytes that go into every hash. When one of them is missing, damaged, open to other users or doesn't fit the other, or `file` can't be written, nobody unlocks with a PIN, and everything else goes on. The log says why, and the service tries again every minute. `house check` says it too, except that it can't tell whether `file` can be written. With the wrong secret nobody even gets a ticket, so no right PIN counts as a wrong one. The same goes for a full disk, because the count is saved once before each ticket (in a pause there are none, so nothing is saved for one). Only when the disk gets full after that does this one PIN count as wrong.
+**Two files** are named in `[pins]`. `file` holds the hash of each parent's PIN and the counts of wrong tries, belongs to one user alone, and is always replaced as a whole. Only one service can count in it. `secret_file` holds 32 random bytes that go into every hash. When one of them is missing, damaged, open to other users or doesn't fit the other, or `file` can't be written, nobody unlocks with a PIN, and everything else goes on. The log says why, and the service tries again every minute. `house check` says it too, except that it can't tell whether `file` can be written. With the wrong secret nobody even gets a ticket, so no right PIN counts as a wrong one. The same goes for a full disk, because the counts are saved once before each ticket (in a pause there are none, so nothing is saved for one). Only when the disk gets full after that does this one PIN count as wrong.
 
 - `house new-pin-secret FILE` makes the secret, once, and never replaces one. Do this first.
 - `house set-pin SETTINGS NAME` gives a parent a PIN, also while the service runs. It reads it from the terminal without showing it, or from the standard input. Each parent has their own, so the log can say whose it was. The first ones that somebody would try are refused, such as 123456, 121212 or a line on the pad. It can't know a birthday.
 - `house forget-pin SETTINGS NAME` takes it away.
 - When either has said that it is done, the PIN from before gives no order any more. One that it gave just before that can still turn the bolt, within its 4 seconds. Both wait for as long as another program keeps the file locked. The service gives up after 4 seconds.
-- Neither starts the count over.
+- Neither starts a count over.
+
+**Each screen's own count is in the file under its name in the settings,** because a change there can give it another number.
+
+- A name that the file doesn't know starts with none. So a screen with a new name does too: only whoever can write the settings can do that, and they could do more. A new screen with an old name goes on with the old one's count.
+- A screen that is gone from the settings, or has no `unlock_with_pin` any more, keeps its count in the file. So taking it out and putting it back wins nothing. Its pause stands still until it is back.
+- Whoever has no wrong ones isn't in the file. It has room for 64 screens, those that are gone included. When there would be no room for a new one, nobody unlocks with a PIN, and the log says why. No count is ever dropped to make room, because its screen would start over once it is back.
+- A file from before there were such counts is refused, and the log says so. Then delete it and set every PIN again.
 
 **What a hash can't do:** it is Argon2id with 19 MB and two rounds, for each parent. But there are only a million PINs, so a hash alone would hold for hours. That is what the secret is for: whoever gets only `file`, such as from a backup, can't try a single PIN. Whoever gets both has them all within hours. So keep a copy of the secret, but not beside `file`. When it is lost, delete `file`, make a new secret, and set every PIN again.
 
-**A copy that is put back** brings back the PINs and the count of its day. So run `house forget-pin` again for everybody whose PIN was taken away since. The house doesn't prevent that, because whoever can write there can do more anyway: start the count over, or give themselves `unlock` in the settings.
+**A copy that is put back** brings back the PINs and the counts of its day. So run `house forget-pin` again for everybody whose PIN was taken away since. The house doesn't prevent that, because whoever can write there can do more anyway: start the counts over, or give themselves `unlock` in the settings.
 
 The log names the screen and the parent for a right PIN, and the screen for each wrong one, also when somebody hung up. It never has anything that somebody typed. No text goes to the phone about either: that would say who is home.
 
@@ -396,7 +405,7 @@ What the lock still needs:
   - When the radio program freezes or loses its stick, "closed" stays known for up to a minute and a half. If the door opens while the stick is gone for less than a minute, nobody ever says so.
 - **Two door reports with the same time.** The last to arrive wins, so "closed" can beat an "open" that is really newer. A driver that passes on a device's own rough times would need "open" to win.
 - **An alert at once when auto-lock's bolt goes out while the door opens.** For a person's order there is one. For auto-lock's it takes the time in the settings.
-- **A decision about wrong PINs on another screen.** A right PIN on one screen clears the wrong ones of all. If it cleared only its own, a stolen screen couldn't go on guessing in the shadow of the parents' unlocks. That changes [promise 2](#what-is-proved-about-the-pin) and what is saved.
 - **An encrypted way to the lock that only this service uses.** Today's way to the radios sends the broker's password in the clear, and the settings refuse a lock there.
 - **Nothing on the way that keeps an unlock.** Whatever carries it out has to do that within seconds or not at all: the driver, a radio program, and the lock's own radio. What a driver has taken, the hub can't take back.
+- **Fewer tries on a screen that parents use.** There, each right PIN makes [the pauses short again](#what-is-proved-about-the-pin). Whether it should take back less than that, or a parent should have to look at the wrong ones first, isn't decided.
 - **A silent door sensor that people can see in Apple Home**, and HomeKit apart from the rules. See [homekit.md](homekit.md).

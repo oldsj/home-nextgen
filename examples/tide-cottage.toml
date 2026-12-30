@@ -314,6 +314,8 @@ name = "agent"
 devices = "all"
 may = ["read", "control", "lock"]
 
+# A screen that unlocks with a PIN. Its wrong PINs are counted under this name, also after a restart: with a new
+# name it starts with none, and a new screen with an old name goes on with the old one's.
 # [[callers]]
 # name = "hall-screen"
 # key_hash = "the 64 digits that `house new-key` prints"

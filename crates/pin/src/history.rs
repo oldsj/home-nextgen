@@ -10,7 +10,7 @@ use vstd::prelude::*;
 
 use crate::words::{Answer, Event, Saved};
 #[cfg(verus_keep_ghost)]
-use crate::words::{FIRST_PAUSE, LONGEST_PAUSE, SCREENS, TICKET_LASTS, TRIES, Ticket};
+use crate::words::{FIRST_PAUSE, LONGEST_PAUSE, SCREENS, TICKET_LASTS, TRIES, Ticket, Tries};
 
 verus! {
 
@@ -78,7 +78,7 @@ impl History {
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------
-// The words: wrong PINs and pauses
+// The words: wrong PINs and pauses, first for the whole house, then for one screen
 // ---------------------------------------------------------------------------------------------------------------------------
 impl History {
     /// How many PINs in a row were wrong, from all screens together, and before the start too. Each counts as wrong from the moment
@@ -119,6 +119,78 @@ impl History {
     /// The same right after the guard said it.
     pub open spec fn pause_left_after(self) -> int {
         left(self.wrong(), self.waited())
+    }
+
+    /// The last moment is about this screen: it asked for a ticket, a PIN came in from it, or somebody has looked at that PIN.
+    pub open spec fn is_about(self, screen: usize) -> bool {
+        match self.last().event {
+            Event::Ask(ticket) => ticket.screen == screen,
+            Event::Try(ticket) => ticket.screen == screen,
+            Event::Looked { ticket, right } => ticket.screen == screen,
+            Event::Tick | Event::Forget => false,
+        }
+    }
+
+    /// How many PINs in a row from this screen were wrong, and before the start too. Only a right one from this same screen starts
+    /// the count over. Whatever comes from another screen changes nothing.
+    pub open spec fn own_wrong(self, screen: usize) -> int
+        decreases self.moments.len(),
+    {
+        if self.moments.len() == 0 {
+            self.start.screens[screen as int].wrong as int
+        } else if !self.is_about(screen) {
+            self.before().own_wrong(screen)
+        } else {
+            match self.last().answer {
+                Answer::Look => self.before().own_wrong(screen) + 1,
+                Answer::Unlock(_) => 0,
+                _ => self.before().own_wrong(screen),
+            }
+        }
+    }
+
+    /// How much time has passed since the last one from this screen. A sleep, a clock that was set back and a restart add nothing to
+    /// it.
+    pub open spec fn own_waited(self, screen: usize) -> int
+        decreases self.moments.len(),
+    {
+        if self.moments.len() == 0 {
+            self.start.screens[screen as int].waited as int
+        } else if self.is_about(screen) && self.last().answer is Look {
+            0
+        } else {
+            self.before().own_waited(screen) + self.just_passed()
+        }
+    }
+
+    /// When the last moment comes: how much is left of this screen's own pause.
+    pub open spec fn own_pause_left(self, screen: usize) -> int {
+        left(self.before().own_wrong(screen), self.before().own_waited(screen) + self.just_passed())
+    }
+
+    /// The same right after the guard said something.
+    pub open spec fn own_pause_left_after(self, screen: usize) -> int {
+        left(self.own_wrong(screen), self.own_waited(screen))
+    }
+
+    /// When the last moment comes: for how much longer nobody looks at a PIN from this screen. That is the longer one of the house's
+    /// pause and its own.
+    pub open spec fn pause_left_for(self, screen: usize) -> int {
+        longer(screen, self.pause_left(), self.own_pause_left(screen))
+    }
+
+    /// The same right after the guard said something.
+    pub open spec fn pause_left_for_after(self, screen: usize) -> int {
+        longer(screen, self.pause_left_after(), self.own_pause_left_after(screen))
+    }
+}
+
+/// The longer one of the house's pause and this screen's own. A number that is no screen's has only the house's.
+pub open spec fn longer(screen: usize, house: int, own: int) -> int {
+    if screen < SCREENS && own > house {
+        own
+    } else {
+        house
     }
 }
 
@@ -221,56 +293,95 @@ impl History {
 
     /// 2. After every fifth wrong PIN in a row, all screens together, there is a pause before anybody looks at the next. It is at
     /// least 15 minutes, then twice as long each time, up to a day. Only a right PIN starts the count over.
+    ///
+    /// And after every fifth in a row from one screen, there is such a pause before anybody looks at the next from that screen. Only
+    /// a right PIN from that same screen starts its own count over.
     pub open spec fn five_and_then_a_pause(self) -> bool {
-        self.last().answer is Look ==> self.pause_left() == 0
+        self.last().answer is Look ==> {
+            &&& self.pause_left() == 0
+            &&& self.last().event matches Event::Try(ticket) && ticket.screen < SCREENS && self.own_pause_left(ticket.screen) == 0
+        }
     }
 
-    /// 3. In a pause, nobody gets a ticket and no PIN is looked at, not even a right one. The answer only says how long the pause
-    /// still is. It can't say whether the PIN was right: [`Event::Try`] doesn't tell the guard, because nobody knows. When there is
-    /// no pause, nobody hears of one.
+    /// 3. In a pause, nobody gets a ticket and no PIN is looked at, not even a right one. In the house's pause that goes for all
+    /// screens, and in a screen's own pause for that screen. The answer only says how long the longer one of the two still is. It
+    /// can't say whether the PIN was right: [`Event::Try`] doesn't tell the guard, because nobody knows. When there is no pause,
+    /// nobody hears of one.
     pub open spec fn a_pause_tells_nothing(self) -> bool {
-        &&& self.pause_left() > 0 && (self.last().event is Ask || self.last().event is Try) ==> (
-        self.last().answer matches Answer::Paused { left } && left == self.pause_left())
-        &&& self.last().answer is Paused ==> self.pause_left() > 0
+        match self.last().event {
+            Event::Ask(ticket) => self.only_says_how_long(ticket.screen),
+            Event::Try(ticket) => self.only_says_how_long(ticket.screen),
+            _ => !(self.last().answer is Paused),
+        }
     }
 
-    /// 4. A sleep, or a clock that was set back, gives no new tries and makes no pause shorter. No ticket from before it is good any
-    /// more, and a PIN that somebody was looking at doesn't unlock.
+    /// If there is a pause for this screen, the last answer says how long it still is, and otherwise it doesn't speak of one.
+    pub open spec fn only_says_how_long(self, screen: usize) -> bool {
+        if self.pause_left_for(screen) > 0 {
+            self.last().answer matches Answer::Paused { left } && left == self.pause_left_for(screen)
+        } else {
+            !(self.last().answer is Paused)
+        }
+    }
+
+    /// 4. A sleep, or a clock that was set back, gives no new tries and makes no pause shorter, for the house and for each screen. No
+    /// ticket from before it is good any more, and a PIN that somebody was looking at doesn't unlock.
     pub open spec fn a_sleep_wins_nothing(self) -> bool {
         self.breaks(self.end()) ==> {
             &&& self.wrong() == self.before().wrong()
             &&& 0 < self.end() ==> self.pause_left_after() == self.before().pause_left_after()
+            &&& forall|screen: usize| screen < SCREENS ==> #[trigger] self.own_wrong(screen) == self.before().own_wrong(screen)
+            &&& 0 < self.end() ==> forall|screen: usize|
+                screen < SCREENS ==> #[trigger] self.own_pause_left_after(screen) == self.before().own_pause_left_after(screen)
             &&& forall|g: int, ticket: Ticket| !#[trigger] self.is_good(g, ticket)
             &&& !self.is_busy()
         }
     }
 
-    /// 5. Before anybody looks at a PIN, what has to be saved already counts it as a wrong one, and nothing of the next pause is
-    /// over.
+    /// 5. Before anybody looks at a PIN, what has to be saved already counts it as a wrong one, for the house and for its screen. And
+    /// nothing of the next pause is over.
     pub open spec fn a_try_counts_first(self) -> bool {
         self.last().answer is Look ==> forall|saved: Saved| #[trigger]
-            self.is_to_save(saved) ==> saved.wrong == self.before().wrong() + 1 && saved.waited == 0
+            self.is_to_save(saved) ==> {
+                &&& saved.wrong == self.before().wrong() + 1 && saved.waited == 0
+                &&& self.last().event matches Event::Try(ticket) && ticket.screen < SCREENS && {
+                    let own = saved.screens[ticket.screen as int];
+                    own.wrong == self.before().own_wrong(ticket.screen) + 1 && own.waited == 0
+                }
+            }
     }
 
     /// This is what has to be saved now. [`Guard::to_save`](crate::Guard::to_save) always gives it. (The time stops at `u64::MAX`,
     /// after 584 years.)
     pub open spec fn is_to_save(self, saved: Saved) -> bool {
+        &&& self.is_to_save_for_the_house(saved)
+        &&& forall|screen: usize| screen < SCREENS ==> self.is_to_save_for(screen, #[trigger] saved.screens[screen as int])
+    }
+
+    /// Of that, the part about all screens together.
+    pub open spec fn is_to_save_for_the_house(self, saved: Saved) -> bool {
         saved.wrong == self.wrong() && (saved.waited == self.waited() || self.waited() > saved.waited && saved.waited == u64::MAX)
     }
 
-    /// 6. Every answer is true, and nobody is refused without a reason. When there is no pause, a screen gets its ticket. When
-    /// nobody is looking at another PIN either, one with a good ticket is looked at. And when that is done in time, a right one does
-    /// unlock. Doing nothing would keep the promises before this one.
+    /// And the part about this screen alone.
+    pub open spec fn is_to_save_for(self, screen: usize, own: Tries) -> bool {
+        &&& own.wrong == self.own_wrong(screen)
+        &&& own.waited == self.own_waited(screen) || self.own_waited(screen) > own.waited && own.waited == u64::MAX
+    }
+
+    /// 6. Every answer is true, and nobody is refused without a reason. When there is no pause, neither the house's nor its own, a
+    /// screen gets its ticket. When nobody is looking at another PIN either, one with a good ticket is looked at. And when that is
+    /// done in time, a right one does unlock. Doing nothing would keep the promises before this one.
     pub open spec fn every_answer_is_true(self) -> bool {
         let answer = self.last().answer;
         match self.last().event {
             Event::Tick | Event::Forget => answer is Nothing,
-            Event::Ask(ticket) => self.pause_left() == 0 ==> if ticket.screen < SCREENS {
+            Event::Ask(ticket) => self.pause_left_for(ticket.screen) == 0 ==> if ticket.screen < SCREENS {
                 answer is Good
             } else {
                 answer is NoTicket
             },
-            Event::Try(ticket) => self.pause_left() == 0 ==> if self.is_busy() {
+            Event::Try(ticket) => self.pause_left_for(ticket.screen) == 0 ==> if self.is_busy() {
                 answer is Busy
             } else if exists|g: int| #[trigger] self.is_good(g, ticket) {
                 answer is Look
@@ -283,7 +394,11 @@ impl History {
                     answer matches Answer::Unlock(unlock) && unlock.was_for() == ticket && unlock.came_after()
                         == self.before().wrong() - 1
                 } else {
-                    answer matches Answer::Wrong { tries_left } && tries_left == crate::history::tries_left(self.wrong())
+                    // Until the next pause, whichever of the two comes first.
+                    answer matches Answer::Wrong { tries_left } && tries_left == fewer(
+                        crate::history::tries_left(self.wrong()),
+                        crate::history::tries_left(self.own_wrong(ticket.screen)),
+                    )
                 }
             } else {
                 answer is NoTicket
@@ -303,12 +418,22 @@ impl History {
     /// 7. A restart gives no new tries and makes no pause shorter either. This one is about two histories: the service ended at any
     /// moment of this one, `next` is what happened after the restart, and [`Guard::start`](crate::Guard::start) keeps it. It asks one
     /// thing of whoever saves: see `may_be_followed_by`.
+    ///
+    /// The same goes for each screen, also when it has another number after the restart. That asks one more thing of whoever saves:
+    /// see `goes_on_as`.
     pub open spec fn a_restart_wins_nothing(self, next: History) -> bool {
-        forall|n: int| #[trigger]
+        &&& forall|n: int| #[trigger]
             self.may_be_followed_by(next, n) ==> {
                 let start = next.until(0);
                 &&& start.wrong() >= self.wrong()
                 &&& start.wrong() == self.wrong() ==> start.pause_left_after() >= self.pause_left_after()
+            }
+        &&& forall|n: int, screen: usize, number: usize| #[trigger]
+            self.goes_on_as(next, n, screen, number) ==> {
+                let start = next.until(0);
+                &&& start.own_wrong(number) >= self.own_wrong(screen)
+                &&& start.own_wrong(number) == self.own_wrong(screen) ==> start.own_pause_left_after(number)
+                    >= self.own_pause_left_after(screen)
             }
     }
 
@@ -319,8 +444,26 @@ impl History {
     pub open spec fn may_be_followed_by(self, next: History, n: int) -> bool {
         &&& 0 <= n <= self.end() && next.end() >= 0
         &&& exists|saved: Saved| #[trigger]
-            self.until(n).is_to_save(saved) && next.start.wrong == saved.wrong && next.start.waited <= saved.waited
+            self.until(n).is_to_save_for_the_house(saved) && next.start.wrong == saved.wrong && next.start.waited <= saved.waited
         &&& forall|l: int| n < l <= self.end() ==> !(#[trigger] self.moments[l].answer is Look)
+    }
+
+    /// The same for one screen. After the restart it has this `number`, and gets what was to be saved about it at moment `n`. Nobody
+    /// looked at a PIN after that, or at least at none from this screen.
+    pub open spec fn goes_on_as(self, next: History, n: int, screen: usize, number: usize) -> bool {
+        &&& 0 <= n <= self.end() && next.end() >= 0 && screen < SCREENS && number < SCREENS
+        &&& exists|own: Tries| #[trigger]
+            self.until(n).is_to_save_for(screen, own) && next.start.screens[number as int].wrong == own.wrong
+                && next.start.screens[number as int].waited <= own.waited
+        &&& forall|l: int| n < l <= self.end() ==> !(#[trigger] self.moments[l].answer is Look && self.until(l).is_about(screen))
+    }
+}
+
+pub open spec fn fewer(a: int, b: int) -> int {
+    if a < b {
+        a
+    } else {
+        b
     }
 }
 

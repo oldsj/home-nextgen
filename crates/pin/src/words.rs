@@ -13,9 +13,10 @@ pub const TRIES: u32 = 5;
 
 pub const FIRST_PAUSE: u64 = 15 * 60 * SECOND;
 
-/// Each pause is twice as long as the one before, up to this one: a day. So without a right PIN in between, somebody who goes on
-/// guessing for a year gets less than 2,000 tries, of a million PINs. But they also keep the pad closed for as long as they go
-/// on. And each right PIN gives four more tries without a pause.
+/// Each pause is twice as long as the one before, up to this one: a day. So without a right PIN on the same screen in between,
+/// somebody who goes on guessing there for a year gets less than 2,000 tries, of a million PINs. But they can also keep the pad
+/// closed on all screens. And after each right PIN on that same screen, the pauses begin
+/// with the first one again.
 pub const LONGEST_PAUSE: u64 = 24 * 3600 * SECOND;
 
 /// How many screens there can be. Their numbers begin with 0.
@@ -67,7 +68,7 @@ pub enum Answer {
     Unlock(Unlock),
     /// It is wrong. After as many more, there is a pause. With 0 it has begun.
     Wrong { tries_left: u32 },
-    /// For this long, nobody looks at any PIN. So this doesn't say whether it was right.
+    /// For this long, nobody looks at a PIN from this screen. So this doesn't say whether it was right.
     Paused { left: u64 },
     /// Somebody is looking at another PIN right now. This one didn't count, and its ticket is still good.
     Busy,
@@ -114,6 +115,17 @@ impl Unlock {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Saved {
     /// How many PINs in a row were wrong, or never turned out to be right.
+    pub wrong: u32,
+    /// How much time has passed for sure since the last of them.
+    pub waited: u64,
+    /// The same for each screen alone.
+    pub screens: [Tries; SCREENS],
+}
+
+/// What has to outlive a restart about one screen.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Tries {
+    /// How many PINs in a row from this screen were wrong, or never turned out to be right.
     pub wrong: u32,
     /// How much time has passed for sure since the last of them.
     pub waited: u64,
