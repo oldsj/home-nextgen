@@ -47,7 +47,7 @@ jobs:
           test "$(docker inspect -f '{{.State.ExitCode}}' house)" = 0
 
   chart:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 5
     env:
       KUBECONFORM: docker run -i --rm ghcr.io/yannh/kubeconform:v0.8.0@sha256:faffaf43f95aa6425306e1ab8d6fcad72acb9049158f38e574c085ea1ec0f64e
