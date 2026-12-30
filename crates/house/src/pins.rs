@@ -4,7 +4,7 @@
 //! The file belongs to one user alone. Its first line is JSON, its second the SHA-256 of that. It is always
 //! replaced as a whole, by the service, which counts tries in it, and by `house set-pin`. Both can do so at any
 //! time, because each reads it anew under a lock first. A file that is missing, isn't right or can't be written
-//! means that nobody can unlock with a PIN.
+//! means that nobody can do anything with a PIN.
 //!
 //! A second file holds a secret that goes into every hash. Whoever has only the first can't try a single PIN.
 //!
@@ -25,8 +25,8 @@ use std::time::{Duration, Instant};
 use argon2::password_hash::phc::PasswordHash;
 use argon2::password_hash::{Error as HashError, PasswordHasher as _, PasswordVerifier as _};
 use argon2::{Algorithm, Argon2, Params, Version};
-use rules::Caller;
 use rules::pins::{Guard, MOST_COUNTS, Saved, TooMany, Tries};
+use rules::{Caller, Kind};
 use rustix::fs::OFlags;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -197,10 +197,10 @@ impl Book {
     pub fn guard<'a>(
         &self,
         callers: impl IntoIterator<Item = &'a Caller>,
-        locks: Vec<Arc<str>>,
+        devices: Vec<(Arc<str>, Kind)>,
         now: Duration,
     ) -> Result<Guard, String> {
-        Guard::start(callers, locks, self.saved(), now).map_err(|TooMany { gone }| {
+        Guard::start(callers, devices, self.saved(), now).map_err(|TooMany { gone }| {
             format!(
                 "the file still counts wrong PINs from {gone} screens that aren't in the settings any more, and \
                  there is no room for the new screens. Give those the names of old ones, or delete the file and \

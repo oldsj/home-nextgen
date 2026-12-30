@@ -14,11 +14,12 @@ use std::time::{Duration, SystemTime};
 use jiff::civil::date;
 use jiff::tz::TimeZone;
 use jiff::{Timestamp, ZonedDateTime};
+use rules::goal::{self, End};
 use rules::heats_again::{Act as Heating, HeatsAgain};
 use rules::lock::{Act, Alert, Event, Keeper, Latest, Look, Outcome, Report};
 use rules::timed::{self, LocalTime, Timed};
-use rules::{Allowed, Bolt, BoltOrder, Caller, Command, Denied, Door, Kind, Leak, Permission};
-use rules::{Setting, State, Turn};
+use rules::{Allowed, Bolt, BoltOrder, Caller, Command, Denied, Door, Goal, Kind, Leak};
+use rules::{Permission, Setting, State, Turn};
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::time::{Instant, MissedTickBehavior, interval, timeout};
 
@@ -27,7 +28,7 @@ use crate::keys::KeyHash;
 use crate::pretend::{self, Pretend};
 use crate::radio;
 use crate::screen_time::{self, App};
-use crate::settings::{self, BadSettings, Known, Role, Settings};
+use crate::settings::{self, BadSettings, CONFIRM_WITHIN, Known, Role, Settings};
 use crate::warnings::{self, News, Phone, Unread, What as Warning};
 use crate::{log, record};
 
@@ -55,7 +56,7 @@ const LEAVE_WITHIN: Duration = Duration::from_secs(4);
 const WARN_AGAIN: Duration = Duration::from_secs(12 * 3600);
 /// Orders waiting for one device. More are refused.
 const WAITING_ORDERS: usize = 8;
-/// Keep at least this many changes, and enough for every device to change twice.
+/// Keep at least this many changes, and enough for every device that the caller sees to change twice.
 const WAITING_CHANGES: usize = 64;
 const STREAMS_PER_CALLER: usize = 2;
 
@@ -105,8 +106,10 @@ pub enum SendError {
     AskAgain,
     /// The lock says that it is locked, but the door may only lean on its bolt.
     UnlockFirst,
-    /// This caller unlocks with a parent's PIN, or not at all: see [`Front::ticket`].
+    /// This caller does that with a parent's PIN, or not at all: see [`Front::ticket`].
     NeedsPin,
+    /// The alarm rings, so it isn't turned on again: that could silence it.
+    Ringing,
 }
 
 impl From<Denied> for SendError {
@@ -137,6 +140,7 @@ impl fmt::Display for SendError {
                 "the bolt was out in an open door: unlock it once, then lock again"
             }
             Self::NeedsPin => "it needs a parent's PIN",
+            Self::Ringing => "the alarm is ringing: only a parent's PIN turns it off",
         })
     }
 }
@@ -149,6 +153,7 @@ pub(crate) type Answer = oneshot::Sender<Result<(), SendError>>;
 pub(crate) enum Job {
     Set(SetJob),
     Bolt(BoltJob),
+    Goal(GoalJob),
 }
 
 /// An order for an ordinary device. It is only worth something for as long as somebody waits.
@@ -215,6 +220,20 @@ impl BoltJob {
     /// [`Link::report`] and not with the lock's own time.
     pub fn take(self, link: &Link) -> Option<Turn> {
         link.hub.take(&link.name)
+    }
+}
+
+/// The same for a garage door or an alarm.
+pub(crate) struct GoalJob(());
+
+impl GoalJob {
+    /// Where it has to go, once, or `None` when the order is over. The same rules hold as for
+    /// [`BoltJob::take`], except that it may say while it is on its way that it moves.
+    ///
+    /// Opening only ever opens: it never closes a door that is open or on its way. And turning an alarm on
+    /// never silences one that rings.
+    pub fn take(self, link: &Link) -> Option<Goal> {
+        link.hub.take_goal(&link.name)
     }
 }
 
@@ -370,6 +389,8 @@ struct Slot {
     known: What,
     /// `false`: a light that can't dim.
     dimmable: bool,
+    /// How many orders people have given a lock, a garage door or an alarm. The last one is the one that counts.
+    orders: u64,
     /// What the front ends were told last.
     told: Device,
     /// Only for a leak sensor.
@@ -400,6 +421,14 @@ enum What {
     Ordinary(Latest<Option<State>>),
     Door(Latest<Door>),
     Lock(Box<Lock>),
+    /// A garage door or an alarm.
+    Goal(Box<goal::Keeper<Waits>>),
+}
+
+/// Whoever waits for the end of an order to a garage door or an alarm, and where the lines about it go.
+struct Waits {
+    answer: Answer,
+    log: fn(fmt::Arguments<'_>),
 }
 
 struct Lock {
@@ -408,19 +437,17 @@ struct Lock {
     sent: Option<Sent>,
     /// A person's order to lock just failed, and that has to be told.
     failed: bool,
-    /// How many orders people have given it. The last one is the one that counts.
-    orders: u64,
     /// When somebody was last told that something is wrong with it, until all of it is over.
     warned: Option<Duration>,
 }
 
-/// Whoever gave an order for the lock, and waits for the answer.
+/// Whoever gave an order for a lock, a garage door or an alarm, and waits for the answer.
 struct Person {
     came: Came,
     answer: Answer,
 }
 
-/// When an order for a lock came in, and which one it was. Whoever typed a PIN has to wait until somebody has
+/// When a person's order came in, and which one it was. Whoever typed a PIN has to wait until somebody has
 /// looked at it, so an order doesn't always go out at once.
 #[derive(Clone, Copy)]
 struct Came {
@@ -594,6 +621,7 @@ impl Hub {
                     look: Look::default(),
                 },
                 over: false,
+                orders: 0,
                 name: device.name,
                 jobs,
                 world,
@@ -619,22 +647,31 @@ impl Hub {
                         door,
                         sent: None,
                         failed: false,
-                        orders: 0,
                         warned: None,
                     })),
+                    Role::Goal { max_age, .. } => {
+                        let limits = goal::Limits {
+                            max_age,
+                            leave_within: LEAVE_WITHIN,
+                            confirm_within: CONFIRM_WITHIN,
+                        };
+                        What::Goal(Box::new(goal::Keeper::new(kind, limits, Duration::ZERO)))
+                    }
                 },
             });
         }
-        let capacity = WAITING_CHANGES.max(2 * slots.len());
+        let changes = |known: Known| {
+            // Only from what this caller may see, or how much it can miss would tell that there is more.
+            let sees = |slot: &&Slot| known.caller.sees_device(&slot.name, slot.told.kind());
+            let capacity = WAITING_CHANGES.max(2 * slots.iter().filter(sees).count());
+            (known, broadcast::Sender::new(capacity))
+        };
+        let callers = settings.callers.into_iter().map(changes).collect();
         let start = Instant::now();
         let hub = Self {
             inner: Arc::new(Inner {
                 start,
-                callers: settings
-                    .callers
-                    .into_iter()
-                    .map(|known| (known, broadcast::Sender::new(capacity)))
-                    .collect(),
+                callers,
                 zone: settings.zone,
                 clock_is_set_file: settings.clock_is_set_file,
                 core: Mutex::new(Core {
@@ -744,6 +781,7 @@ impl Hub {
             core.ticked = Some(Instant::now());
             for slot in &mut core.devices {
                 slot.lock_event(now, Event::Tick, None);
+                slot.goal_event(now, goal::Event::Tick);
                 if slot.went_quiet(now) {
                     log(format_args!(
                         "ALERT {}: it says nothing any more",
@@ -773,6 +811,19 @@ impl Hub {
             let order = lock.sent.as_mut()?.order.take()?;
             slot.lock_event(now, Event::Taken, None);
             Some(order.turn())
+        })
+    }
+
+    /// The same for a garage door or an alarm.
+    fn take_goal(&self, name: &str) -> Option<Goal> {
+        self.with(|core, now| {
+            let slot = core.slot(name)?;
+            // When it is too late, whoever asked hears so at once.
+            slot.goal_event(now, goal::Event::Tick);
+            match &mut slot.known {
+                What::Goal(keeper) => keeper.take(now),
+                _ => None,
+            }
         })
     }
 
@@ -811,6 +862,10 @@ impl Hub {
                     }
                 }
                 State::Lock(value) => slot.lock_event(now, Event::Bolt(Report { value, at }), None),
+                State::Garage(_) | State::Alarm(_) => {
+                    let report = Report { value: state, at };
+                    slot.goal_event(now, goal::Event::Report(report));
+                }
                 _ => {
                     if let What::Ordinary(latest) = &mut slot.known {
                         latest.take(
@@ -970,6 +1025,7 @@ impl Core {
                 What::Ordinary(latest) => latest.forget(now),
                 What::Door(latest) => latest.forget(now),
                 What::Lock(_) => slot.lock_event(now, Event::Forget, None),
+                What::Goal(_) => slot.goal_event(now, goal::Event::Forget),
             }
         }
     }
@@ -983,37 +1039,50 @@ impl Core {
         self.woke.is_some_and(|at| at.elapsed() < WAKES_UP)
     }
 
-    /// A person's order for this lock comes in, and they may give it.
+    /// A person's order for this lock, garage door or alarm comes in, and they may give it.
     fn comes(&mut self, now: Duration, name: &str) -> Came {
         let slot = self.slot(name);
-        let number = slot.map_or(0, |slot| match &mut slot.known {
-            What::Lock(lock) => {
-                lock.orders += 1;
-                lock.orders
-            }
-            _ => 0,
+        let number = slot.map_or(0, |slot| {
+            slot.orders += 1;
+            slot.orders
         });
         Came { at: now, number }
     }
 
-    /// Passes a person's order to the lock, unless a newer one has come in since. Then somebody has already
-    /// heard that the door is locked, and an older unlock must not open it again.
-    fn turn(&mut self, now: Duration, name: &str, order: BoltOrder, person: Person) {
-        let stands_still = order.turn() == Turn::Unlock && self.wakes_up();
+    /// Passes a person's order to the lock, the garage door or the alarm, unless a newer one has come in since.
+    /// Then somebody has already heard that the door is locked or the alarm on, and an older order must not
+    /// undo that.
+    fn pass_on(&mut self, now: Duration, name: &str, order: Allowed, person: Person) {
+        // Only an order to lock may be late.
+        let is_lock = matches!(&order, Allowed::Bolt(order) if order.turn() == Turn::Lock);
+        let stands_still = !is_lock && self.wakes_up();
         let Some(slot) = self.slot(name) else { return };
-        let What::Lock(lock) = &slot.known else {
-            return;
-        };
+        let is_newest = person.came.number == slot.orders;
+        let log = log_for(&order);
         let (why, error) = if stands_still {
+            if is_newest {
+                // Whoever asked for something else since then must not see the older order carried out. Nothing
+                // happens for a lock.
+                slot.goal_event(now, goal::Event::Refused);
+            }
             let why = "refused, because the service stood still until just now";
             (why, SendError::AskAgain)
-        } else if person.came.number != lock.orders {
+        } else if !is_newest {
             let why = "refused, because a person gave a newer order";
             (why, SendError::Replaced)
         } else {
-            return slot.lock_event(now, Event::Person(order), Some(person));
+            return match order {
+                Allowed::Bolt(order) => slot.lock_event(now, Event::Person(order), Some(person)),
+                Allowed::Goal(order) => {
+                    let Person { came, answer } = person;
+                    let (came, waits) = (came.at, Waits { answer, log });
+                    slot.goal_event(now, goal::Event::Person { order, came, waits });
+                }
+                // It doesn't come this way.
+                Allowed::Set(_) => {}
+            };
         };
-        record(format_args!("order: {name}: {why}"));
+        log(format_args!("order: {name}: {why}"));
         let _ = person.answer.send(Err(error));
     }
 
@@ -1083,10 +1152,6 @@ impl Core {
 }
 
 impl Slot {
-    const fn is_lock(&self) -> bool {
-        matches!(self.known, What::Lock(_))
-    }
-
     fn device(&self, now: Duration) -> Device {
         let mut device = Device {
             name: Arc::clone(&self.name),
@@ -1100,6 +1165,7 @@ impl Slot {
         match &self.known {
             What::Ordinary(latest) => device.state = latest.get(now).unwrap_or(device.state),
             What::Door(latest) => device.state = State::Door(latest.get(now)),
+            What::Goal(keeper) => device.state = keeper.state(now),
             What::Lock(lock) => {
                 let bolt = lock.keeper.bolt();
                 device.may_not_hold_door = bolt == Bolt::Locked && lock.keeper.may_lean_on_bolt();
@@ -1299,6 +1365,74 @@ impl Slot {
             }
         }
     }
+
+    /// Whether this order is refused and changes nothing: it is to turn an alarm on, and that one rings.
+    fn refuses(&self, now: Duration, order: &Allowed) -> bool {
+        match (&self.known, order) {
+            (What::Goal(keeper), Allowed::Goal(order)) => keeper.refuses(now, order.goal()),
+            _ => false,
+        }
+    }
+
+    /// The same as [`Slot::lock_event`] for a garage door or an alarm.
+    fn goal_event(&mut self, now: Duration, event: goal::Event<Waits>) {
+        let What::Goal(keeper) = &mut self.known else {
+            return;
+        };
+        let is_order = matches!(event, goal::Event::Person { .. });
+        for (Waits { answer, log }, end) in keeper.step(now, event) {
+            let (what, result) = match end {
+                End::Done => ("done", Ok(())),
+                End::Replaced => (
+                    "stopped, because a person gave an order",
+                    Err(SendError::Replaced),
+                ),
+                End::NotSent => (
+                    "stopped, because the driver didn't take it in time",
+                    Err(SendError::Offline),
+                ),
+                End::NotConfirmed => (
+                    "the device didn't say that it is done",
+                    Err(SendError::NotConfirmed),
+                ),
+                End::Rings => (IT_RINGS, Err(SendError::Ringing)),
+            };
+            log(format_args!("order: {}: {what}", self.name));
+            // An error only means that nobody waits any more.
+            let _ = answer.send(result);
+        }
+        if is_order {
+            // When it is full, the driver comes for an order anyway, and gets this one.
+            let _ = self.jobs.try_send(Job::Goal(GoalJob(())));
+        }
+    }
+}
+
+const IT_RINGS: &str = "refused, because it is ringing";
+
+/// Where the lines about a person's order go. One to turn an alarm on needs no PIN, so it comes as often as somebody
+/// likes, and must not take the room that is kept for the lock.
+fn log_for(order: &Allowed) -> fn(fmt::Arguments<'_>) {
+    match order {
+        Allowed::Goal(order) if order.goal() == Goal::AlarmOn => log,
+        _ => record,
+    }
+}
+
+/// What somebody ordered, for the log.
+const fn verb(order: &Allowed) -> &'static str {
+    match order {
+        Allowed::Set(_) => "change",
+        Allowed::Bolt(order) => match order.turn() {
+            Turn::Lock => "lock",
+            Turn::Unlock => "unlock",
+        },
+        Allowed::Goal(order) => match order.goal() {
+            Goal::GarageOpen => "open",
+            Goal::AlarmOn => "turn on",
+            Goal::AlarmOff => "turn off",
+        },
+    }
 }
 
 const fn result(outcome: Outcome) -> Result<(), SendError> {
@@ -1410,8 +1544,8 @@ impl Front {
         self.caller.reaches(kind).then_some(kind)
     }
 
-    /// Sends a command and waits until the device says it is done: a few seconds for a lock, and
-    /// up to 20 when it doesn't answer. By then the new state is known.
+    /// Sends a command and waits until the device says it is done: a few seconds for a lock, a garage door or
+    /// an alarm, and up to 20 when it doesn't answer. By then the new state is known.
     ///
     /// The command goes out at the first poll. Dropping the future after that only stops the
     /// waiting, not the command.
@@ -1448,14 +1582,16 @@ impl Front {
                     sent.map_err(|_| SendError::Failed)?;
                     Ok(true)
                 }
-                Ok(Allowed::Bolt(order)) => {
-                    let what = match order.turn() {
-                        Turn::Lock => "lock",
-                        Turn::Unlock => "unlock",
-                    };
-                    record(format_args!("{}: {what} {name}", self.caller.name()));
+                Ok(order @ (Allowed::Bolt(_) | Allowed::Goal(_))) => {
+                    let log = log_for(&order);
+                    log(format_args!("{}: {} {name}", self.caller.name(), verb(&order)));
+                    // Before it counts as the newest one: a parent's PIN goes on.
+                    if slot.refuses(now, &order) {
+                        log(format_args!("order: {name}: {IT_RINGS}"));
+                        return Err(SendError::Ringing);
+                    }
                     let came = core.comes(now, name);
-                    core.turn(now, name, order, Person { came, answer });
+                    core.pass_on(now, name, order, Person { came, answer });
                     Ok(false)
                 }
                 Err(denied) => Err(denied.into()),
@@ -2225,7 +2361,7 @@ mod tests {
             let jobs = std::iter::from_fn(|| self.plug.jobs.try_recv().ok());
             jobs.map(|job| match job {
                 Job::Set(job) => job.order.setting,
-                Job::Bolt(_) => panic!("there is no bolt"),
+                _ => panic!("there is no bolt"),
             })
             .collect()
         }
@@ -2386,7 +2522,7 @@ mod tests {
         std::iter::from_fn(|| plug.jobs.try_recv().ok())
             .map(|job| match job {
                 Job::Set(job) => assert_eq!(job.order.setting, OFF),
-                Job::Bolt(_) => panic!("there is no bolt"),
+                _ => panic!("there is no bolt"),
             })
             .count()
     }

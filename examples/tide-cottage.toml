@@ -30,8 +30,8 @@ time_zone = "Atlantic/Azores"
 #
 # A light can dim, unless it has `dimmable = false`. Then Apple Home shows no brightness.
 #
-# A device that says nothing for `silent_after_minutes` is unknown. A door, lock, leak sensor or
-# thermometer has to say how long that is. For the others it is 5.
+# A device that says nothing for `silent_after_minutes` is unknown. A door, lock, leak sensor, thermometer,
+# garage door or alarm has to say how long that is. For the others it is 5.
 
 [[devices]]
 name = "gull-fan"
@@ -113,6 +113,31 @@ kind = "leak"
 homekit_id = 10
 # When it has said nothing for this long, that is a warning too: its battery may be empty.
 silent_after_minutes = 60
+
+# A garage door opens only with a parent's PIN, and nothing here closes it: somebody may stand under it. A key
+# needs `see_garage` or `open_garage_with_pin`, or it isn't there. There is no driver for a real one, so
+# without `pretend = true` it is refused. It is never in Apple Home, and no rule can name it.
+#
+# With the right `pretend`, POST /pretend/pelican-garage with {"garage": "closed"} closes it by hand,
+# {"jams": true} stops it half way, and {"slow_seconds": 5} makes it take an order too late, so not at all.
+[[devices]]
+name = "pelican-garage"
+label = "Garage door"
+room = "Outside"
+kind = "garage"
+silent_after_minutes = 5
+pretend = true
+
+# An alarm goes on without a PIN, and off only with a parent's, also while it rings. A key needs `see_alarm`
+# or `set_alarm`. The rest is as for the garage door. When it is on, {"alarm": "ringing"} makes it ring. With
+# {"jams": true} it stays as it is, whatever it is told, and {"slow_seconds": 5} works here too.
+[[devices]]
+name = "foghorn-alarm"
+label = "Alarm"
+room = "Hall"
+kind = "alarm"
+silent_after_minutes = 5
+pretend = true
 
 # Thermometers are read only and aren't in Apple Home yet. Silence sends no warning.
 # Try POST /pretend/den-air with {"fahrenheit": 80}. Only a radio needs a unit.
@@ -280,7 +305,8 @@ listen = "127.0.0.1:7118"
 state_file = "data/bridge.json"
 setup_code_file = "data/setup-code"
 
-# --- Parents' PINs, to unlock the door from a screen, and for passes. First,
+# --- Parents' PINs, for what a screen may only do with one: unlock the door, open the garage door, turn the
+# alarm off, or get a pass. First,
 # `house new-pin-secret examples/data/pin-secret` makes a secret that goes into every PIN's hash. Then
 # `house set-pin examples/tide-cottage.toml ezra` gives Ezra a PIN and makes the file, also while the service
 # runs. The service counts wrong tries in that file, so it has to be able to write there. Without both files,
@@ -298,10 +324,17 @@ secret_file = "data/pin-secret"
 #   lock             see and lock the lock
 #   unlock           unlock it, on top of `lock`
 #   unlock_with_pin  unlock it with a parent's PIN, on top of `lock`, and never without
+#   see_garage       see a garage door; without this or the next one it doesn't exist for the caller
+#   open_garage_with_pin
+#                    see it, and open it with a parent's PIN. There is no right to open it without one
+#   see_alarm        see an alarm; without this or `set_alarm` it doesn't exist for the caller
+#   set_alarm        see it, turn it on, and turn it off with a parent's PIN, and never without
 #   cameras_with_pin, wall_with_pin, family_with_pin
 #                    get a pass for that with a parent's PIN. It opens nothing here: the agent asks about it
-#   check_passes     ask whether a pass is good. Only for a key without `unlock` or any right with a PIN
+#   check_passes     ask whether a pass is good. Only for a key without `unlock` or any right that takes PINs
 #   pretend          play the world: open the door, jam the bolt, pull a plug
+#
+# A key with `set_alarm` or a right that ends in `with_pin` takes PINs. There can be 16 of these.
 
 # A caller without a key can only be a front end inside the service. Apple Home may lock here, but
 # not unlock.
@@ -312,21 +345,22 @@ may = ["read", "control", "lock"]
 # Each key needs `devices = "all"` or a list such as `devices = ["gull-fan", "jellyfish-lamp"]`.
 # "all" includes den-air and kitchen-air. Include them too on lists for the Den and Kitchen.
 # Give the agent its own key by filling in the hash below. It can lock the door but never unlock it. If screens
-# get passes, add "check_passes" once it has a key.
+# get passes, add "check_passes" once it has a key. To show the garage door and the alarm, "see_garage" and
+# "see_alarm".
 [[callers]]
 name = "agent"
 # key_hash = "the 64 digits that `house new-key` prints"
 devices = "all"
 may = ["read", "control", "lock"]
 
-# A screen that unlocks with a PIN, and gets passes for the cameras. Its wrong PINs are counted under this
-# name, also after a restart: with a new name it starts with none, and a new screen with an old name goes on
-# with the old one's.
+# A screen that unlocks and opens the garage door with a PIN, sets the alarm, and gets passes for the cameras.
+# Its wrong PINs are counted under this name, also after a restart: with a new name it starts with none, and a
+# new screen with an old name goes on with the old one's.
 # [[callers]]
 # name = "hall-screen"
 # key_hash = "the 64 digits that `house new-key` prints"
-# devices = ["driftwood-door", "barnacle-bolt"]
-# may = ["read", "lock", "unlock_with_pin", "cameras_with_pin"]
+# devices = ["driftwood-door", "barnacle-bolt", "pelican-garage", "foghorn-alarm"]
+# may = ["read", "lock", "unlock_with_pin", "open_garage_with_pin", "set_alarm", "cameras_with_pin"]
 
 # [[callers]]
 # name = "captain"

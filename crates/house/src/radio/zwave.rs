@@ -119,7 +119,7 @@ pub(super) fn read(
             }));
         }
         Kind::Temperature => said.sensor = Some(thermometer?.read(&message, value)?),
-        Kind::Fan | Kind::Lock => return None,
+        Kind::Fan | Kind::Lock | Kind::Garage | Kind::Alarm => return None,
     }
     Some(said)
 }

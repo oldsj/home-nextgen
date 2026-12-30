@@ -43,8 +43,8 @@ fn log(line: fmt::Arguments<'_>) {
     LINES.say(line);
 }
 
-/// The same for everything about a lock. That is the record of who unlocked, so no line is left out,
-/// however often it comes. Only somebody with a key can make it come often.
+/// The same for everything about a lock, and for each order with a PIN. That is the record of who unlocked, so
+/// no line is left out, however often it comes. Only somebody with a key can make it come often.
 fn record(line: fmt::Arguments<'_>) {
     LINES.record(line);
 }

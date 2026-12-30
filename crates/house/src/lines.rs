@@ -5,7 +5,8 @@
 //!
 //! The same line again and again is left out, so that nobody can fill the disk with it. The log says
 //! so, and later how often. That is counted for each line by itself: whatever one device does, it can't
-//! hide a line about anything else. What is said about a lock is never left out, and has room of its own.
+//! hide a line about anything else. What is said about a lock or an order with a PIN is never left out, and has
+//! room of its own.
 
 use std::collections::HashMap;
 use std::fmt;

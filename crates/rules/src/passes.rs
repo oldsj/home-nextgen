@@ -1,8 +1,9 @@
 //! Passes: what a parent's PIN opens that isn't a device. Each is for one screen and one [`Purpose`], and ends by
 //! itself.
 //!
-//! A pass is worth nothing at a door. [`Passes::give`] needs an [`Earned`] one, an unlock needs a
-//! [`BoltOrder`](crate::BoltOrder), and for each the crate `pin` has a word of its own type.
+//! A pass is worth nothing for a device. [`Passes::give`] needs an [`Earned`] one, an unlock needs a
+//! [`BoltOrder`](crate::BoltOrder), a garage door and an alarm need a [`GoalOrder`](crate::GoalOrder), and for each the
+//! crate `pin` has a word of its own type.
 //!
 //! What a pass looks like isn't known here: whoever hands one out also says what to keep about it.
 

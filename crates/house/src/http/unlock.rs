@@ -1,8 +1,10 @@
-//! Unlocking with a parent's PIN, and what every other PIN needs too.
+//! What a device does only with a parent's PIN, and what every other PIN needs too.
 
 use std::time::Duration;
 
 use hyper::StatusCode;
+use rules::Kind;
+use rules::pins::Want;
 use serde::Deserialize;
 use serde_json::json;
 
@@ -13,23 +15,29 @@ use crate::pins::Pin;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Change {
-    #[serde(rename = "state")]
-    _state: Unlocked,
+    state: To,
     ticket: String,
     pin: String,
 }
 
-/// Nobody locks with a PIN.
+/// Nobody locks a door or turns an alarm on with a PIN, and nobody closes a garage door at all.
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum Unlocked {
+enum To {
     Unlocked,
+    Open,
+    Off,
 }
 
-/// Reads a PIN and its ticket. What isn't six digits isn't a try.
-pub(super) fn read(body: &[u8]) -> Option<(Ticket, Pin)> {
-    let Change { ticket, pin, .. } = parse(body)?;
-    entered(&ticket, &pin)
+/// Reads a PIN and its ticket, for this kind of device. What isn't six digits isn't a try.
+pub(super) fn read(kind: Kind, body: &[u8]) -> Option<(Ticket, Pin)> {
+    let Change { state, ticket, pin } = parse(body)?;
+    match (kind, state) {
+        (Kind::Lock, To::Unlocked) | (Kind::Garage, To::Open) | (Kind::Alarm, To::Off) => {
+            entered(&ticket, &pin)
+        }
+        _ => None,
+    }
 }
 
 pub(super) fn entered(ticket: &str, pin: &str) -> Option<(Ticket, Pin)> {
@@ -47,9 +55,9 @@ pub(super) fn ticket(ticket: Result<Ticket, PinError>) -> Reply {
     }
 }
 
-pub(super) async fn with_pin(front: &Front, name: &str, (ticket, pin): (Ticket, Pin)) -> Reply {
-    match front.unlock_with_pin(name, ticket, pin).await {
-        // Also when the lock then failed: the count has begun again, so nobody says it later.
+pub(super) async fn with_pin(front: &Front, want: Want<'_>, (ticket, pin): (Ticket, Pin)) -> Reply {
+    match front.order_with_pin(want, ticket, pin).await {
+        // Also when the device then failed: the count has begun again, so nobody says it later.
         Ok(RightPin { wrong_tries, done }) => match done.map_err(Problem::from) {
             Ok(()) => json_response(StatusCode::OK, &json!({ "wrong_tries": wrong_tries })),
             Err(Problem(status, code, error)) => json_response(

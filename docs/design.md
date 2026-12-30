@@ -26,14 +26,14 @@ Cameras, thermostats, cars, solar panels and calendars should end at one of the 
 | | Knows about | Doesn't know about |
 |---|---|---|
 | `crates/bolt` | When the bolt may move, and nothing else. [Proved](#what-is-proved-about-the-bolt) | Everything else |
-| `crates/pin` | When a parent's PIN may be looked at, and whether it unlocks or gives a [pass](#passes). [Proved](#what-is-proved-about-the-pin) | The PIN itself, and everything else |
+| `crates/pin` | When a parent's PIN may be looked at, and whether it unlocks, opens a garage door, turns an alarm off or gives a [pass](#passes). [Proved](#what-is-proved-about-the-pin) | The PIN itself, and everything else |
 | `crates/rules` | Devices, the other rules, who may do what | Clocks, files, networks, HomeKit |
 | `crates/homekit` | Apple's protocol: pairing, encryption, accessories | This house, its rules |
 | `crates/house` | Everything else: state, time, drivers, the HTTP API, the settings file | How HomeKit's encryption works |
 
 All reports, orders and ticks go through one place, the hub in `crates/house`, one at a time. The HTTP API and Apple Home both use the hub as a named caller, so neither has a way around the permissions.
 
-A device is a pretend one unless the settings say that it is on a Bond, on Zigbee or on Z-Wave. There is no driver for a real lock yet, so a lock has to say `pretend = true`, or the settings are refused. All drivers sit in the same place, behind the hub. When one ends, by a mistake or a panic, its devices are unknown at once, the log says so, and ["still here"](#warnings-on-a-phone) stops, so that the watcher outside notices. It isn't started again until the service is, because what broke it is still there.
+A device is a pretend one unless the settings say that it is on a Bond, on Zigbee or on Z-Wave. There is no driver for a real lock, [a real garage door or a real alarm](#a-garage-door-and-an-alarm) yet, so each of these has to say `pretend = true`, or the settings are refused. All drivers sit in the same place, behind the hub. When one ends, by a mistake or a panic, its devices are unknown at once, the log says so, and ["still here"](#warnings-on-a-phone) stops, so that the watcher outside notices. It isn't started again until the service is, because what broke it is still there.
 
 **One mistake in the settings, and the house doesn't start.** That is on purpose: half a house would be harder to notice. So before a change, or a new version, run `house check SETTINGS` with the program that will use them. It reads the settings and the files with keys with the same code as the start, changes nothing, and may run beside the service. What it can't know: whether an address is right, a key still works, and the folder of the state file can be written to. Those only show afterwards.
 
@@ -141,7 +141,7 @@ Not there yet: color, groups, a wall switch with two buttons, and fans on a radi
 
 ## The rules
 
-**At a set time** (`[[timed]]`), a rule turns fans, lights and plugs off, or on, every day or on chosen days, in the time zone that the settings name. It can never reach the lock: what such a rule gives is an order for a fan, a light or a plug, and the settings refuse anything else.
+**At a set time** (`[[timed]]`), a rule turns fans, lights and plugs off, or on, every day or on chosen days, in the time zone that the settings name. It can never reach the lock, a garage door or an alarm: what such a rule gives is an order for a fan, a light or a plug, and the settings refuse anything else.
 
 - **Off** tries every minute, for ten minutes, until the device is known to be off. From then on it leaves the device alone, because someone may want it on. It doesn't start later than that either, and when it gave up, that is a [warning](#warnings-on-a-phone). Something that someone turns on in the first of those minutes is turned off once.
 - **On** may heat something, so in doubt it does nothing: rather no hot water than an empty kettle that heats twice.
@@ -241,7 +241,7 @@ Five details:
 
 `make prove` checks `crates/pin` in the same way. Its guard never sees a PIN: it says when somebody may look at one, and hears whether it was right. These seven promises hold for every sequence of events, and have the same numbers in `crates/pin/src/history.rs`:
 
-1. An unlock comes only from a right PIN, with a ticket that was given out to this screen and for unlocking this lock at most 30 seconds ago. In the same way, a [pass](#passes) comes only from one with a ticket for a pass for this purpose. So no ticket for a pass unlocks, and none for a lock gives a pass. Each ticket is good for one try, so for one unlock or one pass, never both. The answer says how many were wrong since the last right one.
+1. An unlock comes only from a right PIN, with a ticket that was given out to this screen and for unlocking this lock at most 30 seconds ago. In the same way, a [garage door](#a-garage-door-and-an-alarm) opens and an alarm goes off only with one for just that and for this same device, and a [pass](#passes) comes only from one with a ticket for a pass for this purpose. So no ticket for one of these four ever gives another. Each ticket is good for one try, so it gives one thing, once. The answer says how many were wrong since the last right one.
 2. After every fifth wrong PIN in a row, all screens together and whatever they were for, nobody looks at the next one before a pause is over: 15 minutes, then twice as long each time, up to a day. Only a right PIN starts the count over. Beside that, each screen has a count of its own. After every fifth wrong PIN in a row from one screen, nobody looks at the next one from there before such a pause is over, and only a right PIN from that same screen starts its count over.
 3. In a pause nobody looks at a PIN, not even at a right one, and there are no tickets: in the house's pause for no screen, and in a screen's own not for that one. The answer says how long the longer of the two still is, and nothing else.
 4. A sleep, or a clock that was set back, gives no new tries and makes no pause shorter, neither the house's nor a screen's own. After it, no ticket from before is good, and a PIN that was being looked at gives nothing.
@@ -253,15 +253,15 @@ Five details:
 
 **How many tries that is:** whoever has a stolen screen gets fewer than 1,900 in a year, of a million PINs, whatever the parents do on the others. With two parents' PINs, that finds one with a chance of about 0.4%. Two stolen screens give up to twice as many.
 
-A right PIN on the same screen is another matter. It starts both counts over, so the next pauses are short ones again. Where parents type a right one ten times a day, evenly spread, somebody with the best timing gets up to 190 tries a day on that screen. In a year that finds one of two PINs with a chance of about 13%, if nobody does anything about the wrong tries that they are shown each time. A right one for a [pass](#passes) starts the counts over just like one for a door, so every pass that is typed often also makes guessing on that screen easier, for the door too: with 20 right ones a day it is about 280 tries a day and 19% a year, and with 48 about 430 and 29%, or up to 550 and 36% if they come at the worst times. That has to get better before a real door: see [below](#before-a-real-house).
+A right PIN on the same screen is another matter. It starts both counts over, so the next pauses are short ones again. Where parents type a right one ten times a day, evenly spread, somebody with the best timing gets up to 190 tries a day on that screen. In a year that finds one of two PINs with a chance of about 13%, if nobody does anything about the wrong tries that they are shown each time. A right one for a [pass](#passes), the garage door or the alarm starts the counts over just like one for a door, so everything that parents often type a PIN for also makes guessing on that screen easier, for the door too: with 20 right ones a day it is about 280 tries a day and 19% a year, and with 48 about 430 and 29%, or up to 550 and 36% if they come at the worst times. That has to get better before a real door: see [below](#before-a-real-house).
 
 **Anybody at a screen can keep the pad closed.** One pause is a day at most, but five wrong ones after each keep it closed for good. A right PIN on another screen, if it comes before the next five, makes the house's next pause a short one again, but not that screen's own. So a screen where a child plays with the pad can stay closed for a day while the others work again. Its own count never fades: where nobody types a right one, wrong ones from months ago still make the next pause longer. When all are closed, what is left is whoever may `unlock` without a PIN (Apple Home only if the settings allow it that), the key, and the inside, where the bolt turns by hand.
 
 **What isn't proved:**
 
 - That these are the right promises, and enough of them. What they allow is above. That is why whoever types a right PIN hears how many were wrong before it, and the log has each.
-- The way in, `rules::pins`: which screen, lock and purpose it is, and the times. The guard knows a screen only by its number. That each gets its own count back by its name, and that one that is gone from the settings keeps it, is tested. That an unlock with a PIN needs the guard's word is a matter of types: nothing outside of `crates/pin` can make that word or copy it, and without it, `crates/rules` can only make an unlock for a caller who needs no PIN. The word for a pass is another type, and there is no other way to a pass.
-- Everything else around it: that a ticket's number is new and nobody can guess it, that the PIN is compared rightly, that nobody begins to compare it once the look is over, that the file is saved before somebody looks and never goes back to an older one, that a newer order beats an older PIN, that there is one guard for the whole house, and that it hears of a sleep. That is tested: see [below](#unlocking-with-a-parents-pin).
+- The way in, `rules::pins`: which screen, lock and purpose it is, and the times. The guard knows a screen only by its number. That each gets its own count back by its name, and that one that is gone from the settings keeps it, is tested. That an unlock with a PIN needs the guard's word is a matter of types: nothing outside of `crates/pin` can make that word or copy it, and without it, `crates/rules` can only make an unlock for a caller who needs no PIN. The words for a garage door, an alarm and a pass are each another type. There is no other way to a pass, to a garage door that opens, or to an alarm that goes off.
+- Everything else around it: that a ticket's number is new and nobody can guess it, that the PIN is compared rightly, that nobody begins to compare it once the look is over, that the file is saved before somebody looks and never goes back to an older one, that a newer order beats an older PIN, what becomes of an order to a garage door or an alarm, that there is one guard for the whole house, and that it hears of a sleep. That is tested: see [below](#unlocking-with-a-parents-pin).
 - How long a pass is good, and what ends it: `rules::passes` and what `crates/house` does around it. That is tested.
 - That a PIN is a secret. Somebody who watched it being typed needs only a screen.
 
@@ -319,7 +319,7 @@ The key and the address are as safe as those of the warnings: the key in a file 
 
 Each key needs `devices = "all"` or a list of device names. A name that doesn't exist stops the house from starting. A device left out of the list is as if it didn't exist, even for orders and pretend events. A caller with neither a key nor a list gets no devices, except that Apple Home gets those with a `homekit_id`.
 
-On that list, `read` shows state, `control` changes fans, lights and plugs, and `pretend` lets a caller play the world around a pretend device. Without `lock` or `see_lock` the lock is hidden. Unlocking also needs `unlock`, or `unlock_with_pin` for [a parent's PIN](#unlocking-with-a-parents-pin) each time. With `see_lock` a caller only sees the lock. `cameras_with_pin`, `wall_with_pin` and `family_with_pin` let a screen ask for a [pass](#passes) for that, and `check_passes` lets the agent ask whether one is good. None of these four has anything to do with a device. The settings hold only hashes of keys. The agent for the family's screens gets its own key with `read`, `control`, `lock` and `check_passes`. Neither the agent nor the screens ever get `unlock`. A screen gets rights with a PIN at most. `unlock`, a right with a PIN and `check_passes` never go together on one key, or the settings are refused.
+On that list, `read` shows state, `control` changes fans, lights and plugs, and `pretend` lets a caller play the world around a pretend device. Without `lock` or `see_lock` the lock is hidden, and so are [a garage door and an alarm](#a-garage-door-and-an-alarm) without a right of their own. Unlocking also needs `unlock`, or `unlock_with_pin` for [a parent's PIN](#unlocking-with-a-parents-pin) each time. With `see_lock` a caller only sees the lock. `cameras_with_pin`, `wall_with_pin` and `family_with_pin` let a screen ask for a [pass](#passes) for that, and `check_passes` lets the agent ask whether one is good. None of these four has anything to do with a device. The settings hold only hashes of keys. The agent for the family's screens gets its own key with `read`, `control`, `lock` and `check_passes`. Neither the agent nor the screens ever get `unlock`. A screen gets rights with a PIN at most. `unlock`, a right with a PIN and `check_passes` never go together on one key, or the settings are refused.
 
 The lock and its door sensor are separate. Even without the sensor on its list, a caller that can lock still hears "the door is open" when that stops an order, and with `read` sees `needs_a_look` and whether the bolt may not hold the door.
 
@@ -341,7 +341,7 @@ Each caller has two places to listen, apart from ordinary requests. A third conn
 | `ticket_gone` | 409 | The ticket was used, is too old, or was never good. Get a new one. |
 | `busy` | 409 | Somebody has just typed a PIN on another screen. This one didn't count, and a ticket that was good still is. |
 | `pins_off` | 409 | No PIN works right now. The log says why. |
-| `pin_needed` | 403 | This caller can't unlock without a PIN. |
+| `pin_needed` | 403 | This caller can't do that without a PIN. |
 
 For a lock that isn't on the caller's list, both answer what they answer for a device that doesn't exist, and nothing is counted. A PIN that isn't six digits is no try either.
 
@@ -369,6 +369,27 @@ For a lock that isn't on the caller's list, both answer what they answer for a d
 **A copy that is put back** brings back the PINs and the counts of its day. So run `house forget-pin` again for everybody whose PIN was taken away since. The house doesn't prevent that, because whoever can write there can do more anyway: start the counts over, or give themselves `unlock` in the settings.
 
 The log names the screen, what the PIN was for and the parent for a right one, and the first two for each wrong one, also when somebody hung up. It never has anything that somebody typed. No text goes to the phone about either: that would say who is home.
+
+## A garage door and an alarm
+
+**Both are only pretend devices so far.** They show how it will work. Any other kind is refused in the settings.
+
+| | What is known | Orders | Rights |
+|---|---|---|---|
+| `garage` | `closed`, `open`, `moving` or `unknown` | `{"state": "open"}`, with a ticket and a parent's PIN | `see_garage` to see it, `open_garage_with_pin` to see and open it |
+| `alarm` | `off`, `on`, `ringing` or `unknown` | `{"state": "on"}`, and `{"state": "off"}` with a ticket and a parent's PIN | `see_alarm` to see it, `set_alarm` to see it and give both orders |
+
+- **No right opens a garage door or turns an alarm off without a PIN,** not even while it rings. It goes [the way of an unlock](#unlocking-with-a-parents-pin): the same two steps, codes, tries and pauses.
+- **Nothing here closes a garage door.** Somebody may stand under it, so that needs a sensor of its own first. There is no such order, in the API or anywhere inside.
+- **An alarm that rings isn't turned on again.** Nobody knows what each alarm would make of that, and it must not be a way to silence one without a PIN. The answer is 409 `ringing`, and nothing else changes: a parent's order to turn it off that waits for its driver goes on, and so does a PIN that the house is looking at. The answer is the same when it begins to ring before its driver takes an order to turn it on.
+- **Only a person gives these orders.** No rule can name either, Apple Home doesn't show them, and they can't be on a Bond or a radio. The settings refuse all of that. Even with the right `pretend`, a caller can only close the garage door by hand and make the alarm ring.
+- **Unknown is never "closed" or "off".** Both need `silent_after_minutes`. Without a report for that long, after a start or after a sleep, the state is `unknown`. It is also `unknown` from the moment when a driver takes an order until the device says something after that, however the order ends. So a garage door that opened and never said so isn't shown as closed.
+- **Without a right to see it, it doesn't exist** for a key, in every route and in `GET /changes`.
+- The key of a caller that takes PINs can't have `unlock` or `check_passes`. That goes for `set_alarm` too, so the agent's key can't turn an alarm on: the screen's own does.
+
+**The newest order of a person wins,** and it is carried out within seconds or not at all, as for the lock. `rules::goal` is the smallest part of what [`bolt` promises](#what-is-proved-about-the-bolt) that this needs, and it is tested, not proved. There is one order at a time, and a newer one ends it. Its driver gets it once, within 4 seconds from when somebody asked. It is done when the device says so after that, and "not confirmed" after 20 seconds. After a sleep it is over. When somebody turns the alarm on while the house looks at a PIN that would turn it off, it stays on. The same goes when a driver is turning it off at that moment and nobody has heard since that it still rings: the order to turn it on goes out next. When the newest order is refused because the service stood still, an older one that no driver has taken yet is over too.
+
+No text goes to the phone when an alarm rings or a garage door stays open. Each order with a PIN is in the log, and so is how it ended. Orders to turn an alarm on need no PIN, so somebody could give very many. They don't take the room in the log that is kept for the lock, and when the same line comes again and again, it is left out for a while.
 
 ## Passes
 
@@ -446,5 +467,14 @@ What the lock still needs:
 - **An alert at once when auto-lock's bolt goes out while the door opens.** For a person's order there is one. For auto-lock's it takes the time in the settings.
 - **An encrypted way to the lock that only this service uses.** Today's way to the radios sends the broker's password in the clear, and the settings refuse a lock there.
 - **Nothing on the way that keeps an unlock.** Whatever carries it out has to do that within seconds or not at all: the driver, a radio program, and the lock's own radio. What a driver has taken, the hub can't take back.
-- **Fewer tries on a screen that parents use.** There, each right PIN, for the door or for a pass, makes [the pauses short again](#what-is-proved-about-the-pin). Whether it should take back less than that, or a parent should have to look at the wrong ones first, isn't decided.
+- **Fewer tries on a screen that parents use.** There, each right PIN, whatever it is for, makes [the pauses short again](#what-is-proved-about-the-pin). Whether it should take back less than that, or a parent should have to look at the wrong ones first, isn't decided.
 - **A silent door sensor that people can see in Apple Home**, and HomeKit apart from the rules. See [homekit.md](homekit.md).
+
+What a garage door and an alarm need, on top of what the lock's driver does:
+
+- **An order that only opens.** Many openers have one button for both ways. An opener like that could close the door on somebody, so it can't be used.
+- **A sensor on the door** that says whether it is closed, and one that sees whether somebody stands under it, before anything here may close it.
+- **More time.** A real door can take longer than the 20 seconds after which an order is "not confirmed".
+- **An alarm that never falls silent when it is told to be on.** The house doesn't send that to one that is known to ring. But it can begin to ring while the order is on its way.
+- **An alarm that is quick to go off.** An order to turn it on that waits behind a slow one to turn it off is over after 4 seconds. The same happens when the alarm says once more that it rings in between. Then it ends off, although the newest order was to turn it on. Whoever asked hears that it failed.
+- **Somebody who hears of it:** a warning on the phone when it rings, and when it was quiet for too long.

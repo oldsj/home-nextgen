@@ -38,7 +38,11 @@ pub enum Purpose {
 pub enum Want {
     /// To unlock this device, once.
     Unlock { device: usize },
-    /// A pass for this. It is worth nothing at a door.
+    /// To open this garage door, once.
+    OpenGarage { device: usize },
+    /// To turn this alarm off, once.
+    AlarmOff { device: usize },
+    /// A pass for this. It is worth nothing for a device.
     Pass(Purpose),
 }
 
@@ -49,6 +53,8 @@ impl Want {
     {
         match (self, other) {
             (Want::Unlock { device }, Want::Unlock { device: theirs }) => device == theirs,
+            (Want::OpenGarage { device }, Want::OpenGarage { device: theirs }) => device == theirs,
+            (Want::AlarmOff { device }, Want::AlarmOff { device: theirs }) => device == theirs,
             (Want::Pass(Purpose::Cameras), Want::Pass(Purpose::Cameras)) => true,
             (Want::Pass(Purpose::Wall), Want::Pass(Purpose::Wall)) => true,
             (Want::Pass(Purpose::Family), Want::Pass(Purpose::Family)) => true,
@@ -101,6 +107,10 @@ pub enum Answer {
     Look,
     /// It is right, and its ticket was for unlocking.
     Unlock(Unlock),
+    /// It is right, and its ticket was for opening a garage door.
+    OpenGarage(OpenGarage),
+    /// It is right, and its ticket was for turning an alarm off.
+    AlarmOff(AlarmOff),
     /// It is right, and its ticket was for a pass.
     Pass(Pass),
     /// It is wrong. After as many more, there is a pause. With 0 it has begun.
@@ -125,7 +135,7 @@ pub struct Unlock {
 }
 
 impl Unlock {
-    /// The ticket that it was for. It can't have been one for a pass.
+    /// The ticket that it was for. It can't have been one for anything else.
     pub open(crate) spec fn was_for(self) -> Ticket {
         Ticket { screen: self.screen, want: Want::Unlock { device: self.device }, number: self.number }
     }
@@ -150,9 +160,79 @@ impl Unlock {
     }
 }
 
-/// The word that this screen gets a pass for this now, once.
+/// The word that this screen may open this garage door now, once.
 ///
 /// It is another type than [`Unlock`], and nothing makes one from the other. Only a [`Guard`](crate::Guard) can give it, too.
+#[derive(Debug, PartialEq, Eq)]
+pub struct OpenGarage {
+    pub(crate) screen: usize,
+    pub(crate) device: usize,
+    pub(crate) number: u128,
+    pub(crate) wrong: u32,
+}
+
+impl OpenGarage {
+    /// The ticket that it was for. It can't have been one for anything else.
+    pub open(crate) spec fn was_for(self) -> Ticket {
+        Ticket { screen: self.screen, want: Want::OpenGarage { device: self.device }, number: self.number }
+    }
+
+    pub fn device(&self) -> (device: usize)
+        ensures
+            self.was_for().want == (Want::OpenGarage { device }),
+    {
+        self.device
+    }
+
+    /// The same as [`Unlock::wrong`].
+    pub open(crate) spec fn came_after(self) -> u32 {
+        self.wrong
+    }
+
+    pub fn wrong(&self) -> (wrong: u32)
+        ensures
+            wrong == self.came_after(),
+    {
+        self.wrong
+    }
+}
+
+/// The word that this screen may turn this alarm off now, once. It is a type of its own, as [`OpenGarage`] is.
+#[derive(Debug, PartialEq, Eq)]
+pub struct AlarmOff {
+    pub(crate) screen: usize,
+    pub(crate) device: usize,
+    pub(crate) number: u128,
+    pub(crate) wrong: u32,
+}
+
+impl AlarmOff {
+    /// The ticket that it was for. It can't have been one for anything else.
+    pub open(crate) spec fn was_for(self) -> Ticket {
+        Ticket { screen: self.screen, want: Want::AlarmOff { device: self.device }, number: self.number }
+    }
+
+    pub fn device(&self) -> (device: usize)
+        ensures
+            self.was_for().want == (Want::AlarmOff { device }),
+    {
+        self.device
+    }
+
+    /// The same as [`Unlock::wrong`].
+    pub open(crate) spec fn came_after(self) -> u32 {
+        self.wrong
+    }
+
+    pub fn wrong(&self) -> (wrong: u32)
+        ensures
+            wrong == self.came_after(),
+    {
+        self.wrong
+    }
+}
+
+/// The word that this screen gets a pass for this now, once. It is a type of its own, as [`OpenGarage`] is.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Pass {
     pub(crate) screen: usize,
@@ -162,7 +242,7 @@ pub struct Pass {
 }
 
 impl Pass {
-    /// The ticket that it was for. It can't have been one for unlocking.
+    /// The ticket that it was for. It can't have been one for a device.
     pub open(crate) spec fn was_for(self) -> Ticket {
         Ticket { screen: self.screen, want: Want::Pass(self.purpose), number: self.number }
     }

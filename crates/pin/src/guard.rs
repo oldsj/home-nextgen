@@ -1,4 +1,4 @@
-//! The one way to unlock with a PIN, or to get a pass with one. `history.rs` says what is promised about it.
+//! The one way from a PIN to anything that it is for. `history.rs` says what is promised about it.
 use vstd::prelude::*;
 
 use crate::history::History;
@@ -7,8 +7,8 @@ use crate::history::{Moment, left, pause, tries_left};
 #[cfg(verus_keep_ghost)]
 use crate::proof::{later, later_for, stays_the_longest};
 use crate::words::{
-    Answer, Event, FIRST_PAUSE, LONGEST_PAUSE, Pass, SCREENS, Saved, TICKET_LASTS, TRIES, Ticket,
-    Tries, Unlock, Want,
+    AlarmOff, Answer, Event, FIRST_PAUSE, LONGEST_PAUSE, OpenGarage, Pass, SCREENS, Saved,
+    TICKET_LASTS, TRIES, Ticket, Tries, Unlock, Want,
 };
 
 verus! {
@@ -252,6 +252,8 @@ impl Memory {
             let (screen, number) = (ticket.screen, ticket.number);
             match ticket.want {
                 Want::Unlock { device } => Answer::Unlock(Unlock { screen, device, number, wrong }),
+                Want::OpenGarage { device } => Answer::OpenGarage(OpenGarage { screen, device, number, wrong }),
+                Want::AlarmOff { device } => Answer::AlarmOff(AlarmOff { screen, device, number, wrong }),
                 Want::Pass(purpose) => Answer::Pass(Pass { screen, purpose, number, wrong }),
             }
         } else {
