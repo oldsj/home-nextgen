@@ -123,6 +123,10 @@ impl Memory {
                 &&& match answer {
                     Answer::Unlock(unlock) => unlock.was_for() == ticket && (self.saved.wrong > 0 ==> unlock.wrong
                         == self.saved.wrong - 1),
+                    Answer::OpenGarage(open) => open.was_for() == ticket && (self.saved.wrong > 0 ==> open.wrong
+                        == self.saved.wrong - 1),
+                    Answer::AlarmOff(off) => off.was_for() == ticket && (self.saved.wrong > 0 ==> off.wrong
+                        == self.saved.wrong - 1),
                     Answer::Pass(pass) => pass.was_for() == ticket && (self.saved.wrong > 0 ==> pass.wrong
                         == self.saved.wrong - 1),
                     _ => false,

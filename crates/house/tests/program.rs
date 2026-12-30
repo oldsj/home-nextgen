@@ -310,12 +310,14 @@ fn a_parents_pin_unlocks_and_nothing_typed_is_in_the_log() {
         devices = [
             {{ name = "sea-door", kind = "door", silent_after_minutes = 5 }},
             {{ name = "sea-bolt", kind = "lock", door = "sea-door", silent_after_minutes = 5, pretend = true }},
+            {{ name = "sea-garage", kind = "garage", silent_after_minutes = 5, pretend = true }},
+            {{ name = "sea-alarm", kind = "alarm", silent_after_minutes = 5, pretend = true }},
         ]
         [[callers]]
         name = "wall"
         key_hash = "{}"
         devices = "all"
-        may = ["read", "lock", "unlock_with_pin", "pretend"]
+        may = ["read", "lock", "unlock_with_pin", "open_garage_with_pin", "set_alarm", "pretend"]
         [[callers]]
         name = "den"
         key_hash = "{}"
@@ -362,13 +364,14 @@ fn a_parents_pin_unlocks_and_nothing_typed_is_in_the_log() {
         let (head, body) = answer.split_once("\r\n\r\n").unwrap();
         (head.split(' ').nth(1).unwrap().to_owned(), body.to_owned())
     };
-    let ticket = || {
-        let (status, body) = ask(&wall, "POST /devices/sea-bolt/ticket", "");
+    let ticket_for = |device: &str| {
+        let (status, body) = ask(&wall, &format!("POST /devices/{device}/ticket"), "");
         assert_eq!(status, "200", "{body}");
         assert!(body.contains(r#""seconds":30"#), "{body}");
         let ticket = body.split('"').find(|part| part.len() == 32);
         ticket.unwrap().to_owned()
     };
+    let ticket = || ticket_for("sea-bolt");
     let with = |ticket: &str, pin: &str| {
         format!(r#"{{"state": "unlocked", "ticket": "{ticket}", "pin": "{pin}"}}"#)
     };
@@ -461,6 +464,93 @@ fn a_parents_pin_unlocks_and_nothing_typed_is_in_the_log() {
         .says("wall: unlock sea-bolt, with the PIN of ezra, after 2 wrong")
         .unwrap();
     house.says("order: sea-bolt: done").unwrap();
+
+    // The garage door and the alarm go the same way.
+    let sure = r#"{"fails_percent": 0}"#;
+    for (device, body, status, code) in [
+        ("sea-garage", r#"{"state": "open"}"#, "403", "pin_needed"),
+        ("sea-alarm", r#"{"state": "off"}"#, "403", "pin_needed"),
+        // Nothing closes a garage door, and nobody types a PIN to turn an alarm on.
+        (
+            "sea-garage",
+            r#"{"state": "closed"}"#,
+            "400",
+            "not_understood",
+        ),
+        (
+            "sea-alarm",
+            &with(&good, "407162").replace("unlocked", "on"),
+            "400",
+            "not_understood",
+        ),
+        (
+            "sea-garage",
+            &with(&good, "407162").replace("unlocked", "closed"),
+            "400",
+            "not_understood",
+        ),
+        (
+            "sea-garage",
+            &with(&good, "407162"),
+            "400",
+            "not_understood",
+        ),
+        (
+            "sea-garage",
+            &with(&good, "407162").replace("unlocked", "off"),
+            "400",
+            "not_understood",
+        ),
+        // This ticket was for the lock, and it is used up.
+        (
+            "sea-garage",
+            &with(&good, "407162").replace("unlocked", "open"),
+            "409",
+            "ticket_gone",
+        ),
+    ] {
+        ask(&wall, &format!("POST /pretend/{device}"), sure);
+        let answer = ask(&wall, &format!("PATCH /devices/{device}"), body);
+        assert_eq!(answer.0, status, "{body}");
+        assert!(answer.1.contains(&format!(r#""code":"{code}""#)), "{body}");
+    }
+    let on = ask(&wall, "PATCH /devices/sea-alarm", r#"{"state": "on"}"#);
+    assert_eq!(on.0, "204", "{}", on.1);
+    ask(&wall, "POST /pretend/sea-alarm", r#"{"alarm": "ringing"}"#);
+    let is = |device: &str, state: &str| {
+        let (_, body) = ask(&wall, &format!("GET /devices/{device}"), "");
+        body.contains(&format!(r#""state":"{state}""#))
+    };
+    let began = Instant::now();
+    while !is("sea-alarm", "ringing") {
+        assert!(began.elapsed() < Duration::from_secs(10));
+        thread::sleep(Duration::from_millis(10));
+    }
+    let on = ask(&wall, "PATCH /devices/sea-alarm", r#"{"state": "on"}"#);
+    assert!(
+        on.0 == "409" && on.1.contains(r#""code":"ringing""#),
+        "{}",
+        on.1
+    );
+    for (device, word, says) in [
+        (
+            "sea-garage",
+            "open",
+            "wall: open sea-garage, with the PIN of ezra",
+        ),
+        (
+            "sea-alarm",
+            "off",
+            "wall: turn off sea-alarm, with the PIN of ezra",
+        ),
+    ] {
+        let body = with(&ticket_for(device), "407162").replace("unlocked", word);
+        let right = ask(&wall, &format!("PATCH /devices/{device}"), &body);
+        assert_eq!(right, ("200".into(), r#"{"wrong_tries":0}"#.into()));
+        assert!(is(device, word));
+        house.says(says).unwrap();
+        house.says(&format!("order: {device}: done")).unwrap();
+    }
 
     // A pass, from a screen that has no lock at all.
     let enter = |purpose: &str, pin: &str| {
@@ -560,7 +650,7 @@ fn a_parents_pin_unlocks_and_nothing_typed_is_in_the_log() {
     house.says("hall: wrong PIN for a pass for family").unwrap();
 
     let log = house.heard.borrow();
-    assert!(log.contains("nobody can unlock with a PIN: the secret isn't there"));
+    assert!(log.contains("nobody can use a PIN: the secret isn't there"));
     assert_eq!(log.matches("wall: wrong PIN for sea-bolt\n").count(), 1);
     let off = log.matches("pins: no pass is good: other users may open it");
     assert_eq!(off.count(), 1);

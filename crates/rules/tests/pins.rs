@@ -10,12 +10,15 @@ use std::time::Duration;
 use rules::access::Devices;
 use rules::passes::{PURPOSES, Passes};
 use rules::pins::{Answer, Guard, Looking, MOST_COUNTS, Saved, TooMany, Tries, Want};
-use rules::{Caller, Denied, Permission, Turn};
+use rules::{Caller, Denied, Goal, Kind, Permission, Turn};
 
 const MINUTE: Duration = Duration::from_secs(60);
 const DAY: Duration = Duration::from_secs(24 * 3600);
 const BOLT: Want<'_> = Want::Unlock("barnacle-bolt");
 const LATCH: Want<'_> = Want::Unlock("limpet-latch");
+const GARAGE: Want<'_> = Want::OpenGarage("pelican-garage");
+const SHED: Want<'_> = Want::OpenGarage("heron-shed");
+const ALARM: Want<'_> = Want::AlarmOff("foghorn-alarm");
 
 fn caller(name: &str, may: &[Permission]) -> Caller {
     Caller::new(name, may, Devices::All)
@@ -26,8 +29,15 @@ fn screen(name: &str) -> Caller {
     caller(name, &[Read, Lock, UnlockWithPin])
 }
 
-fn locks() -> Vec<Arc<str>> {
-    vec!["barnacle-bolt".into(), "limpet-latch".into()]
+fn devices() -> Vec<(Arc<str>, Kind)> {
+    vec![
+        ("gull-fan".into(), Kind::Fan),
+        ("barnacle-bolt".into(), Kind::Lock),
+        ("limpet-latch".into(), Kind::Lock),
+        ("pelican-garage".into(), Kind::Garage),
+        ("heron-shed".into(), Kind::Garage),
+        ("foghorn-alarm".into(), Kind::Alarm),
+    ]
 }
 
 fn guard(saved: Saved, now: Duration) -> Guard {
@@ -37,7 +47,7 @@ fn guard(saved: Saved, now: Duration) -> Guard {
 /// The settings have these screens, in this order.
 fn with_screens(names: &[&str], saved: Saved, now: Duration) -> Result<Guard, TooMany> {
     let screens: Vec<_> = names.iter().map(|name| screen(name)).collect();
-    Guard::start(&screens, locks(), saved, now)
+    Guard::start(&screens, devices(), saved, now)
 }
 
 /// One whole try at the first lock.
@@ -86,12 +96,13 @@ fn a_right_pin_gives_one_order_for_its_lock() {
 
 /// Whatever a ticket is for, nothing else comes of it.
 #[test]
-fn no_ticket_for_a_pass_unlocks_and_none_for_a_door_gives_a_pass() {
-    let mut may = vec![Permission::Lock, Permission::UnlockWithPin];
+fn a_ticket_for_one_thing_is_worth_nothing_for_another() {
+    use Permission::{Lock, OpenGarageWithPin, SetAlarm, UnlockWithPin};
+    let mut may = vec![Lock, UnlockWithPin, OpenGarageWithPin, SetAlarm];
     may.extend(PURPOSES.map(Permission::PassWithPin));
     let buoy = caller("buoy", &may);
-    let mut guard = Guard::start([&buoy], locks(), Saved::default(), MINUTE).unwrap();
-    let wants: Vec<_> = [BOLT, LATCH]
+    let mut guard = Guard::start([&buoy], devices(), Saved::default(), MINUTE).unwrap();
+    let wants: Vec<_> = [BOLT, LATCH, GARAGE, SHED, ALARM]
         .into_iter()
         .chain(PURPOSES.map(Want::Pass))
         .collect();
@@ -108,6 +119,12 @@ fn no_ticket_for_a_pass_unlocks_and_none_for_a_door_gives_a_pass() {
             (Answer::Unlock { lock, order, .. }, Want::Unlock(wanted)) => {
                 assert_eq!((&*lock, order.turn()), (*wanted, Turn::Unlock));
             }
+            (Answer::Goal { device, order, .. }, Want::OpenGarage(wanted)) => {
+                assert_eq!((&*device, order.goal()), (*wanted, Goal::GarageOpen));
+            }
+            (Answer::Goal { device, order, .. }, Want::AlarmOff(wanted)) => {
+                assert_eq!((&*device, order.goal()), (*wanted, Goal::AlarmOff));
+            }
             (Answer::Pass { earned, .. }, Want::Pass(wanted)) => {
                 let mut passes = Passes::default();
                 passes.give(MINUTE, earned, ());
@@ -119,14 +136,27 @@ fn no_ticket_for_a_pass_unlocks_and_none_for_a_door_gives_a_pass() {
             (answer, _) => panic!("{answer:?} for {want:?}"),
         }
     }
+    // One that isn't what they take it for.
+    for want in [
+        Want::OpenGarage("foghorn-alarm"),
+        Want::AlarmOff("pelican-garage"),
+        Want::Unlock("pelican-garage"),
+        Want::OpenGarage("barnacle-bolt"),
+        Want::AlarmOff("gull-fan"),
+    ] {
+        let answer = guard.ask(MINUTE, &buoy, want, 7);
+        assert_eq!(answer, Err(Denied::Unseen), "{want:?}");
+    }
 }
 
 /// Or a screen would have as many tries again for each thing that needs a PIN. The den has no lock at all.
 #[test]
-fn doors_and_passes_have_the_same_tries() {
-    let den = caller("den", &PURPOSES.map(Permission::PassWithPin));
+fn everything_that_needs_a_pin_has_the_same_tries() {
+    let mut may = vec![Permission::OpenGarageWithPin, Permission::SetAlarm];
+    may.extend(PURPOSES.map(Permission::PassWithPin));
+    let den = caller("den", &may);
     let buoy = screen("buoy");
-    let mut guard = Guard::start([&den, &buoy], locks(), Saved::default(), MINUTE).unwrap();
+    let mut guard = Guard::start([&den, &buoy], devices(), Saved::default(), MINUTE).unwrap();
     let mut enter = |screen: &Caller, want: Want<'_>, right: bool| {
         match guard.ask(MINUTE, screen, want, 7).unwrap() {
             Answer::Good => {}
@@ -152,12 +182,26 @@ fn doors_and_passes_have_the_same_tries() {
         matches!(answer, Answer::Pass { wrong: 1, .. }),
         "{answer:?}"
     );
-    for (want, left) in [(cameras, 4), (wall, 3), (family, 2), (cameras, 1)] {
+    for (want, left) in [(GARAGE, 4), (ALARM, 3)] {
+        assert_eq!(enter(&den, want, false), wrong(left));
+    }
+    let answer = enter(&den, GARAGE, true);
+    assert!(
+        matches!(answer, Answer::Goal { wrong: 2, .. }),
+        "{answer:?}"
+    );
+    for (want, left) in [(cameras, 4), (GARAGE, 3), (family, 2), (ALARM, 1)] {
         assert_eq!(enter(&den, want, false), wrong(left));
     }
     assert_eq!(enter(&buoy, BOLT, false), wrong(0));
     let left = 15 * MINUTE;
-    for (screen, want) in [(&den, cameras), (&den, family), (&buoy, BOLT)] {
+    for (screen, want) in [
+        (&den, cameras),
+        (&den, family),
+        (&den, GARAGE),
+        (&den, ALARM),
+        (&buoy, BOLT),
+    ] {
         assert_eq!(enter(screen, want, true), Answer::Paused { left });
     }
 }
@@ -167,7 +211,7 @@ fn a_pass_ends_when_it_should() {
     let [cameras, wall, family] = PURPOSES;
     let second = Duration::from_secs(1);
     let screens = ["buoy", "den"].map(|name| caller(name, &PURPOSES.map(Permission::PassWithPin)));
-    let mut guard = Guard::start(&screens, locks(), Saved::default(), MINUTE).unwrap();
+    let mut guard = Guard::start(&screens, devices(), Saved::default(), MINUTE).unwrap();
     // What is kept of each is its number.
     let mut give = |passes: &mut Passes<u8>, now, screen: usize, purpose, kept| {
         let want = Want::Pass(purpose);
@@ -296,7 +340,7 @@ fn five_wrong_ones_from_all_screens_and_then_longer_and_longer_pauses() {
     // So many that none has a pause of its own, with four wrong ones at most.
     let screens: Vec<_> = (0..12).map(|it| screen(&format!("buoy-{it}"))).collect();
     let mut now = MINUTE;
-    let mut guard = Guard::start(&screens, locks(), Saved::default(), now).unwrap();
+    let mut guard = Guard::start(&screens, devices(), Saved::default(), now).unwrap();
     // Which screen is next, and how many tries it has left of its own after that.
     let mut turns = (0..4)
         .rev()
@@ -434,6 +478,30 @@ fn only_who_needs_a_pin_gets_a_ticket() {
     assert_eq!(answer, Err(Denied::Unseen));
     let answer = guard.ask(MINUTE, &screen("buoy"), Want::Unlock("gull-fan"), 7);
     assert_eq!(answer, Err(Denied::Unseen));
+    // Neither do the ones for the garage door and the alarm: not for each other, and not by only seeing one.
+    let (garage, alarm) = (Permission::OpenGarageWithPin, Permission::SetAlarm);
+    for (may, want, denied) in [
+        (&[Read, garage][..], ALARM, Denied::Unseen),
+        (&[Read, alarm], GARAGE, Denied::Unseen),
+        (&[Read, Lock, UnlockWithPin], GARAGE, Denied::Unseen),
+        (&[Read, Lock, UnlockWithPin], ALARM, Denied::Unseen),
+        (
+            &[Read, garage, Permission::SeeAlarm],
+            ALARM,
+            Denied::Forbidden,
+        ),
+        (
+            &[Read, alarm, Permission::SeeGarage],
+            GARAGE,
+            Denied::Forbidden,
+        ),
+        (&[Read, garage, alarm], BOLT, Denied::Unseen),
+    ] {
+        let buoy = caller("buoy", may);
+        assert_eq!(guard.ask(MINUTE, &buoy, want, 7), Err(denied), "{may:?}");
+        let answer = guard.try_pin(MINUTE, &buoy, want, 7);
+        assert_eq!(answer, Err(denied), "{may:?}");
+    }
     // Its right isn't enough: the lock has to be on its list.
     let may = [Read, Lock, UnlockWithPin];
     let list = Devices::Only(["limpet-latch".to_owned()].into());

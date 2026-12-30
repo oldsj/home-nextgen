@@ -24,8 +24,8 @@ use crate::keys::KeyHash;
 use crate::outside::Address;
 use crate::pins;
 
-/// An order that the lock doesn't confirm in this time is over.
-const CONFIRM_WITHIN: Duration = Duration::from_secs(20);
+/// An order that the lock, the garage door or the alarm doesn't confirm in this time is over.
+pub(crate) const CONFIRM_WITHIN: Duration = Duration::from_secs(20);
 /// Auto-lock stops after this many orders in a row that didn't lock.
 const TRIES: u8 = 3;
 /// Somebody hears of it when the door wasn't known to be locked for auto-lock's delay and this many
@@ -221,12 +221,17 @@ pub(crate) enum Role {
         door: Arc<str>,
         limits: Limits,
     },
+    /// A garage door or an alarm.
+    Goal {
+        kind: Kind,
+        max_age: Duration,
+    },
 }
 
 impl Role {
     pub const fn kind(&self) -> Kind {
         match self {
-            Self::Ordinary { kind, .. } => *kind,
+            Self::Ordinary { kind, .. } | Self::Goal { kind, .. } => *kind,
             Self::Door { .. } => Kind::Door,
             Self::Lock { .. } => Kind::Lock,
         }
@@ -355,6 +360,8 @@ enum KindEntry {
     Leak,
     Temperature,
     Lock,
+    Garage,
+    Alarm,
 }
 
 impl From<KindEntry> for Kind {
@@ -367,6 +374,8 @@ impl From<KindEntry> for Kind {
             KindEntry::Leak => Self::Leak,
             KindEntry::Temperature => Self::Temperature,
             KindEntry::Lock => Self::Lock,
+            KindEntry::Garage => Self::Garage,
+            KindEntry::Alarm => Self::Alarm,
         }
     }
 }
@@ -540,6 +549,10 @@ enum PermissionEntry {
     Lock,
     Unlock,
     UnlockWithPin,
+    SeeGarage,
+    OpenGarageWithPin,
+    SeeAlarm,
+    SetAlarm,
     CamerasWithPin,
     WallWithPin,
     FamilyWithPin,
@@ -556,6 +569,10 @@ impl From<PermissionEntry> for Permission {
             PermissionEntry::Lock => Self::Lock,
             PermissionEntry::Unlock => Self::Unlock,
             PermissionEntry::UnlockWithPin => Self::UnlockWithPin,
+            PermissionEntry::SeeGarage => Self::SeeGarage,
+            PermissionEntry::OpenGarageWithPin => Self::OpenGarageWithPin,
+            PermissionEntry::SeeAlarm => Self::SeeAlarm,
+            PermissionEntry::SetAlarm => Self::SetAlarm,
             PermissionEntry::CamerasWithPin => Self::PassWithPin(Purpose::Cameras),
             PermissionEntry::WallWithPin => Self::PassWithPin(Purpose::Wall),
             PermissionEntry::FamilyWithPin => Self::PassWithPin(Purpose::Family),
@@ -698,6 +715,18 @@ impl File {
                 "{name}: thermometers aren't in Apple Home yet. Remove `homekit_id`"
             ));
         }
+        let is_goal = matches!(entry.kind, KindEntry::Garage | KindEntry::Alarm);
+        if is_goal && entry.homekit_id.is_some() {
+            return bad(format!(
+                "{name}: garage doors and alarms aren't in Apple Home. Remove `homekit_id`"
+            ));
+        }
+        if is_goal && !entry.pretend {
+            return bad(format!(
+                "{name}: there is no driver for a real garage door or a real alarm yet. Only a pretend one with \
+                 `pretend = true` works"
+            ));
+        }
         let thermometer = entry.kind == KindEntry::Temperature
             && (entry.zigbee.is_some() || entry.zwave.is_some());
         if thermometer && entry.unit.is_none() {
@@ -725,6 +754,16 @@ impl File {
             (KindEntry::Temperature, None, None) => {
                 return bad(format!(
                     "{name}: a thermometer needs `silent_after_minutes`"
+                ));
+            }
+            // No usual value either: until then it would be "closed" or "off" without anybody knowing.
+            (KindEntry::Garage | KindEntry::Alarm, None, Some(max_age)) => Role::Goal {
+                kind: entry.kind.into(),
+                max_age,
+            },
+            (KindEntry::Garage | KindEntry::Alarm, None, None) => {
+                return bad(format!(
+                    "{name}: a garage door or an alarm needs `silent_after_minutes`"
                 ));
             }
             (KindEntry::Lock, Some(door), Some(max_age)) => {
@@ -791,9 +830,13 @@ impl File {
                 return bad(format!("{name}: only a lock has `door`"));
             }
         };
-        if entry.kind != KindEntry::Lock && (entry.alert_after_minutes.is_some() || entry.pretend) {
+        let is_lock = entry.kind == KindEntry::Lock;
+        if !is_lock && entry.alert_after_minutes.is_some() {
+            return bad(format!("{name}: only a lock has `alert_after_minutes`"));
+        }
+        if entry.pretend && !is_lock && !is_goal {
             return bad(format!(
-                "{name}: only a lock has `alert_after_minutes` and `pretend`"
+                "{name}: only a lock, a garage door and an alarm say `pretend`"
             ));
         }
         if entry.dimmable.is_some() && entry.kind != KindEntry::Light {
@@ -999,7 +1042,13 @@ impl File {
         // docs/homekit.md says what the others still need.
         let ready = |kind| match kind {
             Kind::Fan | Kind::Light => true,
-            Kind::Plug | Kind::Door | Kind::Leak | Kind::Temperature | Kind::Lock => false,
+            Kind::Plug
+            | Kind::Door
+            | Kind::Leak
+            | Kind::Temperature
+            | Kind::Lock
+            | Kind::Garage
+            | Kind::Alarm => false,
         };
         let not_ready = shown.iter().find(|shown| !ready(shown.kind));
         entry.check_reach(not_ready.map(|shown| &*shown.name))?;

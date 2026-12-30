@@ -275,7 +275,8 @@ const fn accessory(kind: Kind, dimmable: bool) -> Option<homekit::Kind> {
         // An order that got stuck on its way must not open the door later.
         Kind::Lock => homekit::Kind::Lock { timed: true },
         Kind::Leak => homekit::Kind::LeakSensor,
-        Kind::Temperature => return None,
+        // Nobody opens a garage door or turns an alarm off from there, so they aren't shown either.
+        Kind::Temperature | Kind::Garage | Kind::Alarm => return None,
     })
 }
 
@@ -317,9 +318,12 @@ fn states(state: State) -> Vec<Shown> {
             Shown::LockTarget(LockTarget::Unlocked),
         ],
         State::Lock(Bolt::Unknown) => vec![Shown::Lock(LockState::Unknown)],
-        State::Fan(None) | State::Light(None) | State::Plug(None) | State::Temperature(_) => {
-            Vec::new()
-        }
+        State::Fan(None)
+        | State::Light(None)
+        | State::Plug(None)
+        | State::Temperature(_)
+        | State::Garage(_)
+        | State::Alarm(_) => Vec::new(),
     }
 }
 
@@ -363,7 +367,9 @@ fn command(kind: Kind, states: &[Shown]) -> Option<Command> {
             brightness: level,
         },
         Kind::Plug => Setting::Plug { on: on? },
-        Kind::Door | Kind::Leak | Kind::Temperature | Kind::Lock => return None,
+        Kind::Door | Kind::Leak | Kind::Temperature | Kind::Lock | Kind::Garage | Kind::Alarm => {
+            return None;
+        }
     }))
 }
 
@@ -377,7 +383,8 @@ const fn refusal(error: SendError) -> Refusal {
         | SendError::Replaced
         | SendError::AskAgain
         | SendError::UnlockFirst
-        | SendError::NeedsPin => Refusal::NotNow,
+        | SendError::NeedsPin
+        | SendError::Ringing => Refusal::NotNow,
         SendError::NoSuchDevice | SendError::Offline | SendError::Failed => Refusal::Unreachable,
         SendError::NotConfirmed => Refusal::TimedOut,
     }

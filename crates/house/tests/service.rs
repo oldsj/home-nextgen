@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use house::keys::{KeyHash, new_key};
 use house::pretend::Pretend;
 use house::{Hub, SendError, Settings, http};
-use rules::{Command as Order, Kind, Setting, State};
+use rules::{Command as Order, Goal, Kind, Setting, State};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -289,6 +289,28 @@ fn only_a_screen_with_a_key_can_unlock_with_a_pin() {
     ] {
         assert!(!accepts(&(EXAMPLE.to_owned() + &screen("wall", may))));
     }
+    // The same for a garage door and an alarm. Each right is enough by itself.
+    for own in ["open_garage_with_pin", "set_alarm"] {
+        let house = EXAMPLE.to_owned() + &screen("wall", &format!(r#""read", "{own}""#));
+        assert!(accepts(&house));
+        assert!(!accepts(&house.replacen("[pins]", "[[rooms]]", 1)));
+        assert!(!accepts(&house.replacen(
+            "key_hash = ",
+            "# key_hash = ",
+            99
+        )));
+        for other in [r#""lock", "unlock""#, r#""check_passes""#] {
+            let may = format!(r#""read", "{own}", {other}"#);
+            assert!(!accepts(&(EXAMPLE.to_owned() + &screen("wall", &may))));
+        }
+        // Never for Apple Home.
+        let apple = EXAMPLE.replacen(
+            r#"may = ["read", "control", "lock"]"#,
+            &format!(r#"may = ["read", "control", "lock", "{own}"]"#),
+            1,
+        );
+        assert!(apple != EXAMPLE && !accepts(&apple));
+    }
     let many = |many: usize| {
         let screens = (0..many).map(|it| screen(&format!("wall-{it}"), good));
         EXAMPLE.to_owned() + &screens.collect::<String>()
@@ -353,6 +375,27 @@ fn refuses_settings_that_make_no_sense() {
         ("alert_after_minutes = 130", "alert_after_minutes = 19"),
         ("alert_after_minutes = 130", "alert_after_minutes = 716"),
         ("kind = \"fan\"", "kind = \"fan\"\npretend = true"),
+        // Nobody is to think that a garage door is closed or an alarm off when it only says nothing.
+        (
+            "kind = \"garage\"\nsilent_after_minutes = 5",
+            "kind = \"garage\"",
+        ),
+        (
+            "kind = \"alarm\"\nsilent_after_minutes = 5",
+            "kind = \"alarm\"",
+        ),
+        // Apple Home shows neither.
+        ("kind = \"garage\"", "kind = \"garage\"\nhomekit_id = 20"),
+        ("kind = \"alarm\"", "kind = \"alarm\"\nhomekit_id = 20"),
+        // No rule gives them an order.
+        ("lock = \"barnacle-bolt\"", "lock = \"pelican-garage\""),
+        ("plug = \"whale-kettle\"", "plug = \"foghorn-alarm\""),
+        ("devices = [\"gull-fan\"", "devices = [\"pelican-garage\""),
+        ("devices = [\"gull-fan\"", "devices = [\"foghorn-alarm\""),
+        (
+            "devices = [\"whale-kettle\"",
+            "devices = [\"foghorn-alarm\"",
+        ),
         ("lock = \"barnacle-bolt\"", "lock = \"barnacle-blot\""),
         ("lock = \"barnacle-bolt\"", "lock = \"driftwood-door\""),
         ("door = \"driftwood-door\"", "door = \"gull-fan\""),
@@ -448,6 +491,171 @@ fn only_a_pretend_lock_works_with_warnings_or_without() {
     let real = format!("{real}\n{warnings}");
     assert!(why(&real).unwrap().contains("no driver"));
     assert_eq!(why(&format!("{EXAMPLE}\n{warnings}")), None);
+}
+
+/// The same for a garage door and an alarm: not without `pretend`, and not on a radio or a Bond.
+#[test]
+fn only_a_pretend_garage_door_and_a_pretend_alarm_work() {
+    let house = |kind: &str, more: &str, rest: &str| {
+        Settings::parse(&format!(
+            r#"
+            listen = "127.0.0.1:0"
+            devices = [{{ name = "sea-thing", kind = "{kind}", silent_after_minutes = 5{more} }}]
+            {rest}
+            "#
+        ))
+    };
+    let mqtt = |program: &str| {
+        format!(
+            "[mqtt]\naddress = \"192.0.2.20\"\nuser = \"house\"\npassword_file = \"here\"\n{program}\n"
+        )
+    };
+    let radios = [
+        (
+            r#", zigbee = "sea-thing""#,
+            mqtt(r#"zigbee2mqtt = "zigbee2mqtt""#),
+        ),
+        (
+            r#", zwave = "sea-thing/value""#,
+            mqtt(r#"zwave = { prefix = "zwave", name = "cottage" }"#),
+        ),
+    ];
+    let bond = |what: &str| {
+        format!(
+            "[[bonds]]\nname = \"sea-bond\"\naddress = \"192.0.2.10\"\ndevice = \"0123abcd\"\n\
+             token_file = \"here\"\n{what} = \"sea-thing\"\n"
+        )
+    };
+    for kind in ["garage", "alarm"] {
+        let pretend = ", pretend = true";
+        assert!(house(kind, pretend, "").is_ok());
+        let real = house(kind, "", "").err().unwrap().to_string();
+        assert!(real.contains("no driver"), "{real}");
+        for (radio, mqtt) in &radios {
+            for pretend in ["", pretend] {
+                assert!(house(kind, &format!("{pretend}{radio}"), mqtt).is_err());
+            }
+        }
+        for what in ["fan", "light"] {
+            assert!(house(kind, pretend, &bond(what)).is_err());
+        }
+        let alert = format!("{pretend}, alert_after_minutes = 130");
+        assert!(house(kind, &alert, "").is_err());
+    }
+    // The same radio and the same Bond work for what they are for.
+    for works in [
+        house("plug", radios[0].0, &radios[0].1),
+        house("plug", radios[1].0, &radios[1].1),
+        house("fan", "", &bond("fan")),
+    ] {
+        assert_eq!(works.err().map(|why| why.to_string()), None);
+    }
+}
+
+/// Neither is there for a key without the right to see it, on any way.
+#[tokio::test]
+async fn a_garage_door_and_an_alarm_are_hidden_like_the_lock() {
+    let [captain, watch, mate] = std::array::from_fn(|_| new_key().unwrap());
+    let service = Service::start(&[
+        ("captain", &captain, EVERYTHING, ALL),
+        (
+            "watch",
+            &watch,
+            r#"["read", "see_garage", "see_alarm", "pretend"]"#,
+            ALL,
+        ),
+        ("mate", &mate, r#"["read", "see_garage"]"#, ALL),
+    ])
+    .await;
+    service.ready().await;
+    let names = ["pelican-garage", "foghorn-alarm"];
+    for (name, key) in [
+        (names[0], &captain),
+        (names[1], &captain),
+        (names[1], &mate),
+    ] {
+        for (request, body) in [
+            ("GET /devices/{}", ""),
+            ("PATCH /devices/{}", ""),
+            ("PATCH /devices/{}", r#"{"state": "open"}"#),
+            ("PATCH /devices/{}", r#"{"state": "on"}"#),
+            ("PATCH /devices/{}", r#"{"state": "off"}"#),
+            (
+                "PATCH /devices/{}",
+                r#"{"state": "open", "ticket": "0123456789abcdef0123456789abcdef", "pin": "407162"}"#,
+            ),
+            ("POST /devices/{}/ticket", ""),
+            ("POST /pretend/{}", r#"{"garage": "closed"}"#),
+            ("POST /pretend/{}", r#"{"alarm": "ringing"}"#),
+        ] {
+            let hidden = service.ask(key, &request.replace("{}", name), body).await;
+            let nothing = request.replace("{}", "nothing-here");
+            assert_eq!(hidden, service.ask(key, &nothing, body).await);
+            assert_eq!(status(&hidden), "404", "{request} {body}");
+        }
+    }
+    let listed = service.ask(&captain, "GET /devices", "").await;
+    assert!(names.iter().all(|name| !listed.contains(name)), "{listed}");
+    let listed = service.ask(&mate, "GET /devices", "").await;
+    assert!(listed.contains(names[0]) && !listed.contains(names[1]));
+    // Nor does anybody hear that something changed there.
+    let mut hears = service.hub.front("captain").unwrap().changes();
+    for _ in service.hub.front("captain").unwrap().devices() {
+        hears.next().await;
+    }
+    let mut sees = service.hub.front("watch").unwrap().changes();
+    for _ in service.hub.front("watch").unwrap().devices() {
+        sees.next().await;
+    }
+    for name in names {
+        // Unplugged, it is unknown at once.
+        let path = format!("POST /pretend/{name}");
+        let answer = service.ask(&watch, &path, r#"{"connected": false}"#).await;
+        assert_eq!(status(&answer), "204", "{answer}");
+        while &*sees.next().await.name != name {}
+        let shown = service
+            .ask(&watch, &format!("GET /devices/{name}"), "")
+            .await;
+        assert!(shown.contains(r#""state":"unknown""#), "{shown}");
+    }
+    let heard = tokio::time::timeout(Duration::from_millis(200), async {
+        loop {
+            let name = hears.next().await.name;
+            if names.contains(&&*name) {
+                return name;
+            }
+        }
+    });
+    assert!(heard.await.is_err());
+
+    // Whoever only sees them gives no order, and playing the world opens nothing and turns nothing off.
+    for (name, body) in [
+        (names[0], r#"{"state": "open"}"#),
+        (names[1], r#"{"state": "on"}"#),
+        (names[1], r#"{"state": "off"}"#),
+    ] {
+        let path = format!("PATCH /devices/{name}");
+        let answer = service.ask(&watch, &path, body).await;
+        assert_eq!(status(&answer), "403", "{answer}");
+    }
+    for (name, body) in [
+        (names[0], r#"{"garage": "open"}"#),
+        (names[1], r#"{"alarm": "off"}"#),
+        (names[1], r#"{"alarm": "on"}"#),
+    ] {
+        let path = format!("POST /pretend/{name}");
+        let answer = service.ask(&watch, &path, body).await;
+        assert_eq!(status(&answer), "400", "{answer}");
+    }
+    // A slow driver is only for these two.
+    let slow = r#"{"slow_seconds": 5}"#;
+    let answer = service.ask(&captain, "POST /pretend/barnacle-bolt", slow);
+    assert_eq!(status(&answer.await), "400");
+    let front = service.hub.front("captain").unwrap();
+    for (name, goal) in [(names[0], Goal::GarageOpen), (names[1], Goal::AlarmOff)] {
+        let sent = front.send(name, Order::Reach(goal)).await;
+        assert_eq!(sent, Err(SendError::NoSuchDevice));
+    }
 }
 
 /// A lock or a sensor that is silent is believed for a while, and that counts too.

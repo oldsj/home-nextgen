@@ -91,7 +91,7 @@ impl History {
         } else {
             match self.last().answer {
                 Answer::Look => self.before().wrong() + 1,
-                Answer::Unlock(_) | Answer::Pass(_) => 0,
+                Answer::Unlock(_) | Answer::OpenGarage(_) | Answer::AlarmOff(_) | Answer::Pass(_) => 0,
                 _ => self.before().wrong(),
             }
         }
@@ -143,7 +143,7 @@ impl History {
         } else {
             match self.last().answer {
                 Answer::Look => self.before().own_wrong(screen) + 1,
-                Answer::Unlock(_) | Answer::Pass(_) => 0,
+                Answer::Unlock(_) | Answer::OpenGarage(_) | Answer::AlarmOff(_) | Answer::Pass(_) => 0,
                 _ => self.before().own_wrong(screen),
             }
         }
@@ -266,9 +266,12 @@ impl History {
         self.moments[n].answer is Look || self.moments[n].answer is Wrong || self.was_right(n)
     }
 
-    /// At moment `n`, a PIN turned out to be right, and gave an unlock or a pass.
+    /// At moment `n`, a PIN turned out to be right, and gave what its ticket was for.
     pub open spec fn was_right(self, n: int) -> bool {
-        self.moments[n].answer is Unlock || self.moments[n].answer is Pass
+        ||| self.moments[n].answer is Unlock
+        ||| self.moments[n].answer is OpenGarage
+        ||| self.moments[n].answer is AlarmOff
+        ||| self.moments[n].answer is Pass
     }
 
     /// When the last moment comes, somebody is looking at some PIN.
@@ -284,13 +287,23 @@ impl History {
     /// 1. An unlock comes only from a right PIN, with a ticket that was given out to this screen and for this device not more than
     /// 30 seconds ago. And once for each time that a ticket is given out.
     ///
-    /// The same goes for a pass: only with a ticket for a pass, and for this same purpose. So no ticket for a pass ever unlocks, and
-    /// none for unlocking ever gives a pass.
+    /// The same goes for opening a garage door, for turning an alarm off, and for a pass: only with a ticket for that, and for this
+    /// same device or purpose. So no ticket for one of the four ever gives another.
     pub open spec fn gives_only_what_the_ticket_was_for(self) -> bool {
         &&& self.last().answer matches Answer::Unlock(unlock) ==> {
             &&& unlock.was_for().want is Unlock
             &&& self.last().event == Event::Looked { ticket: unlock.was_for(), right: true }
             &&& exists|g: int, l: int| #[trigger] self.is_looking(g, l, unlock.was_for()) && self.gave_nothing_yet(g)
+        }
+        &&& self.last().answer matches Answer::OpenGarage(open) ==> {
+            &&& open.was_for().want is OpenGarage
+            &&& self.last().event == Event::Looked { ticket: open.was_for(), right: true }
+            &&& exists|g: int, l: int| #[trigger] self.is_looking(g, l, open.was_for()) && self.gave_nothing_yet(g)
+        }
+        &&& self.last().answer matches Answer::AlarmOff(off) ==> {
+            &&& off.was_for().want is AlarmOff
+            &&& self.last().event == Event::Looked { ticket: off.was_for(), right: true }
+            &&& exists|g: int, l: int| #[trigger] self.is_looking(g, l, off.was_for()) && self.gave_nothing_yet(g)
         }
         &&& self.last().answer matches Answer::Pass(pass) ==> {
             &&& pass.was_for().want is Pass
@@ -299,7 +312,7 @@ impl History {
         }
     }
 
-    /// No unlock and no pass before this one came from the ticket that moment `g` gave out.
+    /// Nothing before this came from the ticket that moment `g` gave out: whatever it was for, it gives that once.
     pub open spec fn gave_nothing_yet(self, g: int) -> bool {
         forall|n: int, l: int, ticket: Ticket|
             0 <= n < self.end() && #[trigger] self.until(n).is_looking(g, l, ticket) ==> !self.was_right(n)
@@ -339,7 +352,7 @@ impl History {
     }
 
     /// 4. A sleep, or a clock that was set back, gives no new tries and makes no pause shorter, for the house and for each screen. No
-    /// ticket from before it is good any more, and a PIN that somebody was looking at doesn't unlock.
+    /// ticket from before it is good any more, and a PIN that somebody was looking at gives nothing.
     pub open spec fn a_sleep_wins_nothing(self) -> bool {
         self.breaks(self.end()) ==> {
             &&& self.wrong() == self.before().wrong()
@@ -385,7 +398,7 @@ impl History {
 
     /// 6. Every answer is true, and nobody is refused without a reason. When there is no pause, neither the house's nor its own, a
     /// screen gets its ticket. When nobody is looking at another PIN either, one with a good ticket is looked at. And when that is
-    /// done in time, a right one does unlock, or gives the pass. Doing nothing would keep the promises before this one.
+    /// done in time, a right one does give what its ticket was for. Doing nothing would keep the promises before this one.
     pub open spec fn every_answer_is_true(self) -> bool {
         let answer = self.last().answer;
         match self.last().event {
@@ -408,6 +421,10 @@ impl History {
                     match ticket.want {
                         Want::Unlock { device } => answer matches Answer::Unlock(unlock) && unlock.was_for() == ticket
                             && unlock.came_after() == self.before().wrong() - 1,
+                        Want::OpenGarage { device } => answer matches Answer::OpenGarage(open) && open.was_for() == ticket
+                            && open.came_after() == self.before().wrong() - 1,
+                        Want::AlarmOff { device } => answer matches Answer::AlarmOff(off) && off.was_for() == ticket
+                            && off.came_after() == self.before().wrong() - 1,
                         Want::Pass(purpose) => answer matches Answer::Pass(pass) && pass.was_for() == ticket
                             && pass.came_after() == self.before().wrong() - 1,
                     }

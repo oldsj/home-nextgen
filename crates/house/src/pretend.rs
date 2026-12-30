@@ -3,16 +3,21 @@
 
 use std::time::Duration;
 
-use rules::{Bolt, Door, Fan, Kind, Leak, Level, Light, Setting, State, Turn};
+use rules::Turn;
+use rules::{Alarm, Bolt, Door, Fan, Garage, Goal, Kind, Leak, Level, Light, Setting, State};
 use serde::Deserialize;
 use tokio::time::{MissedTickBehavior, interval, sleep};
 
-use crate::hub::{BoltJob, Driver, Job, Link, SendError};
+use crate::hub::{BoltJob, Driver, GoalJob, Job, Link, SendError};
 
 /// How often a device says how it is, even when nothing changed.
 const HEARTBEAT: Duration = Duration::from_secs(30);
 /// How long a bolt takes to move.
 const BOLT_MOVES: Duration = Duration::from_millis(1500);
+/// How long a garage door takes to open. A real one takes longer.
+const GARAGE_MOVES: Duration = Duration::from_secs(3);
+/// How long an alarm takes to go on or off, and a garage door to say that it is open already.
+const ANSWERS: Duration = Duration::from_millis(300);
 
 /// One thing about the world that a real house would do by itself.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -24,7 +29,9 @@ pub enum Pretend {
     Silent(bool),
     /// How many of 100 commands go wrong.
     FailsPercent(u8),
-    /// The bolt gets stuck when it moves.
+    /// So many seconds more go by before a garage door or an alarm takes an order. After 4 it is too late.
+    SlowSeconds(u8),
+    /// The bolt or the garage door gets stuck when it moves. An alarm stays as it is.
     Jams(bool),
     /// Somebody opens or closes the door.
     Door(DoorMove),
@@ -34,6 +41,10 @@ pub enum Pretend {
     Leak(LeakMove),
     /// What a thermometer says, in whole degrees.
     Fahrenheit(i16),
+    /// Somebody closes the garage door by hand.
+    Garage(GarageMove),
+    /// An alarm that is on notices something.
+    Alarm(AlarmMove),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -57,6 +68,20 @@ pub enum LeakMove {
     Dry,
 }
 
+/// Even here, a garage door is only ever opened with a PIN.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GarageMove {
+    Closed,
+}
+
+/// Even here, an alarm is only ever turned off with a PIN.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AlarmMove {
+    Ringing,
+}
+
 impl Pretend {
     pub(crate) fn fits(self, kind: Kind) -> bool {
         match self {
@@ -64,10 +89,16 @@ impl Pretend {
             Self::FailsPercent(percent) => {
                 percent <= 100 && !matches!(kind, Kind::Door | Kind::Leak | Kind::Temperature)
             }
-            Self::Jams(_) | Self::Bolt(_) => kind == Kind::Lock,
+            Self::SlowSeconds(seconds) => {
+                seconds <= 60 && matches!(kind, Kind::Garage | Kind::Alarm)
+            }
+            Self::Jams(_) => matches!(kind, Kind::Lock | Kind::Garage | Kind::Alarm),
+            Self::Bolt(_) => kind == Kind::Lock,
             Self::Door(_) => kind == Kind::Door,
             Self::Leak(_) => kind == Kind::Leak,
             Self::Fahrenheit(_) => kind == Kind::Temperature,
+            Self::Garage(_) => kind == Kind::Garage,
+            Self::Alarm(_) => kind == Kind::Alarm,
         }
     }
 }
@@ -78,6 +109,7 @@ struct Thing {
     connected: bool,
     silent: bool,
     fails_percent: u8,
+    slow: Duration,
     jams: bool,
     luck: u64,
 }
@@ -129,10 +161,13 @@ impl Thing {
                 Kind::Leak => State::Leak(Leak::Dry),
                 Kind::Temperature => State::Temperature(Some(69)),
                 Kind::Lock => State::Lock(Bolt::Locked),
+                Kind::Garage => State::Garage(Garage::Closed),
+                Kind::Alarm => State::Alarm(Alarm::Off),
             },
             connected: true,
             silent: false,
             fails_percent: 5,
+            slow: Duration::ZERO,
             jams: false,
         }
     }
@@ -165,6 +200,7 @@ impl Thing {
             }
             Pretend::Silent(silent) => self.silent = silent,
             Pretend::FailsPercent(percent) => self.fails_percent = percent,
+            Pretend::SlowSeconds(seconds) => self.slow = Duration::from_secs(seconds.into()),
             Pretend::Jams(jams) => self.jams = jams,
             Pretend::Door(DoorMove::Open) => self.state = State::Door(Door::Open),
             Pretend::Door(DoorMove::Closed) => self.state = State::Door(Door::Closed),
@@ -175,6 +211,12 @@ impl Thing {
             }
             Pretend::Bolt(BoltMove::Locked) => self.state = State::Lock(Bolt::Locked),
             Pretend::Bolt(BoltMove::Unlocked) => self.state = State::Lock(Bolt::Unlocked),
+            Pretend::Garage(GarageMove::Closed) => self.state = State::Garage(Garage::Closed),
+            Pretend::Alarm(AlarmMove::Ringing) => {
+                if self.state == State::Alarm(Alarm::On) {
+                    self.state = State::Alarm(Alarm::Ringing);
+                }
+            }
         }
         self.report();
     }
@@ -203,8 +245,9 @@ impl Thing {
                 let _ = order.answer.send(result);
             }
             Job::Bolt(job) if self.connected && !fails => self.turn(job).await,
-            // The lock never heard it. The hub notices that nothing happens.
-            Job::Bolt(_) => {}
+            Job::Goal(job) if self.connected && !fails => self.go(job).await,
+            // The device never heard it. The hub notices that nothing happens.
+            Job::Bolt(_) | Job::Goal(_) => {}
         }
     }
 
@@ -233,6 +276,37 @@ impl Thing {
             Turn::Lock => Bolt::Locked,
             Turn::Unlock => Bolt::Unlocked,
         });
+        self.report();
+    }
+
+    /// Opens a garage door, or turns an alarm on or off.
+    async fn go(&mut self, job: GoalJob) {
+        sleep(self.slow).await;
+        match job.take(&self.link) {
+            Some(Goal::GarageOpen) => {
+                if self.state == State::Garage(Garage::Open) {
+                    sleep(ANSWERS).await;
+                } else {
+                    self.state = State::Garage(Garage::Moving);
+                    self.report();
+                    sleep(GARAGE_MOVES).await;
+                    if !self.jams {
+                        self.state = State::Garage(Garage::Open);
+                    }
+                }
+            }
+            Some(goal @ (Goal::AlarmOn | Goal::AlarmOff)) => {
+                sleep(ANSWERS).await;
+                match (goal, self.state) {
+                    _ if self.jams => {}
+                    // It isn't silent just because somebody wants it on.
+                    (Goal::AlarmOn, State::Alarm(Alarm::Ringing)) => {}
+                    (Goal::AlarmOn, _) => self.state = State::Alarm(Alarm::On),
+                    _ => self.state = State::Alarm(Alarm::Off),
+                }
+            }
+            None => return,
+        }
         self.report();
     }
 }

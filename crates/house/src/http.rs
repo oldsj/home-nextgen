@@ -5,9 +5,9 @@
 //! | `GET /devices` | | every device the caller may see |
 //! | `GET /changes` | | an event stream with those devices, then each change |
 //! | `GET /devices/{name}` | | one device |
-//! | `PATCH /devices/{name}` | `{"state": {"on": true, "speed": 40}}` or `{"state": "locked"}` | 204 when the device has done it |
+//! | `PATCH /devices/{name}` | `{"state": {"on": true, "speed": 40}}`, `{"state": "locked"}`, or `{"state": "on"}` for an alarm | 204 when the device has done it |
 //! | `POST /devices/{name}/ticket` | | `{"ticket": "…", "seconds": 30}`, for one PIN |
-//! | `PATCH /devices/{name}` | `{"state": "unlocked", "ticket": "…", "pin": "…"}` | `{"wrong_tries": 0}` when the lock has done it |
+//! | `PATCH /devices/{name}` | `{"state": "unlocked", "ticket": "…", "pin": "…"}`, for a garage door with `"open"`, for an alarm with `"off"` | `{"wrong_tries": 0}` when the device has done it |
 //! | `POST /passes/{purpose}/ticket` | | `{"ticket": "…", "seconds": 30}`, for one PIN |
 //! | `POST /passes/{purpose}` | `{"ticket": "…", "pin": "…"}` | `{"pass": "…", "seconds": 300, "wrong_tries": 0}` |
 //! | `DELETE /passes/{purpose}` | | 204: this screen has no pass for this any more |
@@ -17,7 +17,10 @@
 //! A `temperature` is read only. Its state is `{"fahrenheit": 69}` in whole degrees or `"unknown"`.
 //! Set a pretend thermometer with `POST /pretend/{name}` and `{"fahrenheit": 80}`.
 //!
-//! A `purpose` is `cameras`, `wall` or `family`. A pass for one is worth nothing for another, and nothing at a door.
+//! A `garage` is `"closed"`, `"open"`, `"moving"` or `"unknown"`, and nothing here closes one. An `alarm` is `"off"`, `"on"`,
+//! `"ringing"` or `"unknown"`.
+//!
+//! A `purpose` is `cameras`, `wall` or `family`. A pass for one is worth nothing for another, and nothing for a device.
 //!
 //! In a JSON error, `error` is a sentence for people and `code` stays the same for programs.
 //!
@@ -28,7 +31,7 @@
 //! | 403 | `not_allowed`, `pin_needed`, `wrong_pin` with `tries_left` |
 //! | 404 | `not_found` |
 //! | 408 | `too_slow` |
-//! | 409 | `door_open`, `replaced`, `unlock_first`, `ask_again`, `ticket_gone`, `busy`, `pins_off`, `pass_gone` |
+//! | 409 | `door_open`, `replaced`, `unlock_first`, `ask_again`, `ticket_gone`, `busy`, `pins_off`, `pass_gone`, `ringing` |
 //! | 413 | `too_large` |
 //! | 423 | `paused` with `seconds` |
 //! | 500 | `stream_failed` |
@@ -52,7 +55,8 @@ use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use rules::lock::Alert;
-use rules::{Bolt, Command, Door, Kind, Leak, Level, Setting, State, Turn};
+use rules::pins::Want;
+use rules::{Alarm, Bolt, Command, Door, Garage, Goal, Kind, Leak, Level, Setting, State, Turn};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -186,6 +190,11 @@ impl From<SendError> for Problem {
                 "pin_needed",
                 "it needs a parent's PIN",
             ),
+            SendError::Ringing => Self(
+                StatusCode::CONFLICT,
+                "ringing",
+                "the alarm is ringing: only a parent's PIN turns it off",
+            ),
             SendError::UnlockFirst => Self(
                 StatusCode::CONFLICT,
                 "unlock_first",
@@ -271,10 +280,8 @@ async fn answer(
             // Before the body: what is wrong with it would say what kind of device it is.
             let kind = front.kind(name).ok_or(NOT_FOUND)?;
             let body = read(body).await?;
-            if kind == Kind::Lock
-                && let Some(pin) = unlock::read(&body)
-            {
-                return Ok(unlock::with_pin(&front, name, pin).await);
+            if let Some(pin) = unlock::read(kind, &body) {
+                return Ok(unlock::with_pin(&front, Want::with(name, kind), pin).await);
             }
             let command = command(kind, &body).ok_or(NOT_UNDERSTOOD)?;
             front.send(name, command).await?;
@@ -405,6 +412,24 @@ fn view(device: &Device) -> Value {
                 Bolt::Unknown => None,
             },
         ),
+        State::Garage(garage) => (
+            "garage",
+            match garage {
+                Garage::Closed => Some(json!("closed")),
+                Garage::Open => Some(json!("open")),
+                Garage::Moving => Some(json!("moving")),
+                Garage::Unknown => None,
+            },
+        ),
+        State::Alarm(alarm) => (
+            "alarm",
+            match alarm {
+                Alarm::Off => Some(json!("off")),
+                Alarm::On => Some(json!("on")),
+                Alarm::Ringing => Some(json!("ringing")),
+                Alarm::Unknown => None,
+            },
+        ),
     };
     let state = state.unwrap_or_else(|| json!("unknown"));
     let mut view =
@@ -468,6 +493,20 @@ enum LockChange {
     Unlocked,
 }
 
+/// There is no word for closing one.
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum GarageChange {
+    Open,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum AlarmChange {
+    On,
+    Off,
+}
+
 /// Reads a command for this kind of device.
 fn command(kind: Kind, body: &[u8]) -> Option<Command> {
     // Outside is "it makes no sense", inside is "it wasn't mentioned".
@@ -493,6 +532,13 @@ fn command(kind: Kind, body: &[u8]) -> Option<Command> {
         Kind::Lock => Command::Turn(match parse::<Change<LockChange>>(body)?.state {
             LockChange::Locked => Turn::Lock,
             LockChange::Unlocked => Turn::Unlock,
+        }),
+        Kind::Garage => Command::Reach(match parse::<Change<GarageChange>>(body)?.state {
+            GarageChange::Open => Goal::GarageOpen,
+        }),
+        Kind::Alarm => Command::Reach(match parse::<Change<AlarmChange>>(body)?.state {
+            AlarmChange::On => Goal::AlarmOn,
+            AlarmChange::Off => Goal::AlarmOff,
         }),
         Kind::Door | Kind::Leak | Kind::Temperature => return None,
     })

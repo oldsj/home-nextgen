@@ -2,6 +2,8 @@
 
 pub use bolt::{Bolt, Door, Turn};
 
+use crate::goal::Goal;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Fan,
@@ -14,6 +16,10 @@ pub enum Kind {
     /// A thermometer. It can't be controlled.
     Temperature,
     Lock,
+    /// A garage door. It can only be told to open, and only with a parent's PIN: see [`crate::goal`].
+    Garage,
+    /// An alarm. Only a parent's PIN turns it off.
+    Alarm,
 }
 
 /// A speed or a brightness, from 1 to 100. Zero is not a level: that is `on: false`.
@@ -57,6 +63,25 @@ pub enum Leak {
     Unknown,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Garage {
+    Closed,
+    Open,
+    Moving,
+    #[default]
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Alarm {
+    Off,
+    On,
+    /// It is on, and has noticed something.
+    Ringing,
+    #[default]
+    Unknown,
+}
+
 /// What is known about a device. `None` is unknown.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State {
@@ -68,6 +93,8 @@ pub enum State {
     /// Whole degrees Fahrenheit.
     Temperature(Option<i16>),
     Lock(Bolt),
+    Garage(Garage),
+    Alarm(Alarm),
 }
 
 impl State {
@@ -81,6 +108,8 @@ impl State {
             Kind::Leak => Self::Leak(Leak::Unknown),
             Kind::Temperature => Self::Temperature(None),
             Kind::Lock => Self::Lock(Bolt::Unknown),
+            Kind::Garage => Self::Garage(Garage::Unknown),
+            Kind::Alarm => Self::Alarm(Alarm::Unknown),
         }
     }
 
@@ -94,17 +123,24 @@ impl State {
             Self::Leak(_) => Kind::Leak,
             Self::Temperature(_) => Kind::Temperature,
             Self::Lock(_) => Kind::Lock,
+            Self::Garage(_) => Kind::Garage,
+            Self::Alarm(_) => Kind::Alarm,
         }
     }
 
-    /// Whether a fan, a light or a plug is on. `None`: unknown, or it isn't one of these.
+    /// Whether a fan, a light or a plug is on. `None`: unknown, or it isn't one of these, such as an alarm.
     #[must_use]
     pub fn is_on(self) -> Option<bool> {
         match self {
             Self::Fan(fan) => fan.map(|fan| fan.on),
             Self::Light(light) => light.map(|light| light.on),
             Self::Plug(on) => on,
-            Self::Door(_) | Self::Leak(_) | Self::Temperature(_) | Self::Lock(_) => None,
+            Self::Door(_)
+            | Self::Leak(_)
+            | Self::Temperature(_)
+            | Self::Lock(_)
+            | Self::Garage(_)
+            | Self::Alarm(_) => None,
         }
     }
 
@@ -131,7 +167,7 @@ pub enum Setting {
 }
 
 impl Setting {
-    /// Only on or off. `None` for what isn't an ordinary device, above all a lock.
+    /// Only on or off. `None` for what isn't an ordinary device, above all a lock, a garage door or an alarm.
     #[must_use]
     pub const fn switch(kind: Kind, on: bool) -> Option<Self> {
         match kind {
@@ -144,7 +180,12 @@ impl Setting {
                 brightness: None,
             }),
             Kind::Plug => Some(Self::Plug { on }),
-            Kind::Door | Kind::Leak | Kind::Temperature | Kind::Lock => None,
+            Kind::Door
+            | Kind::Leak
+            | Kind::Temperature
+            | Kind::Lock
+            | Kind::Garage
+            | Kind::Alarm => None,
         }
     }
 
@@ -163,4 +204,5 @@ impl Setting {
 pub enum Command {
     Set(Setting),
     Turn(Turn),
+    Reach(Goal),
 }
