@@ -1,5 +1,5 @@
-//! What is promised about unlocking with a PIN, for people to read. First what the words mean, then the promises, one `spec fn`
-//! each.
+//! What is promised about a PIN that somebody types, for people to read. First what the words mean, then the promises, one
+//! `spec fn` each.
 //!
 //! Everything here looks only at the history: what happened, when, and what the guard said to it. Nothing looks into the guard.
 //! So the promises would mean the same for one that is written in another way. Nothing here is in the program.
@@ -10,7 +10,7 @@ use vstd::prelude::*;
 
 use crate::words::{Answer, Event, Saved};
 #[cfg(verus_keep_ghost)]
-use crate::words::{FIRST_PAUSE, LONGEST_PAUSE, SCREENS, TICKET_LASTS, TRIES, Ticket, Tries};
+use crate::words::{FIRST_PAUSE, LONGEST_PAUSE, SCREENS, TICKET_LASTS, TRIES, Ticket, Tries, Want};
 
 verus! {
 
@@ -82,7 +82,7 @@ impl History {
 // ---------------------------------------------------------------------------------------------------------------------------
 impl History {
     /// How many PINs in a row were wrong, from all screens together, and before the start too. Each counts as wrong from the moment
-    /// that somebody may look at it. Only a right one starts the count over.
+    /// that somebody may look at it. Only a right one starts the count over, whatever it was for.
     pub open spec fn wrong(self) -> int
         decreases self.moments.len(),
     {
@@ -91,7 +91,7 @@ impl History {
         } else {
             match self.last().answer {
                 Answer::Look => self.before().wrong() + 1,
-                Answer::Unlock(_) => 0,
+                Answer::Unlock(_) | Answer::Pass(_) => 0,
                 _ => self.before().wrong(),
             }
         }
@@ -143,7 +143,7 @@ impl History {
         } else {
             match self.last().answer {
                 Answer::Look => self.before().own_wrong(screen) + 1,
-                Answer::Unlock(_) => 0,
+                Answer::Unlock(_) | Answer::Pass(_) => 0,
                 _ => self.before().own_wrong(screen),
             }
         }
@@ -227,7 +227,7 @@ pub open spec fn pause(number: int) -> int
 // The words: tickets
 // ---------------------------------------------------------------------------------------------------------------------------
 impl History {
-    /// Moment `n` gave out this ticket, to its screen and for its device.
+    /// Moment `n` gave out this ticket, to its screen and for what it wants.
     pub open spec fn gave(self, n: int, ticket: Ticket) -> bool {
         0 <= n <= self.end() && self.moments[n].event == Event::Ask(ticket) && self.moments[n].answer is Good
     }
@@ -263,7 +263,12 @@ impl History {
 
     /// Moment `n` is the end of looking at a PIN, whichever that was: somebody said how it is, or began to look at another one.
     pub open spec fn ends_look(self, n: int) -> bool {
-        self.moments[n].answer is Look || self.moments[n].answer is Unlock || self.moments[n].answer is Wrong
+        self.moments[n].answer is Look || self.moments[n].answer is Wrong || self.was_right(n)
+    }
+
+    /// At moment `n`, a PIN turned out to be right, and gave an unlock or a pass.
+    pub open spec fn was_right(self, n: int) -> bool {
+        self.moments[n].answer is Unlock || self.moments[n].answer is Pass
     }
 
     /// When the last moment comes, somebody is looking at some PIN.
@@ -278,17 +283,26 @@ impl History {
 impl History {
     /// 1. An unlock comes only from a right PIN, with a ticket that was given out to this screen and for this device not more than
     /// 30 seconds ago. And once for each time that a ticket is given out.
-    pub open spec fn unlocks_only_for_a_right_pin(self) -> bool {
-        self.last().answer matches Answer::Unlock(unlock) ==> {
+    ///
+    /// The same goes for a pass: only with a ticket for a pass, and for this same purpose. So no ticket for a pass ever unlocks, and
+    /// none for unlocking ever gives a pass.
+    pub open spec fn gives_only_what_the_ticket_was_for(self) -> bool {
+        &&& self.last().answer matches Answer::Unlock(unlock) ==> {
+            &&& unlock.was_for().want is Unlock
             &&& self.last().event == Event::Looked { ticket: unlock.was_for(), right: true }
-            &&& exists|g: int, l: int| #[trigger] self.is_looking(g, l, unlock.was_for()) && self.gave_no_unlock_yet(g)
+            &&& exists|g: int, l: int| #[trigger] self.is_looking(g, l, unlock.was_for()) && self.gave_nothing_yet(g)
+        }
+        &&& self.last().answer matches Answer::Pass(pass) ==> {
+            &&& pass.was_for().want is Pass
+            &&& self.last().event == Event::Looked { ticket: pass.was_for(), right: true }
+            &&& exists|g: int, l: int| #[trigger] self.is_looking(g, l, pass.was_for()) && self.gave_nothing_yet(g)
         }
     }
 
-    /// No unlock before this one came from the ticket that moment `g` gave out.
-    pub open spec fn gave_no_unlock_yet(self, g: int) -> bool {
+    /// No unlock and no pass before this one came from the ticket that moment `g` gave out.
+    pub open spec fn gave_nothing_yet(self, g: int) -> bool {
         forall|n: int, l: int, ticket: Ticket|
-            0 <= n < self.end() && #[trigger] self.until(n).is_looking(g, l, ticket) ==> !(self.moments[n].answer is Unlock)
+            0 <= n < self.end() && #[trigger] self.until(n).is_looking(g, l, ticket) ==> !self.was_right(n)
     }
 
     /// 2. After every fifth wrong PIN in a row, all screens together, there is a pause before anybody looks at the next. It is at
@@ -371,7 +385,7 @@ impl History {
 
     /// 6. Every answer is true, and nobody is refused without a reason. When there is no pause, neither the house's nor its own, a
     /// screen gets its ticket. When nobody is looking at another PIN either, one with a good ticket is looked at. And when that is
-    /// done in time, a right one does unlock. Doing nothing would keep the promises before this one.
+    /// done in time, a right one does unlock, or gives the pass. Doing nothing would keep the promises before this one.
     pub open spec fn every_answer_is_true(self) -> bool {
         let answer = self.last().answer;
         match self.last().event {
@@ -391,8 +405,12 @@ impl History {
             Event::Looked { ticket, right } => if exists|g: int, l: int| #[trigger] self.is_looking(g, l, ticket) {
                 if right {
                     // It says how many wrong ones came before it. The count has this one in it already.
-                    answer matches Answer::Unlock(unlock) && unlock.was_for() == ticket && unlock.came_after()
-                        == self.before().wrong() - 1
+                    match ticket.want {
+                        Want::Unlock { device } => answer matches Answer::Unlock(unlock) && unlock.was_for() == ticket
+                            && unlock.came_after() == self.before().wrong() - 1,
+                        Want::Pass(purpose) => answer matches Answer::Pass(pass) && pass.was_for() == ticket
+                            && pass.came_after() == self.before().wrong() - 1,
+                    }
                 } else {
                     // Until the next pause, whichever of the two comes first.
                     answer matches Answer::Wrong { tries_left } && tries_left == fewer(
@@ -407,7 +425,7 @@ impl History {
     }
 
     pub open spec fn keeps_every_promise(self) -> bool {
-        &&& self.unlocks_only_for_a_right_pin()
+        &&& self.gives_only_what_the_ticket_was_for()
         &&& self.five_and_then_a_pause()
         &&& self.a_pause_tells_nothing()
         &&& self.a_sleep_wins_nothing()

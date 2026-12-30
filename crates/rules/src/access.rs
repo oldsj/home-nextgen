@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use crate::device::{Command, Kind, Setting, Turn};
+use crate::passes::{PURPOSES, Purpose};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Permission {
@@ -20,6 +21,10 @@ pub enum Permission {
     Unlock,
     /// Unlock with a parent's PIN, on top of `Lock`. By itself it gives no order at all: see [`crate::pins`].
     UnlockWithPin,
+    /// Get a pass for this with a parent's PIN. By itself it gives nothing: see [`crate::passes`].
+    PassWithPin(Purpose),
+    /// Ask whether a pass that somebody shows is good. It gives no way to get one.
+    CheckPasses,
     /// Play the part of the world for a pretend device: open the door, jam the bolt.
     Pretend,
 }
@@ -115,6 +120,13 @@ impl Caller {
     #[must_use]
     pub fn may(&self, permission: Permission) -> bool {
         self.may.contains(&permission)
+    }
+
+    /// Whether somebody types PINs there, for whatever. All their wrong ones count together: see [`crate::pins`].
+    #[must_use]
+    pub fn takes_pins(&self) -> bool {
+        let mut passes = PURPOSES.into_iter().map(Permission::PassWithPin);
+        self.may(Permission::UnlockWithPin) || passes.any(|pass| self.may(pass))
     }
 
     /// Whether this caller may know the state of such a device.

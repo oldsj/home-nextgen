@@ -280,10 +280,11 @@ listen = "127.0.0.1:7118"
 state_file = "data/bridge.json"
 setup_code_file = "data/setup-code"
 
-# --- Parents' PINs, to unlock the door from a screen. First, `house new-pin-secret examples/data/pin-secret`
-# makes a secret that goes into every PIN's hash. Then `house set-pin examples/tide-cottage.toml ezra` gives
-# Ezra a PIN and makes the file, also while the service runs. The service counts wrong tries in that file, so
-# it has to be able to write there. Without both files, nobody unlocks with a PIN.
+# --- Parents' PINs, to unlock the door from a screen, and for passes. First,
+# `house new-pin-secret examples/data/pin-secret` makes a secret that goes into every PIN's hash. Then
+# `house set-pin examples/tide-cottage.toml ezra` gives Ezra a PIN and makes the file, also while the service
+# runs. The service counts wrong tries in that file, so it has to be able to write there. Without both files,
+# no PIN works.
 
 [pins]
 file = "data/pins.json"
@@ -297,6 +298,9 @@ secret_file = "data/pin-secret"
 #   lock             see and lock the lock
 #   unlock           unlock it, on top of `lock`
 #   unlock_with_pin  unlock it with a parent's PIN, on top of `lock`, and never without
+#   cameras_with_pin, wall_with_pin, family_with_pin
+#                    get a pass for that with a parent's PIN. It opens nothing here: the agent asks about it
+#   check_passes     ask whether a pass is good. Only for a key without `unlock` or any right with a PIN
 #   pretend          play the world: open the door, jam the bolt, pull a plug
 
 # A caller without a key can only be a front end inside the service. Apple Home may lock here, but
@@ -307,20 +311,22 @@ may = ["read", "control", "lock"]
 
 # Each key needs `devices = "all"` or a list such as `devices = ["gull-fan", "jellyfish-lamp"]`.
 # "all" includes den-air and kitchen-air. Include them too on lists for the Den and Kitchen.
-# Give the agent its own key by filling in the hash below. It can lock the door but never unlock it.
+# Give the agent its own key by filling in the hash below. It can lock the door but never unlock it. If screens
+# get passes, add "check_passes" once it has a key.
 [[callers]]
 name = "agent"
 # key_hash = "the 64 digits that `house new-key` prints"
 devices = "all"
 may = ["read", "control", "lock"]
 
-# A screen that unlocks with a PIN. Its wrong PINs are counted under this name, also after a restart: with a new
-# name it starts with none, and a new screen with an old name goes on with the old one's.
+# A screen that unlocks with a PIN, and gets passes for the cameras. Its wrong PINs are counted under this
+# name, also after a restart: with a new name it starts with none, and a new screen with an old name goes on
+# with the old one's.
 # [[callers]]
 # name = "hall-screen"
 # key_hash = "the 64 digits that `house new-key` prints"
 # devices = ["driftwood-door", "barnacle-bolt"]
-# may = ["read", "lock", "unlock_with_pin"]
+# may = ["read", "lock", "unlock_with_pin", "cameras_with_pin"]
 
 # [[callers]]
 # name = "captain"

@@ -34,7 +34,7 @@ use crate::{log, record};
 mod unlock;
 
 use unlock::Pins;
-pub use unlock::{PinError, RightPin, Ticket};
+pub use unlock::{NewPass, PinError, RightPin, Ticket};
 
 /// How often time is looked at.
 const TICK: Duration = Duration::from_secs(1);
@@ -86,7 +86,7 @@ impl Device {
 /// Why a command didn't work.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SendError {
-    /// There is no such device, or this caller may not know about it.
+    /// There is no such thing, or this caller may not know about it.
     NoSuchDevice,
     Forbidden,
     /// This kind of device can't do that.
@@ -1366,6 +1366,18 @@ impl Front {
             return Err(SendError::NoSuchDevice);
         }
         core.slot(name).ok_or(SendError::NoSuchDevice)
+    }
+
+    /// Whether this caller has this right.
+    #[must_use]
+    pub fn may(&self, permission: Permission) -> bool {
+        self.caller.may(permission)
+    }
+
+    /// Whoever may not hears what they hear about nothing.
+    fn may_or_nothing(&self, permission: Permission) -> Result<(), SendError> {
+        let may = self.may(permission);
+        may.then_some(()).ok_or(SendError::NoSuchDevice)
     }
 
     /// Every device this caller may see, in the order of the settings.

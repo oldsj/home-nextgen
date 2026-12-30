@@ -297,10 +297,10 @@ fn every_order_to_a_bolt_is_in_the_log() {
     }
 }
 
-/// From the command that sets it to the bolt, and what the log says about it.
+/// From the command that sets it to the bolt and to a pass, and what the log says about it.
 #[test]
 fn a_parents_pin_unlocks_and_nothing_typed_is_in_the_log() {
-    let [wall, den] = std::array::from_fn(|_| new_key().unwrap());
+    let [wall, den, hall, agent] = std::array::from_fn(|_| new_key().unwrap());
     let folder = std::env::temp_dir().join(format!("house-pin-{}", std::process::id()));
     std::fs::create_dir_all(&folder).unwrap();
     let (pins, secret) = (folder.join("pins.json"), folder.join("secret"));
@@ -321,12 +321,24 @@ fn a_parents_pin_unlocks_and_nothing_typed_is_in_the_log() {
         key_hash = "{}"
         devices = ["sea-door"]
         may = ["read", "lock", "unlock_with_pin"]
+        [[callers]]
+        name = "hall"
+        key_hash = "{}"
+        devices = []
+        may = ["cameras_with_pin", "family_with_pin"]
+        [[callers]]
+        name = "agent"
+        key_hash = "{}"
+        devices = "all"
+        may = ["read", "lock", "check_passes"]
         [pins]
         file = {pins:?}
         secret_file = {secret:?}
         "#,
         KeyHash::of(&wall).to_hex(),
         KeyHash::of(&den).to_hex(),
+        KeyHash::of(&hall).to_hex(),
+        KeyHash::of(&agent).to_hex(),
     );
     let house = House::start("pin", &settings);
     let listens = house.says("listening on ").unwrap();
@@ -449,10 +461,124 @@ fn a_parents_pin_unlocks_and_nothing_typed_is_in_the_log() {
         .says("wall: unlock sea-bolt, with the PIN of ezra, after 2 wrong")
         .unwrap();
     house.says("order: sea-bolt: done").unwrap();
+
+    // A pass, from a screen that has no lock at all.
+    let enter = |purpose: &str, pin: &str| {
+        let (status, body) = ask(&hall, &format!("POST /passes/{purpose}/ticket"), "");
+        assert!(
+            status == "200" && body.contains(r#""seconds":30"#),
+            "{body}"
+        );
+        let ticket = body.split('"').find(|part| part.len() == 32).unwrap();
+        let body = format!(r#"{{"ticket": "{ticket}", "pin": "{pin}"}}"#);
+        (ask(&hall, &format!("POST /passes/{purpose}"), &body), body)
+    };
+    let ((status, body), _) = enter("cameras", "407163");
+    assert!(status == "403" && body.contains("wrong_pin"), "{body}");
+    let ((status, body), used) = enter("cameras", "407162");
+    let pass = body.split('"').find(|part| part.starts_with("pass_"));
+    let pass = pass.unwrap().to_owned();
+    assert_eq!(status, "200");
+    let rest = format!(r#"{{"pass":"{pass}","seconds":300,"wrong_tries":1}}"#);
+    assert_eq!((pass.len(), body), (5 + 64, rest));
+    let shown = format!(r#"{{"pass": "{pass}", "screen": "hall"}}"#);
+    let check = |purpose: &str| ask(&agent, &format!("POST /passes/{purpose}/check"), &shown);
+    let (status, body) = check("cameras");
+    assert!(status == "200" && body.starts_with(r#"{"seconds":"#));
+    let for_another = check("family");
+    assert!(for_another.0 == "409" && for_another.1.contains("pass_gone"));
+    let elsewhere = shown.replace("hall", "wall");
+    let elsewhere = ask(&agent, "POST /passes/cameras/check", &elsewhere);
+    assert_eq!(elsewhere, for_another);
+
+    // Whoever may not hears the same as about nothing, whatever they send. A pass is no key either.
+    let nothing = ask(&den, "POST /no/such/thing", "");
+    assert_eq!(nothing.0, "404");
+    for (key, request, body) in [
+        (&den, "POST /passes/cameras/ticket", ""),
+        (&den, "POST /passes/cameras", &used),
+        (&den, "POST /passes/cameras/check", &shown),
+        (&den, "DELETE /passes/cameras", ""),
+        (&hall, "POST /passes/wall/ticket", ""),
+        (&hall, "POST /passes/wall", "not even JSON"),
+        (&hall, "DELETE /passes/wall", ""),
+        (&hall, "POST /passes/cameras/check", &shown),
+        (&hall, "POST /passes/garage/ticket", ""),
+        (&agent, "POST /passes/cameras/ticket", ""),
+        (&agent, "POST /passes/cameras", &used),
+        (&agent, "DELETE /passes/cameras", ""),
+        (&agent, "POST /passes/garage/check", &shown),
+        (&agent, "GET /passes/cameras", ""),
+    ] {
+        assert_eq!(ask(key, request, body), nothing, "{request}");
+    }
+    assert_eq!(ask(&pass, "GET /devices", "").0, "401");
+
+    // The agent asks as often as it likes. While another program keeps the file, that takes no connection away from
+    // an order to lock.
+    let busy = std::fs::File::open(folder.join("pins.json.lock")).unwrap();
+    busy.lock().unwrap();
+    let (says, answers) = channel();
+    for _ in 0..32 {
+        let mut asked = send(&agent, "POST /passes/cameras/check", &shown);
+        let says = says.clone();
+        thread::spawn(move || {
+            let mut answer = String::new();
+            asked.read_to_string(&mut answer).unwrap();
+            says.send(answer).unwrap();
+        });
+    }
+    let next = || answers.recv_timeout(Duration::from_secs(10)).unwrap();
+    for _ in 0..32 - 4 {
+        let answer = next();
+        assert!(answer.contains(r#""code":"busy""#), "{answer}");
+    }
+    let locks = ask(&wall, "PATCH /devices/sea-bolt", r#"{"state": "locked"}"#);
+    assert_eq!(locks.0, "204", "{}", locks.1);
+    drop(busy);
+    for _ in 0..4 {
+        next();
+    }
+    assert_eq!(check("cameras").0, "200");
+    // Nobody can tell whose PINs are still good. The log says so once.
+    let allow = |mode| std::fs::set_permissions(&pins, Permissions::from_mode(mode)).unwrap();
+    allow(0o640);
+    for _ in 0..3 {
+        let (status, body) = check("cameras");
+        assert!(status == "409" && body.contains("pins_off"), "{body}");
+    }
+    allow(0o600);
+
+    // It is still good, until its screen gives it back. After that, the answer is the same as for another purpose.
+    assert_eq!(check("cameras").0, "200");
+    assert_eq!(ask(&hall, "DELETE /passes/cameras", "").0, "204");
+    assert_eq!(check("cameras"), for_another);
+    house
+        .says("hall: a pass for cameras, with the PIN of ezra, after 1 wrong")
+        .unwrap();
+    enter("family", "407163");
+    house.says("hall: wrong PIN for a pass for family").unwrap();
+
     let log = house.heard.borrow();
     assert!(log.contains("nobody can unlock with a PIN: the secret isn't there"));
     assert_eq!(log.matches("wall: wrong PIN for sea-bolt\n").count(), 1);
-    for never in ["den:", &good, "407162", "407163", kept.trim()] {
+    let off = log.matches("pins: no pass is good: other users may open it");
+    assert_eq!(off.count(), 1);
+    assert_eq!(
+        log.matches("hall: wrong PIN for a pass for cameras\n")
+            .count(),
+        1
+    );
+    let ticket = used.split('"').find(|part| part.len() == 32).unwrap();
+    for never in [
+        "den:",
+        &good,
+        "407162",
+        "407163",
+        kept.trim(),
+        ticket,
+        "pass_",
+    ] {
         assert!(!log.contains(never), "{never}: {log}");
     }
     std::fs::remove_dir_all(folder).unwrap();

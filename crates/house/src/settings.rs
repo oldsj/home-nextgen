@@ -14,6 +14,7 @@ use jiff::tz::TimeZone;
 use rules::access::Devices;
 use rules::heats_again::{self, HeatsAgain};
 use rules::lock::Limits;
+use rules::passes::Purpose;
 use rules::pins::MOST_SCREENS;
 use rules::timed::{Days, Timed, WINDOW_SECONDS, Weekday};
 use rules::{Caller, Kind, Permission};
@@ -539,6 +540,10 @@ enum PermissionEntry {
     Lock,
     Unlock,
     UnlockWithPin,
+    CamerasWithPin,
+    WallWithPin,
+    FamilyWithPin,
+    CheckPasses,
     Pretend,
 }
 
@@ -551,6 +556,10 @@ impl From<PermissionEntry> for Permission {
             PermissionEntry::Lock => Self::Lock,
             PermissionEntry::Unlock => Self::Unlock,
             PermissionEntry::UnlockWithPin => Self::UnlockWithPin,
+            PermissionEntry::CamerasWithPin => Self::PassWithPin(Purpose::Cameras),
+            PermissionEntry::WallWithPin => Self::PassWithPin(Purpose::Wall),
+            PermissionEntry::FamilyWithPin => Self::PassWithPin(Purpose::Family),
+            PermissionEntry::CheckPasses => Self::CheckPasses,
             PermissionEntry::Pretend => Self::Pretend,
         }
     }
@@ -1022,21 +1031,23 @@ impl File {
     }
 
     fn pins(&self, callers: &[Known]) -> Result<Option<PinFiles>, BadSettings> {
-        let with_pin = |known: &&Known| known.caller.may(Permission::UnlockWithPin);
-        let screens: Vec<_> = callers.iter().filter(with_pin).collect();
-        if screens.len() > MOST_SCREENS {
+        let screens = callers.iter().filter(|known| known.caller.takes_pins());
+        if screens.count() > MOST_SCREENS {
             return bad(format!(
-                "callers: only {MOST_SCREENS} may have `unlock_with_pin`"
+                "callers: only {MOST_SCREENS} may have rights with a PIN"
             ));
         }
-        for Known { caller, key } in screens {
+        for Known { caller, key } in callers {
+            if !caller.takes_pins() && !caller.may(Permission::CheckPasses) {
+                continue;
+            }
             let name = caller.name();
             if self.pins.is_none() {
-                return bad(format!("caller {name}: `unlock_with_pin` needs [pins]"));
+                return bad(format!("caller {name}: PINs and passes need [pins]"));
             }
             if key.is_none() {
                 return bad(format!(
-                    "caller {name}: `unlock_with_pin` is only for the API, so it needs a `key_hash`"
+                    "caller {name}: PINs and passes are only for the API, so it needs a `key_hash`"
                 ));
             }
         }
@@ -1325,9 +1336,14 @@ fn callers(file: &File) -> Result<Vec<Known>, BadSettings> {
         if (caller.may(unlock) || caller.may(with_pin)) && !caller.may(Permission::Lock) {
             return bad(format!("caller {name}: to unlock, it needs `lock` too"));
         }
-        if caller.may(unlock) && caller.may(with_pin) {
+        if caller.may(unlock) && caller.takes_pins() {
             return bad(format!(
-                "caller {name}: with `unlock` it needs no PIN, so leave out one of the two"
+                "caller {name}: where somebody types PINs, nobody unlocks without one, so leave out `unlock`"
+            ));
+        }
+        if caller.may(Permission::CheckPasses) && (caller.takes_pins() || caller.may(unlock)) {
+            return bad(format!(
+                "caller {name}: `check_passes` is for the agent, with a key of its own that never unlocks and takes no PIN"
             ));
         }
         known.push(Known {

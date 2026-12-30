@@ -7,7 +7,7 @@ A small home automation service in Rust: lights, fans, plugs and a door lock, th
 | Folder | What it holds |
 |---|---|
 | `crates/bolt` | When the bolt may move, proved for every sequence of events |
-| `crates/pin` | When a parent's PIN may be looked at and when it unlocks, proved too |
+| `crates/pin` | When a parent's PIN may be looked at, and whether it unlocks or gives a pass for something else, proved too |
 | `crates/rules` | What else the house decides, in plain Rust: no clock, no network, no HomeKit |
 | `crates/homekit` | A small HomeKit accessory server |
 | `crates/house` | The service that puts them together |

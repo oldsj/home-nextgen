@@ -34,7 +34,7 @@ mod secrets;
 pub mod settings;
 pub mod warnings;
 
-pub use hub::{Changes, Device, Front, Hub, PinError, RightPin, SendError, Ticket};
+pub use hub::{Changes, Device, Front, Hub, NewPass, PinError, RightPin, SendError, Ticket};
 pub use settings::Settings;
 
 /// One line for the log. Unlike `eprintln!` it doesn't panic or wait when nobody reads it, so it is

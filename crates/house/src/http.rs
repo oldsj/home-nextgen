@@ -8,10 +8,16 @@
 //! | `PATCH /devices/{name}` | `{"state": {"on": true, "speed": 40}}` or `{"state": "locked"}` | 204 when the device has done it |
 //! | `POST /devices/{name}/ticket` | | `{"ticket": "…", "seconds": 30}`, for one PIN |
 //! | `PATCH /devices/{name}` | `{"state": "unlocked", "ticket": "…", "pin": "…"}` | `{"wrong_tries": 0}` when the lock has done it |
+//! | `POST /passes/{purpose}/ticket` | | `{"ticket": "…", "seconds": 30}`, for one PIN |
+//! | `POST /passes/{purpose}` | `{"ticket": "…", "pin": "…"}` | `{"pass": "…", "seconds": 300, "wrong_tries": 0}` |
+//! | `DELETE /passes/{purpose}` | | 204: this screen has no pass for this any more |
+//! | `POST /passes/{purpose}/check` | `{"pass": "…", "screen": "hall-screen"}` | `{"seconds": 287}` when it is good and that screen's |
 //! | `POST /pretend/{name}` | `{"door": "open"}`, `{"jams": true}`: see [`crate::pretend`] | 204 |
 //!
 //! A `temperature` is read only. Its state is `{"fahrenheit": 69}` in whole degrees or `"unknown"`.
 //! Set a pretend thermometer with `POST /pretend/{name}` and `{"fahrenheit": 80}`.
+//!
+//! A `purpose` is `cameras`, `wall` or `family`. A pass for one is worth nothing for another, and nothing at a door.
 //!
 //! In a JSON error, `error` is a sentence for people and `code` stays the same for programs.
 //!
@@ -22,7 +28,7 @@
 //! | 403 | `not_allowed`, `pin_needed`, `wrong_pin` with `tries_left` |
 //! | 404 | `not_found` |
 //! | 408 | `too_slow` |
-//! | 409 | `door_open`, `replaced`, `unlock_first`, `ask_again`, `ticket_gone`, `busy`, `pins_off` |
+//! | 409 | `door_open`, `replaced`, `unlock_first`, `ask_again`, `ticket_gone`, `busy`, `pins_off`, `pass_gone` |
 //! | 413 | `too_large` |
 //! | 423 | `paused` with `seconds` |
 //! | 500 | `stream_failed` |
@@ -57,6 +63,7 @@ use tokio::time::{Instant, MissedTickBehavior, interval_at, sleep, timeout};
 use crate::hub::{Device, Hub, SendError, Stream};
 use crate::log;
 
+mod passes;
 mod unlock;
 
 const MAX_CONNECTIONS: usize = 32;
@@ -273,7 +280,12 @@ async fn answer(
             front.send(name, command).await?;
             Ok(done())
         }
-        (&Method::POST, ["devices", name, "ticket"]) => Ok(unlock::ticket(&front, name).await),
+        (&Method::POST, ["devices", name, "ticket"]) => {
+            Ok(unlock::ticket(front.ticket(name).await))
+        }
+        (method, ["passes", purpose, rest @ ..]) => {
+            passes::answer(&front, method, purpose, rest, body).await
+        }
         (&Method::POST, ["pretend", name]) => {
             front.kind(name).ok_or(NOT_FOUND)?;
             let what = parse(&read(body).await?).ok_or(NOT_UNDERSTOOD)?;
