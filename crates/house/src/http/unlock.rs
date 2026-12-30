@@ -1,4 +1,4 @@
-//! Unlocking with a parent's PIN.
+//! Unlocking with a parent's PIN, and what every other PIN needs too.
 
 use std::time::Duration;
 
@@ -29,11 +29,15 @@ enum Unlocked {
 /// Reads a PIN and its ticket. What isn't six digits isn't a try.
 pub(super) fn read(body: &[u8]) -> Option<(Ticket, Pin)> {
     let Change { ticket, pin, .. } = parse(body)?;
-    Some((Ticket::parse(&ticket)?, Pin::parse(&pin)?))
+    entered(&ticket, &pin)
 }
 
-pub(super) async fn ticket(front: &Front, name: &str) -> Reply {
-    match front.ticket(name).await {
+pub(super) fn entered(ticket: &str, pin: &str) -> Option<(Ticket, Pin)> {
+    Some((Ticket::parse(ticket)?, Pin::parse(pin)?))
+}
+
+pub(super) fn ticket(ticket: Result<Ticket, PinError>) -> Reply {
+    match ticket {
         Ok(ticket) => {
             let ticket = ticket.to_string();
             let view = json!({ "ticket": ticket, "seconds": Ticket::LASTS.as_secs() });
@@ -57,7 +61,7 @@ pub(super) async fn with_pin(front: &Front, name: &str, (ticket, pin): (Ticket, 
     }
 }
 
-fn refuse(error: PinError) -> Reply {
+pub(super) fn refuse(error: PinError) -> Reply {
     let (status, view) = match error {
         PinError::Send(error) => return Problem::from(error).response(),
         PinError::Wrong { tries_left } => (
@@ -74,7 +78,7 @@ fn refuse(error: PinError) -> Reply {
         ),
         PinError::Busy => (
             StatusCode::CONFLICT,
-            json!({ "error": "somebody else is unlocking right now: try again", "code": "busy" }),
+            json!({ "error": "the house is busy with another PIN or pass: try again", "code": "busy" }),
         ),
         PinError::NoTicket => (
             StatusCode::CONFLICT,
@@ -83,7 +87,11 @@ fn refuse(error: PinError) -> Reply {
         // Not 503: some programs then ask again by themselves.
         PinError::Off => (
             StatusCode::CONFLICT,
-            json!({ "error": "nobody can unlock with a PIN now", "code": "pins_off" }),
+            json!({ "error": "no PIN works right now", "code": "pins_off" }),
+        ),
+        PinError::NoPass => (
+            StatusCode::CONFLICT,
+            json!({ "error": "this pass isn't good, or not any more", "code": "pass_gone" }),
         ),
     };
     json_response(status, &view)

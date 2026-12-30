@@ -1,6 +1,6 @@
 [package]
 name = "pin"
-description = "When a PIN may be looked at, and when it unlocks: proved with Verus"
+description = "When a PIN may be looked at, and what a right one gives: proved with Verus"
 version.workspace = true
 edition.workspace = true
 license-file.workspace = true

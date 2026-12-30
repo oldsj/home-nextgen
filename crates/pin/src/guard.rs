@@ -1,4 +1,4 @@
-//! The one way to unlock with a PIN. `history.rs` says what is promised about it.
+//! The one way to unlock with a PIN, or to get a pass with one. `history.rs` says what is promised about it.
 use vstd::prelude::*;
 
 use crate::history::History;
@@ -7,14 +7,14 @@ use crate::history::{Moment, left, pause, tries_left};
 #[cfg(verus_keep_ghost)]
 use crate::proof::{later, later_for, stays_the_longest};
 use crate::words::{
-    Answer, Event, FIRST_PAUSE, LONGEST_PAUSE, SCREENS, Saved, TICKET_LASTS, TRIES, Ticket, Tries,
-    Unlock,
+    Answer, Event, FIRST_PAUSE, LONGEST_PAUSE, Pass, SCREENS, Saved, TICKET_LASTS, TRIES, Ticket,
+    Tries, Unlock, Want,
 };
 
 verus! {
 
-/// Decides which PIN may be looked at, and which one unlocks. There is one for the whole house, so all screens share its tries.
-/// Beside that, each screen has a count of its own.
+/// Decides which PIN may be looked at, and what a right one gives. There is one for the whole house and for everything that needs a
+/// PIN, so all of that shares its tries. Beside that, each screen has a count of its own.
 ///
 /// It can't be copied: a copy would have tries of its own.
 pub struct Guard {
@@ -249,7 +249,11 @@ impl Memory {
             self.saved.wrong = 0;
             // The other screens keep theirs.
             self.saved.screens[ticket.screen] = Tries { wrong: 0, waited: own.waited };
-            Answer::Unlock(Unlock { ticket, wrong })
+            let (screen, number) = (ticket.screen, ticket.number);
+            match ticket.want {
+                Want::Unlock { device } => Answer::Unlock(Unlock { screen, device, number, wrong }),
+                Want::Pass(purpose) => Answer::Pass(Pass { screen, purpose, number, wrong }),
+            }
         } else {
             let (house, own) = (until_a_pause(self.saved.wrong), until_a_pause(own.wrong));
             Answer::Wrong { tries_left: if own < house { own } else { house } }

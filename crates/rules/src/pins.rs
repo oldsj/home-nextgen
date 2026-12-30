@@ -1,8 +1,8 @@
-//! Unlocking with a parent's PIN: who asks, for which lock, and whether it unlocks.
+//! A parent's PIN: who types it, what for, and whether it unlocks or gives a pass.
 //!
 //! What is decided here is decided in the crate `pin`, where a prover checks it. This is only the way in: it
-//! turns callers and locks into numbers, times into nanoseconds, and a right PIN into a [`BoltOrder`]. A PIN
-//! itself never gets here.
+//! turns callers and locks into numbers, times into nanoseconds, and a right PIN into a [`BoltOrder`] or into an
+//! [`Earned`] pass, whichever its ticket was for. A PIN itself never gets here.
 //!
 //! One try goes like this:
 //!
@@ -15,14 +15,16 @@
 //! number, and what is saved knows it by its name, because a change of the settings can give it another number.
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
 use pin::Event;
 
-use crate::access::{BoltOrder, Caller, Denied};
+use crate::access::{BoltOrder, Caller, Denied, Permission};
 use crate::device::{Command, Kind, Turn};
 use crate::lock::nanoseconds;
+use crate::passes::{self, Earned, Purpose};
 
 /// More callers than this can't have a ticket.
 pub const MOST_SCREENS: usize = pin::SCREENS;
@@ -31,10 +33,29 @@ pub const MOST_COUNTS: usize = 64;
 /// How long a ticket is good.
 pub const TICKET_LASTS: Duration = Duration::from_nanos(pin::TICKET_LASTS);
 
-/// Looks after all tries, from all screens. There must be one for the whole house.
+/// What somebody wants, and needs a right PIN for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Want<'a> {
+    /// To unlock this lock, once.
+    Unlock(&'a str),
+    /// A pass for this.
+    Pass(Purpose),
+}
+
+/// For the log.
+impl fmt::Display for Want<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unlock(lock) => f.write_str(lock),
+            Self::Pass(purpose) => write!(f, "a pass for {}", passes::name(*purpose)),
+        }
+    }
+}
+
+/// Looks after all tries, from all screens and for everything. There must be one for the whole house.
 pub struct Guard {
     guard: pin::Guard,
-    /// Every caller who may unlock with a PIN. Its place is its number.
+    /// Every caller who [takes PINs](Caller::takes_pins). Its place is its number.
     screens: Vec<Arc<str>>,
     /// The counts of those who can't any more. They stay as they are, so that taking a screen out of the settings
     /// and putting it back wins nothing. That goes for the rest of a pause too.
@@ -81,6 +102,8 @@ pub enum Answer {
         order: BoltOrder,
         wrong: u32,
     },
+    /// The PIN is right, and its ticket was for a pass. `wrong` is the same as above.
+    Pass { earned: Earned, wrong: u32 },
     /// It is wrong. After as many more there is a pause, and with 0 it has begun.
     Wrong { tries_left: u32 },
     /// For this long, nobody looks at a PIN from this screen. This one wasn't looked at.
@@ -107,7 +130,7 @@ impl Guard {
         now: Duration,
     ) -> Result<Self, TooMany> {
         let callers = callers.into_iter();
-        let screens = callers.filter(|caller| needs_pin(caller).is_ok());
+        let screens = callers.filter(|caller| caller.takes_pins());
         let screens: Vec<_> = screens.map(|caller| Arc::clone(caller.name())).collect();
         let mut gone = saved.screens;
         let mut before = pin::Saved {
@@ -176,33 +199,33 @@ impl Guard {
         self.guard.pause_left() > 0 || screens.any(|screen| self.guard.pause_left_for(screen) > 0)
     }
 
-    /// Somebody wants to unlock, and asks for a ticket. `number` is new, and nobody can guess it.
+    /// Somebody wants something, and asks for a ticket. `number` is new, and nobody can guess it.
     ///
     /// # Errors
-    /// When the caller may not unlock with a PIN.
+    /// When the caller may not have that with a PIN.
     pub fn ask(
         &mut self,
         now: Duration,
         caller: &Caller,
-        lock: &str,
+        want: Want<'_>,
         number: u128,
     ) -> Result<Answer, Denied> {
-        let ticket = self.ticket(caller, lock, number)?;
+        let ticket = self.ticket(caller, want, number)?;
         Ok(self.step(now, Event::Ask(ticket)))
     }
 
-    /// A PIN came in, with the number of a ticket.
+    /// A PIN came in, with the number of a ticket. That has to be one for the same.
     ///
     /// # Errors
-    /// When the caller may not unlock with a PIN.
+    /// When the caller may not have that with a PIN.
     pub fn try_pin(
         &mut self,
         now: Duration,
         caller: &Caller,
-        lock: &str,
+        want: Want<'_>,
         number: u128,
     ) -> Result<Answer, Denied> {
-        let ticket = self.ticket(caller, lock, number)?;
+        let ticket = self.ticket(caller, want, number)?;
         Ok(self.step(now, Event::Try(ticket)))
     }
 
@@ -223,14 +246,26 @@ impl Guard {
         self.guard.step(nanoseconds(now), Event::Forget);
     }
 
-    fn ticket(&self, caller: &Caller, lock: &str, number: u128) -> Result<pin::Ticket, Denied> {
-        needs_pin(caller)?;
-        if !caller.includes(lock) {
-            return Err(Denied::Unseen);
-        }
+    fn ticket(&self, caller: &Caller, want: Want<'_>, number: u128) -> Result<pin::Ticket, Denied> {
+        let want = match want {
+            Want::Unlock(lock) => {
+                needs_pin(caller)?;
+                if !caller.includes(lock) {
+                    return Err(Denied::Unseen);
+                }
+                let device = place(&self.locks, lock).ok_or(Denied::Unseen)?;
+                pin::Want::Unlock { device }
+            }
+            Want::Pass(purpose) => {
+                if !caller.may(Permission::PassWithPin(purpose)) {
+                    return Err(Denied::Unseen);
+                }
+                pin::Want::Pass(purpose)
+            }
+        };
         Ok(pin::Ticket {
             screen: place(&self.screens, caller.name()).ok_or(Denied::Unseen)?,
-            device: place(&self.locks, lock).ok_or(Denied::Unseen)?,
+            want,
             number,
         })
     }
@@ -244,13 +279,20 @@ impl Guard {
             pin::Answer::Good => Answer::Good,
             // It only says so to a try.
             pin::Answer::Look => asked.map_or(Answer::NoTicket, |it| Answer::Look(Looking(it))),
-            pin::Answer::Unlock(word) => match self.locks.get(word.ticket().device) {
+            pin::Answer::Unlock(word) => match self.locks.get(word.device()) {
                 Some(lock) => Answer::Unlock {
                     lock: Arc::clone(lock),
                     wrong: word.wrong(),
                     order: BoltOrder::unlock(word),
                 },
                 // It was in the list when it got its ticket.
+                None => Answer::NoTicket,
+            },
+            pin::Answer::Pass(word) => match self.screens.get(word.screen()) {
+                Some(screen) => Answer::Pass {
+                    wrong: word.wrong(),
+                    earned: Earned::new(Arc::clone(screen), word),
+                },
                 None => Answer::NoTicket,
             },
             pin::Answer::Wrong { tries_left } => Answer::Wrong { tries_left },

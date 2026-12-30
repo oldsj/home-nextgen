@@ -296,6 +296,50 @@ fn only_a_screen_with_a_key_can_unlock_with_a_pin() {
     assert!(accepts(&many(16)) && !accepts(&many(17)));
 }
 
+/// Whoever types PINs never says whether a pass is good, and whoever says so can't get one.
+#[test]
+fn passes_are_for_screens_and_asking_about_them_is_for_somebody_else() {
+    let accepts = |may: &str, more: &str| {
+        let hash = KeyHash::of("den").to_hex();
+        let key = format!("key_hash = \"{hash}\"");
+        let house = |key: &str| {
+            format!(
+                "{EXAMPLE}\n[[callers]]\nname = \"den\"\ndevices = []\n{key}\nmay = [{may}{more}]\n"
+            )
+        };
+        let with_key = house(&key);
+        // Neither works without a key, or without PINs.
+        let without_pins = with_key.replacen("[pins]", "[[rooms]]", 1);
+        assert!(without_pins != with_key);
+        for settings in [house(""), without_pins] {
+            assert!(Settings::parse(&settings).is_err(), "{may}{more}");
+        }
+        Settings::parse(&with_key).is_ok()
+    };
+    let checks = r#""read", "lock", "check_passes""#;
+    assert!(accepts(checks, "") && !accepts(checks, r#", "unlock""#));
+    for right in ["cameras_with_pin", "wall_with_pin", "family_with_pin"] {
+        let right = format!("\"{right}\"");
+        // It needs no lock.
+        assert!(accepts(&right, ""));
+        assert!(!accepts(&right, r#", "check_passes""#));
+        assert!(!accepts(&right, r#", "read", "lock", "unlock""#));
+    }
+    let with_pin = r#""read", "lock", "unlock_with_pin""#;
+    assert!(accepts(with_pin, "") && !accepts(with_pin, r#", "check_passes""#));
+
+    // They have the same places as those who unlock.
+    let screens = |many: usize| {
+        let screens = (0..many).map(|it| {
+            let hash = KeyHash::of(&format!("den-{it}")).to_hex();
+            let may = [with_pin, r#""cameras_with_pin""#][it % 2];
+            format!("\n[[callers]]\nname = \"den-{it}\"\ndevices = []\nkey_hash = \"{hash}\"\nmay = [{may}]\n")
+        });
+        Settings::parse(&(EXAMPLE.to_owned() + &screens.collect::<String>())).is_ok()
+    };
+    assert!(screens(16) && !screens(17));
+}
+
 #[test]
 fn refuses_settings_that_make_no_sense() {
     assert!(Settings::parse(EXAMPLE).is_ok());

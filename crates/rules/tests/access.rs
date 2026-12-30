@@ -1,9 +1,10 @@
 //! Who may do what, for every possible list of permissions.
 
 use rules::access::Devices;
+use rules::passes::Purpose;
 use rules::{Allowed, Caller, Command, Denied, Kind, Level, Permission, Setting, Turn};
 
-const PERMISSIONS: [Permission; 7] = [
+const PERMISSIONS: [Permission; 11] = [
     Permission::Read,
     Permission::Control,
     Permission::SeeLock,
@@ -11,6 +12,10 @@ const PERMISSIONS: [Permission; 7] = [
     Permission::Unlock,
     Permission::UnlockWithPin,
     Permission::Pretend,
+    Permission::PassWithPin(Purpose::Cameras),
+    Permission::PassWithPin(Purpose::Wall),
+    Permission::PassWithPin(Purpose::Family),
+    Permission::CheckPasses,
 ];
 const KINDS: [Kind; 6] = [
     Kind::Fan,
@@ -39,7 +44,7 @@ fn commands() -> [Command; 5] {
 
 #[test]
 fn every_list_of_permissions_allows_only_what_it_says() {
-    for bits in 0..1_u8 << PERMISSIONS.len() {
+    for bits in 0..1_u16 << PERMISSIONS.len() {
         let may: Vec<Permission> = PERMISSIONS
             .into_iter()
             .enumerate()
@@ -92,7 +97,8 @@ fn every_list_of_permissions_allows_only_what_it_says() {
                     let sees = has(Permission::Read) && has(Permission::SeeLock);
                     assert_eq!(answer == Err(Denied::Unseen), !sees, "{context}");
                 }
-                if may.is_empty() {
+                // The last four are about passes, and no device is behind any of them.
+                if may.iter().all(|it| PERMISSIONS[7..].contains(it)) {
                     assert_eq!(answer, Err(Denied::Unseen), "{context}");
                 }
             }
