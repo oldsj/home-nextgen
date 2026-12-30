@@ -7,11 +7,13 @@
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::fs::{self, DirBuilder};
+use std::future::poll_fn;
 use std::io::{ErrorKind, Write as _};
 use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::task::Poll;
 use std::time::Duration;
 
 use homekit::{
@@ -20,6 +22,7 @@ use homekit::{
 };
 use rules::{Bolt, Command, Door, Kind, Leak, Level, Setting, State, Turn};
 use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep, timeout};
 
 use crate::hub::{Changes, Device, Front, Hub, SendError};
@@ -477,6 +480,22 @@ impl House {
     }
 }
 
+/// Gives an order now, and waits for what comes of it in a task of its own, because Apple Home may stop
+/// waiting.
+///
+/// The order goes out at the first poll of [`Front::send`]. If that were left to the task, a newer order
+/// from somebody else could overtake it, and then this older one would win: an unlock after a lock.
+async fn give<T: Send + 'static>(order: impl Future<Output = T> + Send + 'static) -> JoinHandle<T> {
+    let mut order = Box::pin(order);
+    let first = poll_fn(|context| Poll::Ready(order.as_mut().poll(context))).await;
+    tokio::spawn(async move {
+        match first {
+            Poll::Ready(result) => result,
+            Poll::Pending => order.await,
+        }
+    })
+}
+
 impl Devices for House {
     async fn read(&self, id: u64, property: Property) -> Result<Shown, Refusal> {
         let device = self.device(id).ok_or(Refusal::Unreachable)?;
@@ -502,8 +521,7 @@ impl Devices for House {
         let command = command(kind, states).ok_or(Refusal::NotNow)?;
         let (front, name, tell) = (self.front.clone(), name.clone(), self.tell.clone());
         let &[Shown::LockTarget(target)] = states else {
-            // In a task of its own, because Apple Home may stop waiting.
-            let sent = tokio::spawn(async move {
+            let sent = give(async move {
                 let result = front.send(&name, command).await;
                 // It may show what somebody asked for, or an error because it stopped waiting.
                 let _ = tell.send(id);
@@ -511,19 +529,21 @@ impl Devices for House {
             });
             return sent
                 .await
+                .await
                 .unwrap_or(Err(SendError::Failed))
                 .map_err(refusal);
         };
 
         let order = open(&self.wanted).begin(id, target);
         let wanted = Arc::clone(&self.wanted);
-        let mut sent = tokio::spawn(async move {
+        let mut sent = give(async move {
             let result = front.send(&name, command).await;
             // Whatever came of it, Apple Home should show what is, not what somebody asked for.
             open(&wanted).end(order);
             let _ = tell.send(id);
             result
-        });
+        })
+        .await;
         match timeout(ACCEPTED_AFTER, &mut sent).await {
             Ok(result) => result.unwrap_or(Err(SendError::Failed)).map_err(refusal),
             Err(_) => {
@@ -590,6 +610,8 @@ mod tests {
     const BOLT: u64 = 3;
     const LOCKED: Shown = Shown::LockTarget(LockTarget::Locked);
     const UNLOCKED: Shown = Shown::LockTarget(LockTarget::Unlocked);
+    /// By then, a pretend device knows what it was told. An order at the same moment could come first.
+    const HEARD: Duration = Duration::from_millis(1);
 
     /// An Apple Home that only listens.
     struct Listener {
@@ -677,6 +699,23 @@ mod tests {
         assert_eq!(unknown, [Shown::Lock(LockState::Unknown)]);
         let jammed = states(State::Lock(Bolt::Jammed));
         assert_eq!(jammed, [Shown::Lock(LockState::Jammed), UNLOCKED]);
+    }
+
+    /// Somebody locks with a button right after somebody else unlocked in Apple Home. The newer order wins.
+    #[tokio::test(start_paused = true)]
+    async fn a_newer_lock_beats_an_unlock_from_apple_home() {
+        let (house, _, button) = house("captain");
+        sleep(Duration::from_secs(2)).await;
+        let (unlocked, locked) = tokio::join!(
+            house.write(BOLT, UNLOCKED),
+            button.send("sea-bolt", Command::Turn(Turn::Lock)),
+        );
+        assert_eq!((unlocked, locked), (Err(Refusal::NotNow), Ok(())));
+        sleep(Duration::from_secs(30)).await;
+        assert_eq!(
+            read_bolt(&house).await,
+            [Shown::Lock(LockState::Locked), LOCKED]
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -814,6 +853,7 @@ mod tests {
         captain
             .pretend("sea-bolt", Pretend::FailsPercent(100))
             .unwrap();
+        sleep(HEARD).await;
         assert_eq!(house.write(BOLT, LOCKED).await, Ok(()));
         assert_eq!(listener.hear(&house).await, [IS_UNLOCKED, LOCKED]);
         assert_eq!(read_bolt(&house).await, [IS_UNLOCKED, LOCKED]);
@@ -834,6 +874,7 @@ mod tests {
         captain
             .pretend("sea-bolt", Pretend::FailsPercent(0))
             .unwrap();
+        sleep(HEARD).await;
         assert_eq!(house.write(BOLT, LOCKED).await, Ok(()));
         let other = captain.send("sea-bolt", Command::Turn(Turn::Unlock)).await;
         assert_eq!(other, Ok(()));
@@ -851,6 +892,7 @@ mod tests {
         captain
             .pretend("sea-bolt", Pretend::FailsPercent(100))
             .unwrap();
+        sleep(HEARD).await;
         assert_eq!(house.write(BOLT, UNLOCKED).await, Ok(()));
         // The door is open. The bolt may still unlock.
         assert_eq!(house.write(BOLT, LOCKED).await, Err(Refusal::NotNow));
@@ -873,6 +915,7 @@ mod tests {
             for change in [Pretend::Bolt(BoltMove::Locked), Pretend::FailsPercent(100)] {
                 captain.pretend("sea-bolt", change).unwrap();
             }
+            sleep(HEARD).await;
             assert_eq!(house.write(BOLT, UNLOCKED).await, Ok(()));
             sleep(Duration::from_secs(25)).await;
             // It came to nothing: still locked. Then somebody unlocks it by hand.
