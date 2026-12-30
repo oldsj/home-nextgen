@@ -63,6 +63,16 @@ spec:
           args:
             - |
               umask 077
+              {{- if .Values.keysSecretName }}
+              cd /keys
+              for file in *; do
+                if [ "$file" = house.toml ] || [ -e "/secret/$file" ]; then
+                  echo "The Secret with the keys may not hold $file: the other Secret has it too, or it belongs there" >&2
+                  exit 1
+                fi
+              done
+              for file in *; do cat "$file" >"/run/house/$file"; done
+              {{- end }}
               cd /secret
               for file in *; do cat "$file" >"/run/house/$file"; done
           securityContext:
@@ -73,6 +83,11 @@ spec:
             - name: secret
               mountPath: /secret
               readOnly: true
+            {{- if .Values.keysSecretName }}
+            - name: keys
+              mountPath: /keys
+              readOnly: true
+            {{- end }}
             - name: settings
               mountPath: /run/house
       containers:
@@ -108,6 +123,12 @@ spec:
           secret:
             secretName: {{ .Values.secretName }}
             defaultMode: 0400
+        {{- with .Values.keysSecretName }}
+        - name: keys
+          secret:
+            secretName: {{ . }}
+            defaultMode: 0400
+        {{- end }}
         - name: settings
           emptyDir:
             medium: Memory
