@@ -351,12 +351,8 @@ mod tests {
         house.seconds(5 * 60).await;
         assert!(!is_good(&house, &last).await);
         let last = house.pass("hall", CAMERAS).await;
-        drop(house);
+        house.ends(&folder).await;
         let house = House::new(&folder);
-        // The old one may still be saving its counts.
-        while house.check("hall", CAMERAS, &last).await == Err(PinError::Off) {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
         assert!(!is_good(&house, &last).await);
     }
 

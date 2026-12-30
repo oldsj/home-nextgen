@@ -56,6 +56,8 @@ pub(crate) struct Memory {
     pub(crate) in_vain: bool,
     /// The bolt was out in an open door, and since then it wasn't known to be unlocked.
     pub(crate) may_lean: bool,
+    /// When a driver last took an order to unlock.
+    pub(crate) unlock_taken: Option<u64>,
     /// Everything that happened, for the proof. It isn't in the program.
     pub(crate) history: Ghost<History>,
 }
@@ -94,6 +96,7 @@ impl Keeper {
             failed: false,
             in_vain: false,
             may_lean: false,
+            unlock_taken: None,
             history: Ghost(History { limits, moments: seq![Moment { now, event: Event::Forget, acts: seq![] }] }),
         };
         proof {
@@ -119,9 +122,10 @@ impl Keeper {
         }
     }
 
+    /// Once a driver took an order to unlock, a "locked" from before that is worth nothing.
     pub fn bolt(&self) -> (bolt: Bolt)
         ensures
-            forall|state: Bolt| !(state is Unknown) ==> (state == bolt <==> #[trigger] self.history().bolt_known(
+            forall|state: Bolt| !(state is Unknown) ==> (state == bolt <==> #[trigger] self.history().bolt_still_known(
                 self.history().now(),
                 state,
             )),
@@ -131,6 +135,7 @@ impl Keeper {
             self.memory.knows_the_bolt();
         }
         match self.memory.bolt.get(self.memory.now) {
+            Some(Bolt::Locked) if self.memory.may_have_unlocked() => Bolt::Unknown,
             Some(bolt) => bolt,
             None => Bolt::Unknown,
         }
@@ -231,6 +236,7 @@ impl Memory {
         if now < self.now {
             // The ages of all reports are wrong now.
             self.forget(now, &mut acts);
+            self.unlock_taken = None;
         }
         self.now = now;
         proof {
@@ -298,14 +304,23 @@ impl Memory {
                 }
             },
             Event::Person(turn) => self.person(turn, acts),
-            Event::Taken => {
-                if let Some(sent) = self.sent {
-                    if sent.taken.is_none() {
-                        self.sent = Some(Sent { turn: sent.turn, by_rule: sent.by_rule, at: sent.at, taken: Some(now) });
-                    }
-                }
-            },
+            Event::Taken => self.taken(now),
             Event::Forget => self.forget(now, acts),
+        }
+    }
+
+    /// Its driver took the order.
+    fn taken(&mut self, now: u64)
+        ensures
+            *final(self) == old(self).takes(now),
+    {
+        if let Some(sent) = self.sent {
+            if matches!(sent.turn, Turn::Unlock) {
+                self.unlock_taken = Some(now);
+            }
+            if sent.taken.is_none() {
+                self.sent = Some(Sent { turn: sent.turn, by_rule: sent.by_rule, at: sent.at, taken: Some(now) });
+            }
         }
     }
 
@@ -353,13 +368,24 @@ impl Memory {
         }
     }
 
+    /// Whether a driver took an order to unlock, and the lock has said nothing since.
+    fn may_have_unlocked(&self) -> (may_have: bool)
+        ensures
+            may_have == self.may_be_in(),
+    {
+        match self.unlock_taken {
+            Some(taken) => self.bolt.at <= taken,
+            None => false,
+        }
+    }
+
     /// Whether the door is locked, and not only the bolt out.
     fn is_locked(&self) -> (is_locked: bool)
         ensures
             is_locked == self.known_locked(),
     {
         matches!(self.door.get(self.now), Some(Door::Closed)) && matches!(self.bolt.get(self.now), Some(Bolt::Locked))
-            && !self.may_lean
+            && !self.may_have_unlocked() && !self.may_lean
     }
 
     fn check_lean(&mut self)

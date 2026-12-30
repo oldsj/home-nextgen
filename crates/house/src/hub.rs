@@ -357,10 +357,12 @@ struct Core {
     /// The rules at a set time, each with its name.
     timed: Vec<(Arc<str>, Timed)>,
     heats_again: Vec<(Arc<str>, HeatsAgain)>,
-    /// The steady clock and the wall clock at the last event.
+    /// The steady clock and the wall clock at the last look.
     last: (Instant, SystemTime),
     /// How often the computer slept, or its clock jumped.
     sleeps: u64,
+    /// The same at the last tick.
+    sleeps_at_tick: u64,
     /// When the program last went on after it had slept or hung.
     woke: Option<Instant>,
     /// When the rules ran last.
@@ -681,6 +683,7 @@ impl Hub {
                     heats_again: settings.heats_again,
                     last: (start, wall_clock(start)),
                     sleeps: 0,
+                    sleeps_at_tick: 0,
                     woke: None,
                     ticked: None,
                     warnings: Warnings::default(),
@@ -774,9 +777,9 @@ impl Hub {
     /// `local` is `None` while the clock can be wrong.
     pub(crate) fn tick(&self, local: impl Into<Option<LocalTime>>) {
         let local = local.into();
-        let sleeps = self.core().sleeps;
         let due = self.with(|core, now| {
-            // When the clock jumps right now, nobody knows on which side of the jump this time is.
+            // When the clock has jumped since the last tick, nobody knows on which side of the jump this time is.
+            let sleeps = std::mem::replace(&mut core.sleeps_at_tick, core.sleeps);
             let local = local.filter(|_| core.sleeps == sleeps);
             core.ticked = Some(Instant::now());
             for slot in &mut core.devices {
@@ -937,10 +940,18 @@ impl Hub {
         });
     }
 
+    /// The only way to the core, for whoever reads and for every event. It looks at the clocks first, not only
+    /// on a tick: the first thing after a sleep can be a driver that asks whether its order still counts, or a
+    /// front end that asks whether the door is locked. After a hang, a read can also be what lets auto-lock give
+    /// its order, as the tick at that moment would.
     fn core(&self) -> MutexGuard<'_, Core> {
         // Only a panic poisons it, and then the state is still what the last report said.
         let core = self.inner.core.lock();
-        core.unwrap_or_else(PoisonError::into_inner)
+        let mut core = core.unwrap_or_else(PoisonError::into_inner);
+        let now = self.inner.start.elapsed();
+        core.look_at_clocks(self.inner.start, now);
+        self.tell(&mut core, now);
+        core
     }
 
     /// Changes something and tells the front ends what is different. The time is read with the
@@ -948,20 +959,20 @@ impl Hub {
     fn with<T>(&self, change: impl FnOnce(&mut Core, Duration) -> T) -> T {
         let mut core = self.core();
         let now = self.inner.start.elapsed();
-        // Before every event, not only on a tick: the first thing after a sleep can be a driver
-        // that asks whether its order still counts.
-        core.forget_after_sleep(self.inner.start, now);
-        if core.ticked.is_some_and(|at| at.elapsed() > HUNG) {
-            core.woke = Some(Instant::now());
-        }
         let result = change(&mut core, now);
+        self.tell(&mut core, now);
+        result
+    }
+
+    /// Tells the front ends what is different now.
+    fn tell(&self, core: &mut Core, now: Duration) {
         let Core {
             devices,
             warnings,
             timed,
             heats_again,
             ..
-        } = &mut *core;
+        } = core;
         for slot in devices {
             let device = slot.device(now);
             slot.warn(now, &device, warnings);
@@ -984,11 +995,21 @@ impl Hub {
                 slot.told = device;
             }
         }
-        result
     }
 }
 
 impl Core {
+    fn look_at_clocks(&mut self, start: Instant, now: Duration) {
+        self.forget_after_sleep(start, now);
+        if self.ticked.is_some_and(|at| at.elapsed() > HUNG) {
+            self.woke = Some(Instant::now());
+            // A keeper only knows how old a report is when it hears that time has passed.
+            for slot in &mut self.devices {
+                slot.lock_event(now, Event::Tick, None);
+            }
+        }
+    }
+
     /// The steady clock stops while the computer sleeps, so old reports look new. The wall clock
     /// doesn't stop. Setting it by more than [`SLEPT`] looks the same, forward or back. Then a door
     /// that was known to be open is unknown until its next report, and a person's order to lock
@@ -2022,6 +2043,87 @@ mod tests {
         }
     }
 
+    /// Whichever way somebody asks first, before any tick or report.
+    #[tokio::test(start_paused = true)]
+    async fn who_asks_first_after_a_sleep_or_a_hang_hears_nothing_too_old() {
+        const HOUSE: &str = r#"
+            listen = "127.0.0.1:0"
+            devices = [
+                { name = "sea-door", kind = "door", silent_after_minutes = 5 },
+                { name = "sea-bolt", kind = "lock", door = "sea-door", silent_after_minutes = 5, pretend = true },
+                { name = "sea-garage", kind = "garage", silent_after_minutes = 5, pretend = true },
+                { name = "sea-alarm", kind = "alarm", silent_after_minutes = 5, pretend = true },
+            ]
+            callers = [{ name = "captain", devices = "all", may = ["read", "see_lock", "see_garage", "see_alarm"] }]
+        "#;
+        let ways: [fn(&Front) -> Vec<Device>; 5] = [
+            Front::devices,
+            |front| vec![front.device("sea-bolt").unwrap()],
+            |front| vec![front.device("sea-garage").unwrap()],
+            |front| front.stream().unwrap().first,
+            |front| front.changes().first.into(),
+        ];
+        for (way, ask) in ways.into_iter().enumerate() {
+            for what in ["slept", "set back", "hung"] {
+                let (hub, drivers) = Hub::new(Settings::parse(HOUSE).unwrap());
+                let front = hub.front("captain").unwrap();
+                hub.tick(NOON);
+                for (driver, state) in drivers.iter().zip([
+                    State::Door(Door::Closed),
+                    State::Lock(Bolt::Locked),
+                    State::Garage(rules::Garage::Closed),
+                    State::Alarm(rules::Alarm::Off),
+                ]) {
+                    driver.link.report(state);
+                }
+                assert!(ask(&front).iter().all(|it| !it.state.is_unknown()));
+                match what {
+                    "slept" => hub.core().last.1 -= Duration::from_secs(3600),
+                    "set back" => hub.core().last.1 += Duration::from_secs(3600),
+                    // Only what is too old by now is unknown then.
+                    _ => advance(Duration::from_secs(5 * 60 + 1)).await,
+                }
+                for device in ask(&front) {
+                    assert!(device.state.is_unknown(), "{what} {way} {device:?}");
+                }
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unlock_that_nobody_confirms_ends_an_older_locked() {
+        let mut house = House::new();
+        let front = house.hub.front("captain").unwrap();
+        let is = |bolt| front.device("sea-bolt").unwrap().state == State::Lock(bolt);
+        house.door.report(State::Door(Door::Closed));
+        let earlier = Instant::now();
+        advance(TICK).await;
+        house.bolt.link.report(State::Lock(Bolt::Locked));
+        let asks = house.hub.front("captain").unwrap();
+        let unlock = Command::Turn(Turn::Unlock);
+        let answer = tokio::spawn(async move { asks.send("sea-bolt", unlock).await });
+        tokio::task::yield_now().await;
+        let order = house.order().unwrap();
+        assert!(is(Bolt::Locked), "the bolt never heard of it yet");
+        let mut changes = front.changes();
+        while timeout(TICK, changes.next()).await.is_ok() {}
+
+        // From here on, the bolt may be in, and somebody who listens hears so at once.
+        assert_eq!(order.take(&house.bolt.link), Some(Turn::Unlock));
+        assert!(is(Bolt::Unknown));
+        let heard = timeout(TICK, changes.next()).await.unwrap();
+        assert_eq!(heard.state, State::Lock(Bolt::Unknown));
+        let late = State::Lock(Bolt::Locked);
+        house.bolt.link.report_at(late, Some(earlier + TICK));
+        assert!(is(Bolt::Unknown), "it came late, from before the order");
+        advance(CONFIRM_WITHIN).await;
+        house.hub.tick(NOON);
+        assert_eq!(answer.await.unwrap(), Err(SendError::NotConfirmed));
+        assert!(is(Bolt::Unknown));
+        house.bolt.link.report(State::Lock(Bolt::Locked));
+        assert!(is(Bolt::Locked));
+    }
+
     // Not with a paused clock: the time has to pass between the report and the look at it.
     #[tokio::test]
     async fn the_first_report_after_a_sleep_counts() {
@@ -2415,13 +2517,19 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn an_on_is_skipped_when_the_clock_jumps_over_its_time_or_isnt_right() {
         // The time that belongs to the tick was read right before the clock jumped, or right after.
-        for before in [0, 1] {
+        // Or somebody asked for the devices in between, and so noticed the jump before the tick did.
+        for (before, asks) in [(0, false), (1, false), (1, true)] {
             let mut kettle = Kettle::new().await;
             kettle.hub.core().last.1 -= Duration::from_secs(3600);
+            if asks {
+                assert_eq!(kettle.hub.front("captain").unwrap().devices().len(), 1);
+            }
+            // The old time, from just before the rule's.
+            kettle.second -= 10;
             assert_eq!(kettle.run(before).await, []);
             kettle.plug.link.report(State::Plug(Some(false)));
             kettle.second = 6 * 3600 + 30 * 60 + 5;
-            assert_eq!(kettle.run(900).await, [], "{before}");
+            assert_eq!(kettle.run(900).await, [], "{before} {asks}");
         }
         let mut kettle = Kettle::new().await;
         kettle.hub.tick(None);
