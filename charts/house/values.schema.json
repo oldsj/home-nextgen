@@ -8,6 +8,7 @@
     "image": { "type": "string", "minLength": 1 },
     "imagePullSecrets": { "type": "array", "items": { "type": "object" } },
     "secretName": { "type": "string", "minLength": 1 },
+    "keysSecretName": { "type": "string" },
     "storage": {
       "type": "object",
       "additionalProperties": false,

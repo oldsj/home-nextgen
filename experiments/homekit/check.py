@@ -19,6 +19,12 @@ the pairing it made.
 
 is for measuring: it pairs, connects 8 controllers, each with its own key, and holds them. It creates the files
 `paired` and `held` in FOLDER, waits for `next` and then `done` to appear there, and unpairs.
+
+    ... check.py --port 51826 --code 101-48-005 --pair-into FILE
+    ... check.py --port 51828 --host ::1 --paired FILE
+
+is for a bridge that moves: the first only pairs and keeps the pairing in FILE. The second takes it from there,
+never pairs, and tries the bridge at its new address.
 """
 
 import argparse
@@ -46,7 +52,6 @@ from aiohomekit.model.status_flags import StatusFlags
 from aiohomekit.zeroconf import HomeKitService
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-HOST = "127.0.0.1"
 STEP_SECONDS = 15
 
 
@@ -65,8 +70,8 @@ async def end(pairing: IpPairing):
 
 
 class Check:
-    def __init__(self, port: int, code: str):
-        self.port, self.code = port, code
+    def __init__(self, host: str, port: int, code: str | None):
+        self.host, self.port, self.code = host, port, code
         # No zeroconf instance: the controller can't look for or announce anything.
         self.controller = IpController(CharacteristicCacheMemory(), None)
         self.data: dict | None = None  # the saved pairing
@@ -80,7 +85,7 @@ class Check:
             HomeKitService(
                 name="pretend", id="02:00:00:00:00:01", model="", feature_flags=FeatureFlags(0),
                 status_flags=StatusFlags(1), config_num=1, state_num=1, category=Categories.BRIDGE,
-                protocol_version="1.1", type="_hap._tcp.local.", address=HOST, addresses=[HOST], port=self.port,
+                protocol_version="1.1", type="_hap._tcp.local.", address=self.host, addresses=[self.host], port=self.port,
             ),
         )
 
@@ -254,7 +259,7 @@ class Check:
             "read": lambda plain: plain.get(f"/characteristics?id={aid}.{iid}"),
             "turn the lock": lambda plain: plain.put("/characteristics", turn),
         }.items():
-            plain = HomeKitConnection(None, [HOST], self.port)
+            plain = HomeKitConnection(None, [self.host], self.port)
             try:
                 await plain.ensure_connection()
                 with contextlib.suppress(HomeKitException):  # refused, or the connection was closed
@@ -308,20 +313,35 @@ class Check:
         second_setup_refused, not_verified_refused, remove_pairing,
     )
 
+    # For a bridge that moved.
+    MOVED = (verify, list_accessories, read, write_light, event)
+
+    async def pair_into(self, file: Path):
+        await self.pair()
+        await self.verify()
+        file.write_text(json.dumps(self.data))
+        await end(self.pairing)
+
+    def paired(self, file: Path):
+        """The saved pairing, but at this address. A real controller finds that on the network."""
+        at = {"AccessoryIP": self.host, "AccessoryIPs": [self.host], "AccessoryPort": self.port}
+        self.data = json.loads(file.read_text()) | at
+        self.pairing = self.connection()
+
     async def listening(self) -> bool:
         try:
-            _, writer = await asyncio.open_connection(HOST, self.port)
+            _, writer = await asyncio.open_connection(self.host, self.port)
         except OSError:
-            print(f"FAIL nothing listens on {HOST}:{self.port}")
+            print(f"FAIL nothing listens on {self.host}, port {self.port}")
             return False
         writer.close()
         return True
 
     NEEDED = (pair, verify, list_accessories)
 
-    async def run(self) -> bool:
+    async def run(self, steps=STEPS) -> bool:
         results, stuck = [], False
-        for step in self.STEPS:
+        for step in steps:
             name = step.__name__.replace("_", " ")
             if stuck:
                 results.append({"step": name, "result": "skipped"})
@@ -392,14 +412,24 @@ class Check:
 async def main() -> int:
     args = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     args.add_argument("--port", type=int, required=True)
-    args.add_argument("--code", required=True, help="the pretend setup code, NNN-NN-NNN")
+    args.add_argument("--host", default="127.0.0.1", help="another address of this machine")
+    code = args.add_mutually_exclusive_group(required=True)
+    code.add_argument("--code", help="the pretend setup code, NNN-NN-NNN")
+    code.add_argument("--paired", type=Path, metavar="FILE", help="a pairing from --pair-into, instead of pairing")
+    args.add_argument("--pair-into", type=Path, metavar="FILE", help="only pair, and keep the pairing in FILE")
     args.add_argument("--hold", type=int, metavar="N", help="hold N controllers instead of checking")
     args.add_argument("--marks", type=Path, help="with --hold: the folder for the marker files")
     given = args.parse_args()
     logging.disable(logging.CRITICAL)  # the library logs request bodies
-    check = Check(given.port, given.code)
+    check = Check(given.host, given.port, given.code)
     if not await check.listening():
         return 1
+    if given.paired:
+        check.paired(given.paired)
+        return 0 if await check.run(check.MOVED) else 1
+    if given.pair_into:
+        await check.pair_into(given.pair_into)
+        return 0
     if given.hold:
         return 0 if await check.hold(given.hold, given.marks) else 1
     return 0 if await check.run() else 1

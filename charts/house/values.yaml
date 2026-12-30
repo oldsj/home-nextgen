@@ -8,6 +8,10 @@ imagePullSecrets: []
 # or a password that the settings name is another key of it.
 secretName: ""
 
+# A second one, only with keys and passwords, so that the settings can live elsewhere. Its files stand beside
+# the others. A name that is in both stops the start, and so does `house.toml` in this one.
+keysSecretName: ""
+
 # The volume for the pairing with Apple Home. It stays when the release is deleted.
 storage:
   existingClaim: "" # yours, instead of a new one

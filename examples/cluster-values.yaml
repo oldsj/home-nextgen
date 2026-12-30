@@ -1,6 +1,7 @@
 # Tide Cottage in a cluster, for charts/house. Like everything here, it is made up.
 image: registry.example/house@sha256:0000000000000000000000000000000000000000000000000000000000000000
-secretName: tide-cottage
+secretName: tide-cottage # house.toml
+keysSecretName: tide-cottage-keys # gull-bond-token and the others
 podAnnotations:
   k8s.v1.cni.cncf.io/networks: '[{"name": "cottage", "interface": "net1", "ips": ["192.0.2.7/24"]}]'
 networkPolicy:
