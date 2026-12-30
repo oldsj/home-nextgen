@@ -1,0 +1,915 @@
+//! Unlocking with a parent's PIN, from the ticket to the order.
+//!
+//! When a PIN may be looked at, and when it unlocks, is decided in the crate `pin`, and proved there. This does
+//! the rest, and the proof relies on it: a ticket is a number that nobody can guess, the count is on the disk
+//! before anybody looks, and every look ends, also when whoever asked is gone.
+//!
+//! The house is never locked while somebody reads the file or looks at a PIN.
+
+use std::fmt;
+use std::sync::Arc;
+use std::time::Duration;
+
+use rules::pins::{Answer, Guard, Looking, Saved, TICKET_LASTS};
+use rules::{Command, Denied, Turn};
+use tokio::sync::oneshot;
+use tokio::task::spawn_blocking;
+use tokio::time::timeout;
+
+use super::{Core, Front, Hub, LEAVE_WITHIN, Person, SendError};
+use crate::pins::{Pin, PinFile};
+use crate::settings::PinFiles;
+use crate::{log, record};
+
+/// How often the time that has passed is saved during a pause. After a restart, up to this much of it begins
+/// again. And how often the file is tried again when it wasn't right.
+const EVERY: Duration = Duration::from_secs(60);
+
+/// For one PIN, from this caller and for this lock.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Ticket(u128);
+
+impl Ticket {
+    pub const LASTS: Duration = TICKET_LASTS;
+
+    fn new() -> Result<Self, String> {
+        let mut number = [0; 16];
+        getrandom::fill(&mut number).map_err(|error| error.to_string())?;
+        Ok(Self(u128::from_ne_bytes(number)))
+    }
+
+    /// Reads what [`Display`](fmt::Display) writes.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        let is_hex = text.len() == 32 && text.bytes().all(|digit| digit.is_ascii_hexdigit());
+        let number = is_hex.then(|| u128::from_str_radix(text, 16));
+        number?.ok().map(Self)
+    }
+}
+
+impl fmt::Display for Ticket {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:032x}", self.0)
+    }
+}
+
+/// Why nobody unlocked with this PIN, or there is no ticket for one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PinError {
+    /// It has nothing to do with the PIN, and nobody looked at it.
+    Send(SendError),
+    /// After as many more wrong ones there is a pause. With 0 it has begun.
+    Wrong { tries_left: u32 },
+    /// Nobody looks at a PIN for this long.
+    Paused { left: Duration },
+    /// Somebody else's PIN is being looked at right now. The ticket is still good.
+    Busy,
+    /// The ticket isn't good, or not any more.
+    NoTicket,
+    /// Nobody can unlock with a PIN now. The log says why.
+    Off,
+}
+
+impl From<SendError> for PinError {
+    fn from(error: SendError) -> Self {
+        Self::Send(error)
+    }
+}
+
+impl From<Denied> for PinError {
+    fn from(denied: Denied) -> Self {
+        Self::Send(denied.into())
+    }
+}
+
+/// The PIN was right.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RightPin {
+    /// How many weren't since the last right one, from all screens together.
+    pub wrong_tries: u32,
+    /// Whether the lock did it.
+    pub done: Result<(), SendError>,
+}
+
+/// What the house knows about PINs. There is one for the whole house.
+pub(super) struct Pins {
+    file: Arc<PinFile>,
+    /// `None` until the file could be read for the first time. From then on, what is in here counts, and not
+    /// what the file says.
+    guard: Option<Guard>,
+    /// When the file was tried last, as long as there is no guard.
+    tried: Option<Duration>,
+    /// When it was saved last because of a pause that still goes on.
+    saved: Option<Duration>,
+}
+
+/// What has to be done with the file now.
+pub(super) enum Due {
+    /// Read it, so that there is a guard, and with it a pause from before the start goes on.
+    Open {
+        first: bool,
+    },
+    Save,
+}
+
+impl Pins {
+    pub fn new(files: PinFiles) -> Self {
+        Self {
+            file: Arc::new(PinFile::new(files)),
+            guard: None,
+            tried: None,
+            saved: None,
+        }
+    }
+
+    pub fn forget(&mut self, now: Duration) {
+        if let Some(guard) = &mut self.guard {
+            guard.forget(now);
+        }
+    }
+
+    /// Lets time pass.
+    pub fn tick(&mut self, now: Duration) -> Option<Due> {
+        let is_due = |last: Duration| now.saturating_sub(last) >= EVERY;
+        let Some(guard) = &mut self.guard else {
+            if !self.tried.is_none_or(is_due) {
+                return None;
+            }
+            let first = self.tried.replace(now).is_none();
+            return Some(Due::Open { first });
+        };
+        guard.tick(now);
+        let is_paused = guard.pause_left().is_some();
+        let save = match self.saved {
+            // The last time, when it is over.
+            Some(at) => !is_paused || is_due(at),
+            None => is_paused,
+        };
+        if save {
+            self.saved = is_paused.then_some(now);
+        }
+        save.then_some(Due::Save)
+    }
+}
+
+/// Every reason goes to the log, and none to whoever asked.
+fn off(why: &str) -> PinError {
+    log(format_args!("pins: nobody can unlock with a PIN: {why}"));
+    PinError::Off
+}
+
+/// Does something that takes a while, on a thread of its own.
+async fn away<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    let done = spawn_blocking(work).await;
+    done.unwrap_or_else(|_| Err("a part of the service broke".into()))
+}
+
+/// A PIN that somebody is looking at. However that ends, the guard hears of it, and there is one line about it in
+/// the log. Never drop it while the house is locked.
+struct Look {
+    front: Front,
+    lock: Arc<str>,
+    /// `None` once the guard has heard.
+    looking: Option<Looking>,
+}
+
+impl Drop for Look {
+    fn drop(&mut self) {
+        if let Some(looking) = self.looking.take() {
+            self.front.hub.with(|core, now| {
+                if let Some(guard) = core.guard() {
+                    guard.looked(now, looking, false);
+                    self.is_wrong(
+                        guard,
+                        " (counted as wrong, because the look at it never ended)",
+                    );
+                }
+            });
+        }
+    }
+}
+
+impl Look {
+    /// `why`: when nobody has looked at it to the end.
+    fn is_wrong(&self, guard: &Guard, why: &str) {
+        let (who, lock) = (self.front.caller.name(), &self.lock);
+        record(format_args!("{who}: wrong PIN for {lock}{why}"));
+        if let Some(left) = guard.pause_left() {
+            record(format_args!(
+                "pins: nobody looks at a PIN for {} minutes, because too many were wrong",
+                minutes(left)
+            ));
+        }
+    }
+}
+
+impl Core {
+    fn guard(&mut self) -> Option<&mut Guard> {
+        self.pins.as_mut()?.guard.as_mut()
+    }
+}
+
+impl Hub {
+    /// Reads the file. The first time, the guard goes on from what is in it.
+    async fn open_pins(&self) -> Result<(), String> {
+        let file = self
+            .pin_file()
+            .ok_or("there is no [pins] in the settings")?;
+        let book = away(move || file.open()).await?;
+        let callers = self.inner.callers.iter().map(|(known, _)| &*known.caller);
+        self.with(|core, now| {
+            let locks = core.devices.iter().filter(|slot| slot.is_lock());
+            let locks = locks.map(|slot| Arc::clone(&slot.name)).collect();
+            if let Some(pins) = &mut core.pins
+                && pins.guard.is_none()
+            {
+                pins.guard = Some(Guard::start(callers, locks, book.saved(), now));
+            }
+        });
+        Ok(())
+    }
+
+    fn pin_file(&self) -> Option<Arc<PinFile>> {
+        let core = self.core();
+        core.pins.as_ref().map(|pins| Arc::clone(&pins.file))
+    }
+
+    fn tries(&self) -> Option<Saved> {
+        self.core().guard().map(|guard| guard.to_save())
+    }
+
+    /// Nobody waits for it.
+    pub(super) fn keep_pins(&self, due: Due) {
+        let hub = self.clone();
+        tokio::spawn(async move {
+            let (done, tell) = match due {
+                // The house runs without it. The log says so once, and then whenever somebody wants to unlock.
+                Due::Open { first } => (hub.open_pins().await, first),
+                Due::Save => (hub.save_tries().await, true),
+            };
+            if let (Err(why), true) = (done, tell) {
+                off(&why);
+            }
+        });
+    }
+
+    /// When it doesn't work, the file says more than there was, and that is safe.
+    async fn save_tries(&self) -> Result<(), String> {
+        let file = self
+            .pin_file()
+            .ok_or("there is no [pins] in the settings")?;
+        let hub = self.clone();
+        away(move || file.save(|| hub.tries())).await
+    }
+}
+
+impl Front {
+    /// A ticket for one PIN for this lock.
+    ///
+    /// # Errors
+    /// When the caller may not unlock with a PIN, or nobody can now.
+    pub async fn ticket(&self, name: &str) -> Result<Ticket, PinError> {
+        // First of all: whoever may not know about this lock learns nothing, not even that there are PINs.
+        self.may_try(&mut self.hub.core(), name)?;
+        self.hub.open_pins().await.map_err(|why| off(&why))?;
+        // Nobody gets a ticket in a pause, so nothing has to be written for one. Whoever holds a screen could ask
+        // for as many as they like.
+        self.hub.with(|core, now| {
+            let guard = core.guard().ok_or(PinError::Off)?;
+            guard.tick(now);
+            guard
+                .pause_left()
+                .map_or(Ok(()), |left| Err(PinError::Paused { left }))
+        })?;
+        // On a full disk the file can be read, and every PIN would count as wrong, because its try can't be saved.
+        self.hub.save_tries().await.map_err(|why| off(&why))?;
+        let ticket = Ticket::new().map_err(|why| off(&why))?;
+        self.hub.with(|core, now| {
+            let guard = core.guard().ok_or(PinError::Off)?;
+            match guard.ask(now, &self.caller, name, ticket.0)? {
+                Answer::Good => Ok(ticket),
+                other => Err(refused(&other)),
+            }
+        })
+    }
+
+    /// Looks at a PIN, and unlocks when it is a parent's. Then it waits for the lock, as [`Front::send`] does.
+    ///
+    /// Whoever drops the future before anybody has looked has made a wrong try. The order counts from when the PIN
+    /// comes in: a newer one from somebody else wins, and that can be a lock.
+    ///
+    /// # Errors
+    /// When the PIN isn't right, or nobody looked at it.
+    pub async fn unlock_with_pin(
+        &self,
+        name: &str,
+        ticket: Ticket,
+        pin: Pin,
+    ) -> Result<RightPin, PinError> {
+        let who = self.caller.name();
+        let (file, looking, came) = self.hub.with(|core, now| {
+            self.may_try(core, name)?;
+            // Before it counts as a try.
+            if core.wakes_up() {
+                return Err(SendError::AskAgain.into());
+            }
+            let pins = core.pins.as_mut().ok_or(PinError::Off)?;
+            // Without a guard, nobody has had a ticket.
+            let guard = pins.guard.as_mut().ok_or(PinError::NoTicket)?;
+            match guard.try_pin(now, &self.caller, name, ticket.0)? {
+                Answer::Look(looking) => {
+                    let file = Arc::clone(&pins.file);
+                    Ok((file, looking, core.comes(now, name)))
+                }
+                other => Err(refused(&other)),
+            }
+        })?;
+        let mut look = Look {
+            front: self.clone(),
+            lock: name.into(),
+            looking: Some(looking),
+        };
+        let counted = self.hub.clone();
+        let looked = away(move || file.look(&pin, || counted.tries()));
+        // After that, it wouldn't unlock any more.
+        let looked = timeout(LEAVE_WITHIN, looked).await;
+        let looked = looked.unwrap_or_else(|_| Err("it took too long to look".into()));
+        let looked = looked.map_err(|why| off(&why))?;
+        let parent = looked.parent.as_deref();
+
+        let (answer, answered) = oneshot::channel();
+        let unlocks = self.hub.with(|core, now| {
+            let looking = look.looking.take().ok_or(PinError::NoTicket)?;
+            let guard = core.guard().ok_or(PinError::Off)?;
+            let said = guard.looked(now, looking, parent.is_some());
+            match said {
+                Answer::Unlock { lock, order, wrong } => {
+                    let parent = parent.unwrap_or_default();
+                    record(format_args!(
+                        "{who}: unlock {lock}, with the PIN of {parent}, after {wrong} wrong ones since \
+                         the last right one"
+                    ));
+                    core.turn(now, &lock, order, Person { came, answer });
+                    Ok(wrong)
+                }
+                Answer::Wrong { tries_left } => {
+                    look.is_wrong(guard, "");
+                    Err(PinError::Wrong { tries_left })
+                }
+                other => {
+                    look.is_wrong(guard, " (counted as wrong, because the look at it took too long)");
+                    Err(refused(&other))
+                }
+            }
+        });
+        // Until here, nobody could take that PIN away and hear that it is done.
+        drop(looked);
+        let wrong_tries = unlocks?;
+        // From now on the count begins again.
+        self.hub.keep_pins(Due::Save);
+        Ok(RightPin {
+            wrong_tries,
+            done: answered.await.unwrap_or(Err(SendError::NotConfirmed)),
+        })
+    }
+
+    /// Whether this caller needs a PIN to unlock this device.
+    fn may_try(&self, core: &mut Core, name: &str) -> Result<(), SendError> {
+        let slot = self.slot(core, name)?;
+        let unlock = Command::Turn(Turn::Unlock);
+        match self.caller.allow(slot.told.kind(), unlock) {
+            Err(Denied::NeedsPin) => Ok(()),
+            Ok(_) => Err(SendError::WrongKind),
+            Err(denied) => Err(denied.into()),
+        }
+    }
+}
+
+const fn refused(answer: &Answer) -> PinError {
+    match answer {
+        Answer::Paused { left } => PinError::Paused { left: *left },
+        Answer::Busy => PinError::Busy,
+        _ => PinError::NoTicket,
+    }
+}
+
+const fn minutes(time: Duration) -> u64 {
+    time.as_secs().div_ceil(60)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use rules::timed::LocalTime;
+    use rules::{Bolt, Door, State};
+    use tokio::task::JoinHandle;
+    use tokio::time::advance;
+
+    use super::super::{BoltJob, Driver, HUNG, Job, TICK, WAKES_UP};
+    use super::*;
+    use crate::keys::KeyHash;
+    use crate::pins::tests::Folder;
+    use crate::{Settings, pins};
+
+    const RIGHT: &str = "407162";
+    const WRONG: &str = "407163";
+    const NOON: LocalTime = LocalTime {
+        day: 1,
+        second: 12 * 3600,
+    };
+    /// Of the pretend time, so nobody waits for it.
+    const TOO_LONG: Duration = Duration::from_secs(60);
+    const NOTHING_THERE: PinError = PinError::Send(SendError::NoSuchDevice);
+
+    /// The test plays the lock.
+    struct House {
+        hub: Hub,
+        _door: Driver,
+        bolt: Driver,
+    }
+
+    impl House {
+        fn new(folder: &Folder) -> Self {
+            let (hub, drivers) = Hub::new(settings(folder));
+            let [door, bolt] = drivers.try_into().ok().unwrap();
+            door.link.report(State::Door(Door::Closed));
+            bolt.link.report(State::Lock(Bolt::Locked));
+            let _door = door;
+            Self { hub, _door, bolt }
+        }
+
+        /// One where Ezra has a PIN.
+        fn with_pin(folder: &Folder) -> Self {
+            pins::set_with(&settings(folder), "ezra", RIGHT, 8, 1).unwrap();
+            Self::new(folder)
+        }
+
+        fn front(&self, name: &str) -> Front {
+            self.hub.front(name).unwrap()
+        }
+
+        async fn ticket(&self, name: &str) -> Ticket {
+            self.front(name).ticket("sea-bolt").await.unwrap()
+        }
+
+        /// A try that waits by itself.
+        fn enter(&self, name: &str, ticket: Ticket, pin: &str) -> Try {
+            let (front, pin) = (self.front(name), Pin::parse(pin).unwrap());
+            tokio::spawn(async move {
+                let entered = front.unlock_with_pin("sea-bolt", ticket, pin);
+                timeout(TOO_LONG, entered).await.unwrap()
+            })
+        }
+
+        async fn wrong(&self, name: &str) -> PinError {
+            let ticket = self.ticket(name).await;
+            self.enter(name, ticket, WRONG).await.unwrap().unwrap_err()
+        }
+
+        fn turned(&mut self) -> Option<Turn> {
+            match self.bolt.jobs.try_recv() {
+                Ok(Job::Bolt(job)) => job.take(&self.bolt.link),
+                _ => None,
+            }
+        }
+
+        async fn order(&mut self) -> BoltJob {
+            match timeout(TOO_LONG, self.bolt.jobs.recv()).await {
+                Ok(Some(Job::Bolt(job))) => job,
+                _ => panic!("no order"),
+            }
+        }
+
+        /// Waits for an order, and does it.
+        async fn unlocks(&mut self) {
+            let job = self.order().await;
+            assert_eq!(job.take(&self.bolt.link), Some(Turn::Unlock));
+            self.moves(Bolt::Unlocked).await;
+        }
+
+        async fn moves(&self, to: Bolt) {
+            advance(Duration::from_millis(500)).await;
+            self.bolt.link.report(State::Lock(to));
+        }
+
+        async fn seconds(&self, seconds: u32) {
+            for _ in 0..seconds {
+                advance(TICK).await;
+                self.hub.tick(NOON);
+            }
+        }
+
+        fn wrong_so_far(&self) -> u32 {
+            self.hub.tries().unwrap().wrong
+        }
+    }
+
+    type Try = JoinHandle<Result<RightPin, PinError>>;
+
+    fn settings(folder: &Folder) -> Settings {
+        let key = |name| KeyHash::of(name).to_hex();
+        let text = format!(
+            r#"
+            listen = "127.0.0.1:0"
+            devices = [
+                {{ name = "sea-door", kind = "door", silent_after_minutes = 100 }},
+                {{ name = "sea-bolt", kind = "lock", door = "sea-door", silent_after_minutes = 100, pretend = true }},
+            ]
+            callers = [
+                {{ name = "wall", key_hash = "{}", devices = "all", may = ["read", "lock", "unlock_with_pin"] }},
+                {{ name = "phone", key_hash = "{}", devices = ["sea-bolt"], may = ["lock", "unlock_with_pin"] }},
+                {{ name = "den", key_hash = "{}", devices = ["sea-door"], may = ["read", "lock", "unlock_with_pin"] }},
+                {{ name = "captain", devices = "all", may = ["read", "lock", "unlock"] }},
+                {{ name = "button", devices = "all", may = ["read", "lock"] }},
+                {{ name = "watch", devices = "all", may = ["read", "see_lock"] }},
+                {{ name = "guest", devices = "all", may = ["read", "control"] }},
+            ]
+            auto_lock = [{{ lock = "sea-bolt", delay_minutes = 10 }}]
+            [pins]
+            file = {:?}
+            secret_file = {:?}
+            "#,
+            key("wall"),
+            key("phone"),
+            key("den"),
+            folder.pins(),
+            folder.secret(),
+        );
+        Settings::parse(&text).unwrap()
+    }
+
+    /// Waits until this is in the file.
+    async fn is_saved(folder: &Folder, what: impl Fn(Saved) -> bool) {
+        let wait = async {
+            while !what(pins::tests::saved(folder)) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        timeout(TOO_LONG, wait).await.unwrap();
+    }
+
+    /// Lets everything that waits have its turn, without the time going on.
+    async fn all_turns() {
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_right_pin_unlocks_and_says_how_many_were_wrong() {
+        let folder = Folder::new("right");
+        let mut house = House::with_pin(&folder);
+        for (name, left) in [("wall", 4), ("phone", 3)] {
+            let wrong = PinError::Wrong { tries_left: left };
+            assert_eq!(house.wrong(name).await, wrong);
+        }
+        assert_eq!(house.turned(), None);
+        // The count outlives a restart.
+        drop(house);
+        let mut house = House::new(&folder);
+        let ticket = house.ticket("wall").await;
+        let entered = house.enter("wall", ticket, RIGHT);
+        house.unlocks().await;
+        let right = RightPin {
+            wrong_tries: 2,
+            done: Ok(()),
+        };
+        assert_eq!(entered.await.unwrap(), Ok(right));
+        // Once for each ticket.
+        let again = house.enter("wall", ticket, RIGHT).await.unwrap();
+        assert_eq!(again, Err(PinError::NoTicket));
+        assert_eq!(house.turned(), None);
+        assert_eq!(house.wrong_so_far(), 0);
+        is_saved(&folder, |saved| saved.wrong == 0).await;
+    }
+
+    /// Whoever may not know about the lock hears what they hear about nothing, and nothing is counted.
+    #[tokio::test(start_paused = true)]
+    async fn who_may_not_gets_no_ticket_and_no_try() {
+        let folder = Folder::new("rights");
+        let mut house = House::with_pin(&folder);
+        let good = house.ticket("wall").await;
+        let forbidden = PinError::Send(SendError::Forbidden);
+        let needs_none = PinError::Send(SendError::WrongKind);
+        for (name, device, why) in [
+            ("guest", "sea-bolt", NOTHING_THERE),
+            ("guest", "no-such-bolt", NOTHING_THERE),
+            // It may unlock with a PIN, but this lock isn't on its list.
+            ("den", "sea-bolt", NOTHING_THERE),
+            ("den", "no-such-bolt", NOTHING_THERE),
+            ("wall", "no-such-bolt", NOTHING_THERE),
+            ("wall", "sea-door", needs_none),
+            ("button", "sea-bolt", forbidden),
+            ("watch", "sea-bolt", forbidden),
+            ("captain", "sea-bolt", needs_none),
+        ] {
+            let front = house.front(name);
+            assert_eq!(front.ticket(device).await.err(), Some(why), "{name}");
+            let pin = Pin::parse(RIGHT).unwrap();
+            let entered = front.unlock_with_pin(device, good, pin).await;
+            assert_eq!(entered, Err(why), "{name}");
+        }
+        // Without a PIN, the right to use one is worth nothing.
+        let unlock = Command::Turn(Turn::Unlock);
+        let without = house.front("wall").send("sea-bolt", unlock).await;
+        assert_eq!(without, Err(SendError::NeedsPin));
+        // Somebody else's ticket.
+        let stolen = house.enter("phone", good, RIGHT).await.unwrap();
+        assert_eq!(stolen, Err(PinError::NoTicket));
+        assert_eq!((house.wrong_so_far(), house.turned()), (0, None));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn after_five_wrong_ones_nobody_looks_not_even_after_a_restart() {
+        let folder = Folder::new("pause");
+        let mut house = House::with_pin(&folder);
+        let early = house.ticket("phone").await;
+        for left in [4, 3, 2, 1, 0] {
+            let wrong = PinError::Wrong { tries_left: left };
+            assert_eq!(house.wrong("wall").await, wrong);
+        }
+        let minutes = |minutes: u64| PinError::Paused {
+            left: Duration::from_secs(minutes * 60),
+        };
+        let entered = house.enter("phone", early, RIGHT).await.unwrap();
+        assert_eq!(entered, Err(minutes(15)));
+        // And no ticket. The house can say so without writing anything.
+        folder.close(true);
+        let ticket = house.front("wall").ticket("sea-bolt").await;
+        assert_eq!(ticket.err(), Some(minutes(15)));
+        folder.close(false);
+        house.seconds(10 * 60).await;
+        is_saved(&folder, |saved| saved.waited >= Duration::from_secs(9 * 60)).await;
+        assert_eq!((house.wrong_so_far(), house.turned()), (5, None));
+
+        drop(house);
+        let mut house = House::new(&folder);
+        let Err(PinError::Paused { left }) = house.front("wall").ticket("sea-bolt").await else {
+            panic!("a ticket in a pause");
+        };
+        let left = left.as_secs();
+        assert!((5 * 60 - 1..=6 * 60).contains(&left), "{left}");
+        house.seconds(6 * 60).await;
+        let ticket = house.ticket("wall").await;
+        let entered = house.enter("wall", ticket, RIGHT);
+        house.unlocks().await;
+        assert_eq!(entered.await.unwrap().unwrap().wrong_tries, 5);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn without_a_file_that_is_right_nobody_unlocks_with_a_pin() {
+        type Break = fn(&Folder);
+        let breaks: [(&str, Break); 7] = [
+            ("missing", |it| fs::remove_file(it.pins()).unwrap()),
+            ("changed", |it| {
+                let all = fs::read_to_string(it.pins()).unwrap();
+                fs::write(it.pins(), all.replace("ezra", "noor")).unwrap();
+            }),
+            ("open", |it| it.allow(0o640)),
+            ("nobody", |it| {
+                pins::forget(&settings(it), "ezra").unwrap();
+            }),
+            ("no-secret", |it| fs::remove_file(it.secret()).unwrap()),
+            ("other-secret", |it| it.new_secret()),
+            // It can be read, and not written: a new one can't be put beside it.
+            ("full", |it| it.close(true)),
+        ];
+        for (name, damage) in breaks {
+            let folder = Folder::new(name);
+            let mut house = House::with_pin(&folder);
+            let ticket = house.ticket("wall").await;
+            damage(&folder);
+            let entered = house.enter("wall", ticket, RIGHT).await.unwrap();
+            assert_eq!(entered, Err(PinError::Off), "{name}");
+            assert_eq!((house.wrong_so_far(), house.turned()), (1, None), "{name}");
+            let next = house.front("wall").ticket("sea-bolt").await;
+            assert_eq!(next.err(), Some(PinError::Off), "{name}");
+        }
+    }
+
+    /// With the wrong one, every right PIN would look wrong.
+    #[tokio::test(start_paused = true)]
+    async fn another_secret_costs_no_tries_and_the_old_one_works_again() {
+        let folder = Folder::new("secret");
+        let mut house = House::with_pin(&folder);
+        let old = fs::read(folder.secret()).unwrap();
+        folder.new_secret();
+        for _ in 0..6 {
+            let ticket = house.front("wall").ticket("sea-bolt").await;
+            assert_eq!(ticket.err(), Some(PinError::Off));
+        }
+        fs::write(folder.secret(), old).unwrap();
+        let ticket = house.ticket("wall").await;
+        let entered = house.enter("wall", ticket, RIGHT);
+        house.unlocks().await;
+        assert_eq!(entered.await.unwrap().unwrap().wrong_tries, 0);
+    }
+
+    /// The file can still be read, but nobody can save a try.
+    #[tokio::test(start_paused = true)]
+    async fn a_full_disk_costs_no_tries() {
+        let folder = Folder::new("full-disk");
+        let mut house = House::with_pin(&folder);
+        house.ticket("wall").await;
+        folder.close(true);
+        for _ in 0..6 {
+            let ticket = house.front("wall").ticket("sea-bolt").await;
+            assert_eq!(ticket.err(), Some(PinError::Off));
+        }
+        folder.close(false);
+        let ticket = house.ticket("wall").await;
+        let entered = house.enter("wall", ticket, RIGHT);
+        house.unlocks().await;
+        assert_eq!(entered.await.unwrap().unwrap().wrong_tries, 0);
+    }
+
+    /// Whoever locked has heard that it is locked.
+    #[tokio::test(start_paused = true)]
+    async fn a_newer_lock_beats_an_older_pin() {
+        let folder = Folder::new("newer");
+        let mut house = House::with_pin(&folder);
+        house.wrong("wall").await;
+        house.moves(Bolt::Unlocked).await;
+        let ticket = house.ticket("wall").await;
+        let busy = pins::tests::hold(&folder);
+        let entered = house.enter("wall", ticket, RIGHT);
+        all_turns().await;
+        let button = house.front("button");
+        let lock = Command::Turn(Turn::Lock);
+        let locked = tokio::spawn(async move { button.send("sea-bolt", lock).await });
+        assert_eq!(house.order().await.take(&house.bolt.link), Some(Turn::Lock));
+        house.moves(Bolt::Locked).await;
+        assert_eq!(locked.await.unwrap(), Ok(()));
+        drop(busy);
+        let right = RightPin {
+            wrong_tries: 1,
+            done: Err(SendError::Replaced),
+        };
+        assert_eq!(entered.await.unwrap(), Ok(right));
+        assert_eq!((house.wrong_so_far(), house.turned()), (0, None));
+        // The next one is the newest again.
+        let ticket = house.ticket("wall").await;
+        let entered = house.enter("wall", ticket, RIGHT);
+        house.unlocks().await;
+        assert_eq!(entered.await.unwrap().unwrap().done, Ok(()));
+    }
+
+    /// Somebody stands at the door and has just typed a PIN. If looking at it took no time, it would have
+    /// stopped auto-lock.
+    #[tokio::test(start_paused = true)]
+    async fn auto_lock_does_not_beat_a_pin() {
+        let folder = Folder::new("auto");
+        let mut house = House::with_pin(&folder);
+        house.moves(Bolt::Unlocked).await;
+        house.seconds(10 * 60 - 1).await;
+        let ticket = house.ticket("wall").await;
+        let busy = pins::tests::hold(&folder);
+        let entered = house.enter("wall", ticket, RIGHT);
+        all_turns().await;
+        house.seconds(2).await;
+        assert_eq!(house.turned(), Some(Turn::Lock));
+        house.moves(Bolt::Locked).await;
+        drop(busy);
+        house.unlocks().await;
+        assert_eq!(entered.await.unwrap().unwrap().done, Ok(()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn after_a_restart_a_pause_goes_on_by_itself() {
+        let folder = Folder::new("goes-on");
+        let house = House::with_pin(&folder);
+        for _ in 0..5 {
+            house.wrong("wall").await;
+        }
+        drop(house);
+        let house = House::new(&folder);
+        house.hub.tick(NOON);
+        let counts = async {
+            while house.hub.tries().is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        timeout(TOO_LONG, counts).await.unwrap();
+        house.seconds(15 * 60).await;
+        house.ticket("wall").await;
+    }
+
+    /// The 4 seconds begin when the PIN comes in, and not when somebody has looked at it.
+    #[tokio::test(start_paused = true)]
+    async fn an_unlock_is_as_old_as_its_pin() {
+        let folder = Folder::new("late");
+        let mut house = House::with_pin(&folder);
+        for (looks, waits, unlocks) in [(3, 0, true), (3, 1, false), (4, 0, false)] {
+            let ticket = house.ticket("wall").await;
+            // Nobody can look at a PIN for as long as somebody else writes the file.
+            let busy = pins::tests::hold(&folder);
+            let entered = house.enter("wall", ticket, RIGHT);
+            all_turns().await;
+            house.seconds(looks).await;
+            drop(busy);
+            if looks == 4 {
+                assert_eq!(entered.await.unwrap(), Err(PinError::Off));
+                assert_eq!(house.turned(), None);
+                continue;
+            }
+            let job = house.order().await;
+            house.seconds(waits).await;
+            let turned = job.take(&house.bolt.link);
+            assert_eq!(turned, unlocks.then_some(Turn::Unlock));
+            if unlocks {
+                house.moves(Bolt::Unlocked).await;
+                assert_eq!(entered.await.unwrap().unwrap().done, Ok(()));
+                house.moves(Bolt::Locked).await;
+            } else {
+                let done = entered.await.unwrap().unwrap().done;
+                assert_eq!(done, Err(SendError::Offline));
+            }
+        }
+    }
+
+    /// Nobody knows how old it is.
+    #[tokio::test(start_paused = true)]
+    async fn after_standing_still_a_pin_unlocks_nothing_and_does_not_count() {
+        let folder = Folder::new("hung");
+        let mut house = House::with_pin(&folder);
+        house.hub.tick(NOON);
+        let ticket = house.ticket("wall").await;
+        advance(HUNG + TICK).await;
+        let ask_again = SendError::AskAgain;
+        let entered = house.enter("wall", ticket, RIGHT).await.unwrap();
+        assert_eq!(entered, Err(PinError::Send(ask_again)));
+        assert_eq!((house.wrong_so_far(), house.turned()), (0, None));
+
+        // It hangs while somebody looks.
+        house.hub.tick(NOON);
+        advance(WAKES_UP).await;
+        house.hub.tick(NOON);
+        let busy = pins::tests::hold(&folder);
+        let entered = house.enter("wall", ticket, RIGHT);
+        all_turns().await;
+        advance(HUNG + Duration::from_millis(500)).await;
+        drop(busy);
+        assert_eq!(entered.await.unwrap().unwrap().done, Err(ask_again));
+        assert_eq!(house.turned(), None);
+    }
+
+    /// The steady clock stood still, so an old ticket looks new.
+    #[tokio::test(start_paused = true)]
+    async fn after_a_sleep_no_ticket_and_no_look_from_before_is_good() {
+        let folder = Folder::new("slept");
+        let mut house = House::with_pin(&folder);
+        let sleep = |house: &House| house.hub.core().last.1 -= Duration::from_secs(3600);
+        let ticket = house.ticket("wall").await;
+        sleep(&house);
+        house.seconds(3).await;
+        let entered = house.enter("wall", ticket, RIGHT).await.unwrap();
+        assert_eq!(entered, Err(PinError::NoTicket));
+        assert_eq!(house.wrong_so_far(), 0);
+
+        let ticket = house.ticket("wall").await;
+        let busy = pins::tests::hold(&folder);
+        let entered = house.enter("wall", ticket, RIGHT);
+        all_turns().await;
+        sleep(&house);
+        drop(busy);
+        assert_eq!(entered.await.unwrap(), Err(PinError::NoTicket));
+        assert_eq!((house.wrong_so_far(), house.turned()), (1, None));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn who_hangs_up_has_made_a_wrong_try_and_unlocks_nothing() {
+        let folder = Folder::new("gone");
+        let mut house = House::with_pin(&folder);
+        let ticket = house.ticket("wall").await;
+        let other = house.ticket("phone").await;
+        let busy = pins::tests::hold(&folder);
+        let entered = house.enter("wall", ticket, RIGHT);
+        all_turns().await;
+        // One at a time. The ticket stays good.
+        let second = house.enter("phone", other, RIGHT).await.unwrap();
+        assert_eq!(second, Err(PinError::Busy));
+        entered.abort();
+        assert!(entered.await.is_err());
+        drop(busy);
+        assert_eq!((house.wrong_so_far(), house.turned()), (1, None));
+        let entered = house.enter("phone", other, RIGHT);
+        house.unlocks().await;
+        assert_eq!(entered.await.unwrap().unwrap().wrong_tries, 1);
+        assert_eq!(house.turned(), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn two_services_never_count_in_the_same_file() {
+        let folder = Folder::new("two");
+        let house = House::with_pin(&folder);
+        house.ticket("wall").await;
+        let other = House::new(&folder);
+        let ticket = other.front("wall").ticket("sea-bolt").await;
+        assert_eq!(ticket.err(), Some(PinError::Off));
+        drop(house);
+        other.ticket("wall").await;
+    }
+}

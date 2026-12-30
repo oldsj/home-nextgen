@@ -264,6 +264,39 @@ fn each_key_needs_a_list_of_known_devices() {
 }
 
 #[test]
+fn only_a_screen_with_a_key_can_unlock_with_a_pin() {
+    let screen = |name: &str, may: &str| {
+        let hash = KeyHash::of(name).to_hex();
+        format!(
+            "\n[[callers]]\nname = \"{name}\"\ndevices = \"all\"\nkey_hash = \"{hash}\"\nmay = [{may}]\n"
+        )
+    };
+    let accepts = |settings: &str| Settings::parse(settings).is_ok();
+    let good = r#""read", "lock", "unlock_with_pin""#;
+    let house = EXAMPLE.to_owned() + &screen("wall", good);
+    assert!(accepts(&house));
+    assert!(!accepts(&house.replacen(
+        "key_hash = ",
+        "# key_hash = ",
+        99
+    )));
+    let without = house.replacen("[pins]", "[[rooms]]", 1);
+    assert!(without != house && !accepts(&without));
+    for may in [
+        r#""read", "unlock_with_pin""#,
+        r#""read", "see_lock", "unlock_with_pin""#,
+        r#""read", "lock", "unlock", "unlock_with_pin""#,
+    ] {
+        assert!(!accepts(&(EXAMPLE.to_owned() + &screen("wall", may))));
+    }
+    let many = |many: usize| {
+        let screens = (0..many).map(|it| screen(&format!("wall-{it}"), good));
+        EXAMPLE.to_owned() + &screens.collect::<String>()
+    };
+    assert!(accepts(&many(16)) && !accepts(&many(17)));
+}
+
+#[test]
 fn refuses_settings_that_make_no_sense() {
     assert!(Settings::parse(EXAMPLE).is_ok());
     for (from, to) in [

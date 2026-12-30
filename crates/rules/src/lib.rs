@@ -3,6 +3,7 @@
 //! - [`device`]: what there is, what state it can be in, and what can be asked of it.
 //! - [`access`]: who may ask for what. The only place an order to unlock can come from.
 //! - [`lock`]: every order to the bolt goes through [`lock::Keeper`], and so does auto-lock.
+//! - [`pins`]: every try to unlock with a parent's PIN goes through [`pins::Guard`].
 //! - [`heats_again`]: turning a plug off when what is behind it heats again.
 //! - [`timed`]: turning things off or on at a set time of day.
 
@@ -10,6 +11,7 @@ pub mod access;
 pub mod device;
 pub mod heats_again;
 pub mod lock;
+pub mod pins;
 pub mod timed;
 
 pub use access::{Allowed, BoltOrder, Caller, Denied, Permission};

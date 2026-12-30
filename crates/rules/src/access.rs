@@ -7,14 +7,19 @@ use crate::device::{Command, Kind, Setting, Turn};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Permission {
-    /// See devices and their state. The lock needs `Lock` too.
+    /// See devices and their state. The lock needs `SeeLock` or `Lock` too.
     Read,
     /// Change fans, lights and plugs. Never the lock.
     Control,
-    /// Lock. Without it the lock doesn't exist for this caller.
+    /// See the lock, on top of `Read`, and nothing more. Without this or `Lock`, the lock doesn't exist for this
+    /// caller.
+    SeeLock,
+    /// Lock, and see the lock like `SeeLock`.
     Lock,
-    /// Unlock, on top of `Lock`. Nothing else implies it.
+    /// Unlock without a PIN, on top of `Lock`. Nothing else implies it.
     Unlock,
+    /// Unlock with a parent's PIN, on top of `Lock`. By itself it gives no order at all: see [`crate::pins`].
+    UnlockWithPin,
     /// Play the part of the world for a pretend device: open the door, jam the bolt.
     Pretend,
 }
@@ -36,15 +41,22 @@ pub struct Caller {
 
 /// An order for the bolt, already allowed.
 ///
-/// The inside is private to this file. A caller who may unlock gets an unlock from
-/// [`Caller::allow`]; everything else in this crate, the rules included, can only make
-/// [`BoltOrder::lock`]. So a rule that unlocks can't be written by mistake.
+/// The inside is private to this file. A caller who may unlock without a PIN gets an unlock from
+/// [`Caller::allow`]. Everything else in this crate, the rules included, can only make
+/// [`BoltOrder::lock`], or needs the word of the crate `pin` for an unlock. So a rule that unlocks, or a
+/// way around the PIN, can't be written by mistake.
 #[derive(Debug, PartialEq, Eq)]
 pub struct BoltOrder(Turn);
 
 impl BoltOrder {
     pub(crate) const fn lock() -> Self {
         Self(Turn::Lock)
+    }
+
+    /// An unlock for a right PIN. It uses up the word for it, which only a guard in the crate `pin` can
+    /// give, and which nobody can copy.
+    pub(crate) fn unlock(_word: ::pin::Unlock) -> Self {
+        Self(Turn::Unlock)
     }
 
     #[must_use]
@@ -66,6 +78,8 @@ pub enum Denied {
     Unseen,
     /// The caller knows the device, but may not do this to it.
     Forbidden,
+    /// The caller may unlock, but only with a parent's PIN: see [`crate::pins`].
+    NeedsPin,
     /// This kind of device can't do that.
     WrongKind,
 }
@@ -106,7 +120,8 @@ impl Caller {
     /// Whether this caller may know the state of such a device.
     #[must_use]
     pub fn sees(&self, kind: Kind) -> bool {
-        self.may(Permission::Read) && (kind != Kind::Lock || self.may(Permission::Lock))
+        let sees_lock = self.may(Permission::SeeLock) || self.may(Permission::Lock);
+        self.may(Permission::Read) && (kind != Kind::Lock || sees_lock)
     }
 
     /// Whether this caller may know that such a device exists: it can see it or control it.
@@ -129,13 +144,13 @@ impl Caller {
             return Err(Denied::Unseen);
         }
         match (kind, command) {
-            (Kind::Lock, Command::Turn(turn)) => {
-                let may = match turn {
-                    Turn::Lock => self.may(Permission::Lock),
-                    Turn::Unlock => self.may(Permission::Lock) && self.may(Permission::Unlock),
-                };
-                if may {
-                    Ok(Allowed::Bolt(BoltOrder(turn)))
+            (Kind::Lock, Command::Turn(_)) if !self.may(Permission::Lock) => Err(Denied::Forbidden),
+            (Kind::Lock, Command::Turn(Turn::Lock)) => Ok(Allowed::Bolt(BoltOrder::lock())),
+            (Kind::Lock, Command::Turn(Turn::Unlock)) => {
+                if self.may(Permission::Unlock) {
+                    Ok(Allowed::Bolt(BoltOrder(Turn::Unlock)))
+                } else if self.may(Permission::UnlockWithPin) {
+                    Err(Denied::NeedsPin)
                 } else {
                     Err(Denied::Forbidden)
                 }

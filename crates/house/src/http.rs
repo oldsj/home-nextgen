@@ -6,6 +6,8 @@
 //! | `GET /changes` | | an event stream with those devices, then each change |
 //! | `GET /devices/{name}` | | one device |
 //! | `PATCH /devices/{name}` | `{"state": {"on": true, "speed": 40}}` or `{"state": "locked"}` | 204 when the device has done it |
+//! | `POST /devices/{name}/ticket` | | `{"ticket": "…", "seconds": 30}`, for one PIN |
+//! | `PATCH /devices/{name}` | `{"state": "unlocked", "ticket": "…", "pin": "…"}` | `{"wrong_tries": 0}` when the lock has done it |
 //! | `POST /pretend/{name}` | `{"door": "open"}`, `{"jams": true}`: see [`crate::pretend`] | 204 |
 //!
 //! A `temperature` is read only. Its state is `{"fahrenheit": 69}` in whole degrees or `"unknown"`.
@@ -17,11 +19,12 @@
 //! |---|---|
 //! | 400 | `not_understood` |
 //! | 401 | `key_needed` |
-//! | 403 | `not_allowed` |
+//! | 403 | `not_allowed`, `pin_needed`, `wrong_pin` with `tries_left` |
 //! | 404 | `not_found` |
 //! | 408 | `too_slow` |
-//! | 409 | `door_open`, `replaced`, `unlock_first`, `ask_again` |
+//! | 409 | `door_open`, `replaced`, `unlock_first`, `ask_again`, `ticket_gone`, `busy`, `pins_off` |
 //! | 413 | `too_large` |
+//! | 423 | `paused` with `seconds` |
 //! | 500 | `stream_failed` |
 //! | 502 | `not_connected`, `device_failed`, `jammed` |
 //! | 504 | `not_confirmed` |
@@ -53,6 +56,8 @@ use tokio::time::{Instant, MissedTickBehavior, interval_at, sleep, timeout};
 
 use crate::hub::{Device, Hub, SendError, Stream};
 use crate::log;
+
+mod unlock;
 
 const MAX_CONNECTIONS: usize = 32;
 const STILL_HERE: Duration = Duration::from_secs(15);
@@ -169,6 +174,11 @@ impl From<SendError> for Problem {
                 "ask_again",
                 "it stood still until now: ask again",
             ),
+            SendError::NeedsPin => Self(
+                StatusCode::FORBIDDEN,
+                "pin_needed",
+                "it needs a parent's PIN",
+            ),
             SendError::UnlockFirst => Self(
                 StatusCode::CONFLICT,
                 "unlock_first",
@@ -253,10 +263,17 @@ async fn answer(
         (&Method::PATCH, ["devices", name]) => {
             // Before the body: what is wrong with it would say what kind of device it is.
             let kind = front.kind(name).ok_or(NOT_FOUND)?;
-            let command = command(kind, &read(body).await?).ok_or(NOT_UNDERSTOOD)?;
+            let body = read(body).await?;
+            if kind == Kind::Lock
+                && let Some(pin) = unlock::read(&body)
+            {
+                return Ok(unlock::with_pin(&front, name, pin).await);
+            }
+            let command = command(kind, &body).ok_or(NOT_UNDERSTOOD)?;
             front.send(name, command).await?;
             Ok(done())
         }
+        (&Method::POST, ["devices", name, "ticket"]) => Ok(unlock::ticket(&front, name).await),
         (&Method::POST, ["pretend", name]) => {
             front.kind(name).ok_or(NOT_FOUND)?;
             let what = parse(&read(body).await?).ok_or(NOT_UNDERSTOOD)?;

@@ -31,6 +31,11 @@ use crate::settings::{self, BadSettings, Known, Role, Settings};
 use crate::warnings::{self, News, Phone, Unread, What as Warning};
 use crate::{log, record};
 
+mod unlock;
+
+use unlock::Pins;
+pub use unlock::{PinError, RightPin, Ticket};
+
 /// How often time is looked at.
 const TICK: Duration = Duration::from_secs(1);
 /// Without a tick for this long, the rules stand still.
@@ -100,6 +105,19 @@ pub enum SendError {
     AskAgain,
     /// The lock says that it is locked, but the door may only lean on its bolt.
     UnlockFirst,
+    /// This caller unlocks with a parent's PIN, or not at all: see [`Front::ticket`].
+    NeedsPin,
+}
+
+impl From<Denied> for SendError {
+    fn from(denied: Denied) -> Self {
+        match denied {
+            Denied::Unseen => Self::NoSuchDevice,
+            Denied::Forbidden => Self::Forbidden,
+            Denied::NeedsPin => Self::NeedsPin,
+            Denied::WrongKind => Self::WrongKind,
+        }
+    }
 }
 
 impl fmt::Display for SendError {
@@ -118,6 +136,7 @@ impl fmt::Display for SendError {
             Self::UnlockFirst => {
                 "the bolt was out in an open door: unlock it once, then lock again"
             }
+            Self::NeedsPin => "it needs a parent's PIN",
         })
     }
 }
@@ -328,6 +347,8 @@ struct Core {
     /// When the rules ran last.
     ticked: Option<Instant>,
     warnings: Warnings,
+    /// Only when the settings name a file with PINs.
+    pins: Option<Pins>,
 }
 
 /// The way to the phone, for whoever set one up. Never waits.
@@ -387,8 +408,24 @@ struct Lock {
     sent: Option<Sent>,
     /// A person's order to lock just failed, and that has to be told.
     failed: bool,
+    /// How many orders people have given it. The last one is the one that counts.
+    orders: u64,
     /// When somebody was last told that something is wrong with it, until all of it is over.
     warned: Option<Duration>,
+}
+
+/// Whoever gave an order for the lock, and waits for the answer.
+struct Person {
+    came: Came,
+    answer: Answer,
+}
+
+/// When an order for a lock came in, and which one it was. Whoever typed a PIN has to wait until somebody has
+/// looked at it, so an order doesn't always go out at once.
+#[derive(Clone, Copy)]
+struct Came {
+    at: Duration,
+    number: u64,
 }
 
 /// The order on its way to the lock.
@@ -582,6 +619,7 @@ impl Hub {
                         door,
                         sent: None,
                         failed: false,
+                        orders: 0,
                         warned: None,
                     })),
                 },
@@ -609,6 +647,7 @@ impl Hub {
                     woke: None,
                     ticked: None,
                     warnings: Warnings::default(),
+                    pins: settings.pins.map(Pins::new),
                 }),
             }),
         };
@@ -699,7 +738,7 @@ impl Hub {
     pub(crate) fn tick(&self, local: impl Into<Option<LocalTime>>) {
         let local = local.into();
         let sleeps = self.core().sleeps;
-        self.with(|core, now| {
+        let due = self.with(|core, now| {
             // When the clock jumps right now, nobody knows on which side of the jump this time is.
             let local = local.filter(|_| core.sleeps == sleeps);
             core.ticked = Some(Instant::now());
@@ -715,7 +754,11 @@ impl Hub {
             }
             core.timed(now, local);
             core.heats_again(now);
+            core.pins.as_mut().and_then(|pins| pins.tick(now))
         });
+        if let Some(due) = due {
+            self.keep_pins(due);
+        }
     }
 
     /// The order for this lock, for its driver, once.
@@ -916,6 +959,9 @@ impl Core {
         for (_, rule) in &mut self.heats_again {
             rule.forget();
         }
+        if let Some(pins) = &mut self.pins {
+            pins.forget(now);
+        }
         for slot in &mut self.devices {
             if let Some(listening) = &mut slot.listening {
                 listening.heard = now;
@@ -930,6 +976,45 @@ impl Core {
 
     fn slot(&mut self, name: &str) -> Option<&mut Slot> {
         self.devices.iter_mut().find(|slot| *slot.name == *name)
+    }
+
+    /// Whether what comes in now can be from before the service slept or hung.
+    fn wakes_up(&self) -> bool {
+        self.woke.is_some_and(|at| at.elapsed() < WAKES_UP)
+    }
+
+    /// A person's order for this lock comes in, and they may give it.
+    fn comes(&mut self, now: Duration, name: &str) -> Came {
+        let slot = self.slot(name);
+        let number = slot.map_or(0, |slot| match &mut slot.known {
+            What::Lock(lock) => {
+                lock.orders += 1;
+                lock.orders
+            }
+            _ => 0,
+        });
+        Came { at: now, number }
+    }
+
+    /// Passes a person's order to the lock, unless a newer one has come in since. Then somebody has already
+    /// heard that the door is locked, and an older unlock must not open it again.
+    fn turn(&mut self, now: Duration, name: &str, order: BoltOrder, person: Person) {
+        let stands_still = order.turn() == Turn::Unlock && self.wakes_up();
+        let Some(slot) = self.slot(name) else { return };
+        let What::Lock(lock) = &slot.known else {
+            return;
+        };
+        let (why, error) = if stands_still {
+            let why = "refused, because the service stood still until just now";
+            (why, SendError::AskAgain)
+        } else if person.came.number != lock.orders {
+            let why = "refused, because a person gave a newer order";
+            (why, SendError::Replaced)
+        } else {
+            return slot.lock_event(now, Event::Person(order), Some(person));
+        };
+        record(format_args!("order: {name}: {why}"));
+        let _ = person.answer.send(Err(error));
     }
 
     fn timed(&mut self, now: Duration, local: Option<LocalTime>) {
@@ -998,6 +1083,10 @@ impl Core {
 }
 
 impl Slot {
+    const fn is_lock(&self) -> bool {
+        matches!(self.known, What::Lock(_))
+    }
+
     fn device(&self, now: Duration) -> Device {
         let mut device = Device {
             name: Arc::clone(&self.name),
@@ -1132,8 +1221,8 @@ impl Slot {
     }
 
     /// Passes an event to the keeper of the lock and does what it says. Nothing happens for
-    /// other devices. `answer` goes with a person's order.
-    fn lock_event(&mut self, now: Duration, event: Event, mut answer: Option<Answer>) {
+    /// other devices. `person` goes with their order.
+    fn lock_event(&mut self, now: Duration, event: Event, mut person: Option<Person>) {
         let What::Lock(lock) = &mut self.known else {
             return;
         };
@@ -1152,8 +1241,9 @@ impl Slot {
             match act {
                 Act::Move(order) => {
                     // A person's order comes with somebody who waits for the answer.
-                    let answer = answer.take();
-                    if answer.is_none() {
+                    let person = person.take();
+                    let given = person.as_ref().map_or(now, |person| person.came.at);
+                    if person.is_none() {
                         record(format_args!(
                             "auto-lock: locking {name}, try {}: {} was closed and the bolt \
                              unlocked for the whole delay",
@@ -1164,9 +1254,9 @@ impl Slot {
                     lock.sent = Some(Sent {
                         turn: order.turn(),
                         order: Some(order),
-                        given: now,
-                        by_rule: answer.is_none(),
-                        answer,
+                        given,
+                        by_rule: person.is_none(),
+                        answer: person.map(|person| person.answer),
                     });
                     // When it is full, the driver comes for an order anyway, and gets this one.
                     let _ = self.jobs.try_send(Job::Bolt(BoltJob(())));
@@ -1202,8 +1292,8 @@ impl Slot {
                     record(format_args!(
                         "order: {name}: refused, because the door is open"
                     ));
-                    if let Some(answer) = answer.take() {
-                        let _ = answer.send(Err(SendError::DoorOpen));
+                    if let Some(person) = person.take() {
+                        let _ = person.answer.send(Err(SendError::DoorOpen));
                     }
                 }
             }
@@ -1320,7 +1410,6 @@ impl Front {
         let (answer, answered) = oneshot::channel();
         let ordinary = self.hub.with(|core, now| {
             let sleeps = core.sleeps;
-            let wakes_up = core.woke.is_some_and(|at| at.elapsed() < WAKES_UP);
             let slot = self.slot(core, name)?;
             match self.caller.allow(slot.told.kind(), command) {
                 Ok(Allowed::Set(Setting::Light {
@@ -1353,18 +1442,11 @@ impl Front {
                         Turn::Unlock => "unlock",
                     };
                     record(format_args!("{}: {what} {name}", self.caller.name()));
-                    if wakes_up && order.turn() == Turn::Unlock {
-                        record(format_args!(
-                            "order: {name}: refused, because the service stood still until just now"
-                        ));
-                        return Err(SendError::AskAgain);
-                    }
-                    slot.lock_event(now, Event::Person(order), Some(answer));
+                    let came = core.comes(now, name);
+                    core.turn(now, name, order, Person { came, answer });
                     Ok(false)
                 }
-                Err(Denied::Unseen) => Err(SendError::NoSuchDevice),
-                Err(Denied::Forbidden) => Err(SendError::Forbidden),
-                Err(Denied::WrongKind) => Err(SendError::WrongKind),
+                Err(denied) => Err(denied.into()),
             }
         })?;
         if ordinary {

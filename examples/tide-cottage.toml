@@ -280,13 +280,24 @@ listen = "127.0.0.1:7118"
 state_file = "data/bridge.json"
 setup_code_file = "data/setup-code"
 
+# --- Parents' PINs, to unlock the door from a screen. First, `house new-pin-secret examples/data/pin-secret`
+# makes a secret that goes into every PIN's hash. Then `house set-pin examples/tide-cottage.toml ezra` gives
+# Ezra a PIN and makes the file, also while the service runs. The service counts wrong tries in that file, so
+# it has to be able to write there. Without both files, nobody unlocks with a PIN.
+
+[pins]
+file = "data/pins.json"
+secret_file = "data/pin-secret"
+
 # --- Callers, and what each may do. Without a list, nothing.
 #
-#   read      see devices and their state
-#   control   change fans, lights and plugs
-#   lock      see and lock the lock; without this it doesn't exist for the caller
-#   unlock    unlock it, on top of `lock`
-#   pretend   play the world: open the door, jam the bolt, pull a plug
+#   read             see devices and their state
+#   control          change fans, lights and plugs
+#   see_lock         see the lock; without this or `lock` it doesn't exist for the caller
+#   lock             see and lock the lock
+#   unlock           unlock it, on top of `lock`
+#   unlock_with_pin  unlock it with a parent's PIN, on top of `lock`, and never without
+#   pretend          play the world: open the door, jam the bolt, pull a plug
 
 # A caller without a key can only be a front end inside the service. Apple Home may lock here, but
 # not unlock.
@@ -302,6 +313,12 @@ name = "agent"
 # key_hash = "the 64 digits that `house new-key` prints"
 devices = "all"
 may = ["read", "control", "lock"]
+
+# [[callers]]
+# name = "hall-screen"
+# key_hash = "the 64 digits that `house new-key` prints"
+# devices = ["driftwood-door", "barnacle-bolt"]
+# may = ["read", "lock", "unlock_with_pin"]
 
 # [[callers]]
 # name = "captain"

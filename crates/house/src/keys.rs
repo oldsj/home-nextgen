@@ -19,25 +19,7 @@ impl KeyHash {
     /// Reads 64 hexadecimal digits.
     #[must_use]
     pub fn parse(hex: &str) -> Option<Self> {
-        let digits: Vec<u8> = hex
-            .chars()
-            .map(|digit| {
-                digit
-                    .to_digit(16)
-                    .and_then(|value| u8::try_from(value).ok())
-            })
-            .collect::<Option<_>>()?;
-        let bytes: Vec<u8> = digits
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|[high, low]| high << 4 | low)
-            .collect();
-        if digits.len() == 64 {
-            bytes.try_into().ok().map(Self)
-        } else {
-            None
-        }
+        from_hex(hex).map(Self)
     }
 
     #[must_use]
@@ -62,7 +44,30 @@ pub fn new_key() -> Result<String, getrandom::Error> {
     Ok(format!("house_{}", to_hex(&bytes)))
 }
 
-fn to_hex(bytes: &[u8]) -> String {
+/// Reads 64 hexadecimal digits.
+pub(crate) fn from_hex(hex: &str) -> Option<[u8; 32]> {
+    let digits: Vec<u8> = hex
+        .chars()
+        .map(|digit| {
+            digit
+                .to_digit(16)
+                .and_then(|value| u8::try_from(value).ok())
+        })
+        .collect::<Option<_>>()?;
+    let bytes: Vec<u8> = digits
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|[high, low]| high << 4 | low)
+        .collect();
+    if digits.len() == 64 {
+        bytes.try_into().ok()
+    } else {
+        None
+    }
+}
+
+pub(crate) fn to_hex(bytes: &[u8]) -> String {
     bytes.iter().fold(String::new(), |mut hex, byte| {
         let _ = write!(hex, "{byte:02x}");
         hex

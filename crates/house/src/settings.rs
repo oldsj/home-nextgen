@@ -14,12 +14,14 @@ use jiff::tz::TimeZone;
 use rules::access::Devices;
 use rules::heats_again::{self, HeatsAgain};
 use rules::lock::Limits;
+use rules::pins::MOST_SCREENS;
 use rules::timed::{Days, Timed, WINDOW_SECONDS, Weekday};
 use rules::{Caller, Kind, Permission};
 use serde::Deserialize;
 
 use crate::keys::KeyHash;
 use crate::outside::Address;
+use crate::pins;
 
 /// An order that the lock doesn't confirm in this time is over.
 const CONFIRM_WITHIN: Duration = Duration::from_secs(20);
@@ -64,6 +66,16 @@ pub struct Settings {
     pub warnings: Option<Warnings>,
     /// Tells a screen-time app whether a TV is on. See [`crate::screen_time`].
     pub(crate) screen_time: Option<ScreenTime>,
+    /// The files for parents' PINs. See [`crate::pins`].
+    pub(crate) pins: Option<PinFiles>,
+}
+
+/// Parents' PINs, and the secret that goes into each hash. Apart, so that nobody gets both from one copy.
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PinFiles {
+    pub file: PathBuf,
+    pub secret_file: PathBuf,
 }
 
 /// Where warnings go. See [`crate::warnings`].
@@ -262,6 +274,7 @@ struct File {
     homekit: Option<HomekitEntry>,
     warnings: Option<WarningsEntry>,
     screen_time: Option<ScreenTimeEntry>,
+    pins: Option<PinFiles>,
 }
 
 #[derive(Deserialize)]
@@ -518,12 +531,14 @@ enum DeviceList {
 }
 
 #[derive(Clone, Copy, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "snake_case")]
 enum PermissionEntry {
     Read,
     Control,
+    SeeLock,
     Lock,
     Unlock,
+    UnlockWithPin,
     Pretend,
 }
 
@@ -532,8 +547,10 @@ impl From<PermissionEntry> for Permission {
         match entry {
             PermissionEntry::Read => Self::Read,
             PermissionEntry::Control => Self::Control,
+            PermissionEntry::SeeLock => Self::SeeLock,
             PermissionEntry::Lock => Self::Lock,
             PermissionEntry::Unlock => Self::Unlock,
+            PermissionEntry::UnlockWithPin => Self::UnlockWithPin,
             PermissionEntry::Pretend => Self::Pretend,
         }
     }
@@ -561,8 +578,28 @@ impl Settings {
             tvs.chain([&mut it.key_file])
         });
         let files = tokens.chain(apple).chain(warnings).chain(screen_time);
-        for file in files.chain(mqtt).chain(clock) {
+        let pins = settings.pins.iter_mut();
+        let pins = pins.flat_map(|pins| [&mut pins.file, &mut pins.secret_file]);
+        let mut named = vec![path.to_owned()];
+        for file in files.chain(mqtt).chain(clock).chain(pins) {
+            // The service makes such files itself, and removes them again.
+            if file.as_os_str().as_encoded_bytes().ends_with(b".new") {
+                let file = file.display();
+                return bad(format!("{file}: no name here may end in `.new`"));
+            }
             *file = folder.join(&*file);
+            named.push(file.clone());
+        }
+        if let Some(apple) = &settings.apple {
+            // It makes this one itself.
+            named.push(pins::beside(&apple.state_file, ".lock"));
+        }
+        if let Some(pins) = &settings.pins {
+            let written = pins::written(&pins.file);
+            // Once is the file itself.
+            if named.iter().filter(|file| written.contains(file)).count() > 1 {
+                return bad("pins: `file` needs a name that nothing else here has");
+            }
         }
         Ok(settings)
     }
@@ -615,6 +652,7 @@ impl Settings {
             apple: file.apple(&devices, &callers)?,
             warnings: file.warnings()?,
             screen_time: file.screen_time()?,
+            pins: file.pins(&callers)?,
             devices,
             callers,
         })
@@ -983,6 +1021,28 @@ impl File {
         }))
     }
 
+    fn pins(&self, callers: &[Known]) -> Result<Option<PinFiles>, BadSettings> {
+        let with_pin = |known: &&Known| known.caller.may(Permission::UnlockWithPin);
+        let screens: Vec<_> = callers.iter().filter(with_pin).collect();
+        if screens.len() > MOST_SCREENS {
+            return bad(format!(
+                "callers: only {MOST_SCREENS} may have `unlock_with_pin`"
+            ));
+        }
+        for Known { caller, key } in screens {
+            let name = caller.name();
+            if self.pins.is_none() {
+                return bad(format!("caller {name}: `unlock_with_pin` needs [pins]"));
+            }
+            if key.is_none() {
+                return bad(format!(
+                    "caller {name}: `unlock_with_pin` is only for the API, so it needs a `key_hash`"
+                ));
+            }
+        }
+        Ok(self.pins.clone())
+    }
+
     fn warnings(&self) -> Result<Option<Warnings>, BadSettings> {
         let Some(entry) = &self.warnings else {
             return Ok(None);
@@ -1261,8 +1321,14 @@ fn callers(file: &File) -> Result<Vec<Known>, BadSettings> {
             }
         };
         let caller = Caller::new(name, &may, devices);
-        if caller.may(Permission::Unlock) && !caller.may(Permission::Lock) {
-            return bad(format!("caller {name}: `unlock` needs `lock` too"));
+        let (unlock, with_pin) = (Permission::Unlock, Permission::UnlockWithPin);
+        if (caller.may(unlock) || caller.may(with_pin)) && !caller.may(Permission::Lock) {
+            return bad(format!("caller {name}: to unlock, it needs `lock` too"));
+        }
+        if caller.may(unlock) && caller.may(with_pin) {
+            return bad(format!(
+                "caller {name}: with `unlock` it needs no PIN, so leave out one of the two"
+            ));
         }
         known.push(Known {
             caller: Arc::new(caller),
@@ -1276,8 +1342,7 @@ fn callers(file: &File) -> Result<Vec<Known>, BadSettings> {
 fn unique<'a>(what: &str, names: impl IntoIterator<Item = &'a String>) -> Result<(), BadSettings> {
     let mut seen = HashSet::new();
     for name in names {
-        let simple = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-';
-        if name.is_empty() || name.len() > 40 || !name.chars().all(simple) {
+        if !is_simple(name) {
             return bad(format!(
                 "{what} {name:?}: a name is 1 to 40 lower-case letters, digits and dashes"
             ));
@@ -1287,6 +1352,11 @@ fn unique<'a>(what: &str, names: impl IntoIterator<Item = &'a String>) -> Result
         }
     }
     Ok(())
+}
+
+pub(crate) fn is_simple(name: &str) -> bool {
+    let simple = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-';
+    !name.is_empty() && name.len() <= 40 && name.chars().all(simple)
 }
 
 /// Where a Bond takes requests, and from where it pushes. With a port, which only the pretend Bond

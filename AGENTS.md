@@ -18,8 +18,8 @@ No real device, lock, radio, bridge, hub or pairing until the owner says yes to 
 
 ## Code
 
-- `crates/rules` depends on nothing but `crates/bolt`, and that one on nothing but the proofs' library. Neither ever reads a clock, a file or the network. They are inputs.
-- `crates/bolt` is proved. After a change there, run `make prove`, and never weaken a promise in its `history.rs`: only the owner decides that. A stricter one is fine. [How to change it](docs/design.md#what-is-proved-about-the-bolt).
+- `crates/rules` depends on nothing but `crates/bolt` and `crates/pin`, and those on nothing but the proofs' library. None of them ever reads a clock, a file or the network. They are inputs.
+- `crates/bolt` and `crates/pin` are proved. After a change there, run `make prove`, and never weaken a promise in their `history.rs`: only the owner decides that. A stricter one is fine. [How to change it](docs/design.md#what-is-proved-about-the-bolt).
 - `crates/homekit` knows nothing about this house, and `crates/rules` knows nothing about HomeKit.
 - Unknown is never a safe state. A door sensor that is silent, stale or odd counts as unknown, and then no rule moves the bolt.
 - Don't panic: the linter refuses `unwrap`, `expect`, `panic!` and `list[i]` outside tests. No `unsafe`.
