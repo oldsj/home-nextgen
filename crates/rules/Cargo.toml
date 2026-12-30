@@ -7,8 +7,9 @@ license-file.workspace = true
 publish.workspace = true
 
 [dependencies]
-# The only one. It has none of its own but the proofs' library, which isn't in the built program.
+# Only what is proved. They have none of their own but the proofs' library, which isn't in the built program.
 bolt = { version = "0.1.0", path = "../bolt" }
+pin = { version = "0.1.0", path = "../pin" }
 
 [lints]
 workspace = true

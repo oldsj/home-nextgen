@@ -5,14 +5,20 @@
 //! - `house new-key` makes a key for a caller.
 //! - `house new-bridge SETTINGS` makes the bridge for Apple Home and its setup code, once.
 //! - `house forget-controllers SETTINGS` unpairs everyone, while the service is stopped.
+//! - `house new-pin-secret FILE` makes the secret that goes into every PIN's hash, once.
+//! - `house set-pin SETTINGS NAME` gives this parent a PIN to unlock with, also while the service runs. It reads
+//!   it from the terminal without showing it, or from the standard input.
+//! - `house forget-pin SETTINGS NAME` takes it away again.
 //! - `house test-warnings SETTINGS` sends one text to the phone, and tells the watcher once.
 
 use std::error::Error;
+use std::io::{BufRead as _, IsTerminal as _, stdin};
 use std::path::Path;
 use std::process::ExitCode;
 
 use house::keys::{KeyHash, new_key};
-use house::{Hub, Settings, announcer, apple, http, probe, warnings};
+use house::{Hub, Settings, announcer, apple, http, pins, probe, warnings};
+use rustix::termios::{LocalModes, OptionalActions, tcgetattr, tcsetattr};
 use tokio::net::TcpListener;
 use tokio::signal::unix::{SignalKind, signal};
 
@@ -27,13 +33,18 @@ fn main() -> ExitCode {
         ["new-key"] => print_new_key(),
         ["new-bridge", path] => new_bridge(path),
         ["forget-controllers", path] => forget_controllers(path),
+        ["new-pin-secret", file] => new_pin_secret(file),
+        ["set-pin", path, name] => set_pin(path, name),
+        ["forget-pin", path, name] => forget_pin(path, name),
         ["test-warnings", path] => test_warnings(path),
         // Only the service itself starts this: see `announcer`.
         ["announce", network] => announcer::announce(network).map_err(Into::into),
         _ => Err(
             "usage: house run SETTINGS | house check SETTINGS | house alive SETTINGS | \
                   house ready SETTINGS | house new-key | house new-bridge SETTINGS | \
-                  house forget-controllers SETTINGS | house test-warnings SETTINGS"
+                  house forget-controllers SETTINGS | house new-pin-secret FILE | \
+                  house set-pin SETTINGS NAME | \
+                  house forget-pin SETTINGS NAME | house test-warnings SETTINGS"
                 .into(),
         ),
     };
@@ -62,12 +73,16 @@ fn read(path: &str) -> Result<Settings, Box<dyn Error>> {
 fn check(path: &str) -> Result<(), Box<dyn Error>> {
     let settings = read(path)?;
     let nobody_hears = settings.warnings.is_none();
+    let pins = pins::check(&settings);
     if let Some(apple) = &settings.apple {
         apple::check(apple).map_err(|error| format!("homekit: {error}"))?;
     }
     Hub::check(settings).map_err(|error| format!("{path}: {error}"))?;
     println!("The settings are right, and so are the files with keys that they name.");
     println!("Nothing was started, and no device or address was tried.");
+    if let Err(why) = pins {
+        println!("The house would run, but nobody could unlock with a PIN: {why}.");
+    }
     if nobody_hears {
         println!("There is no [warnings], so nobody hears when something is wrong.");
     }
@@ -102,6 +117,58 @@ fn forget_controllers(path: &str) -> Result<(), Box<dyn Error>> {
     println!("If somebody has it who shouldn't, delete {code_file} first, and make a new one with");
     println!("`house new-bridge`.");
     Ok(())
+}
+
+fn new_pin_secret(file: &str) -> Result<(), Box<dyn Error>> {
+    pins::new_secret(Path::new(file)).map_err(|why| format!("{file}: {why}"))?;
+    println!("The secret is in {file}. Name it in [pins], as `secret_file`.");
+    println!(
+        "Keep a copy somewhere safe, and not beside the file with the PINs. If it is lost, every"
+    );
+    println!("parent has to set a new PIN.");
+    Ok(())
+}
+
+fn set_pin(path: &str, name: &str) -> Result<(), Box<dyn Error>> {
+    let settings = read(path)?;
+    let pin = if stdin().is_terminal() {
+        eprintln!("Six digits, and not a birthday: that is what somebody who knows you would try.");
+        let pin = ask_hidden(&format!("PIN for {name}: "))?;
+        if ask_hidden("The same again: ")? != pin {
+            return Err("these were two different ones, so nothing has changed".into());
+        }
+        pin
+    } else {
+        read_line()?
+    };
+    pins::set(&settings, name, &pin)?;
+    println!("From now on {name} has this PIN, and no other.");
+    Ok(())
+}
+
+fn forget_pin(path: &str, name: &str) -> Result<(), Box<dyn Error>> {
+    pins::forget(&read(path)?, name)?;
+    println!("From now on {name} has no PIN.");
+    Ok(())
+}
+
+/// Reads a line from the terminal, which doesn't show what somebody types.
+fn ask_hidden(question: &str) -> Result<String, Box<dyn Error>> {
+    eprint!("{question}");
+    let before = tcgetattr(stdin())?;
+    let mut hidden = before.clone();
+    hidden.local_modes.remove(LocalModes::ECHO);
+    tcsetattr(stdin(), OptionalActions::Flush, &hidden)?;
+    let line = read_line();
+    tcsetattr(stdin(), OptionalActions::Flush, &before)?;
+    eprintln!();
+    line
+}
+
+fn read_line() -> Result<String, Box<dyn Error>> {
+    let mut line = String::new();
+    stdin().lock().read_line(&mut line)?;
+    Ok(line.trim_end_matches(['\r', '\n']).to_owned())
 }
 
 #[tokio::main(flavor = "current_thread")]

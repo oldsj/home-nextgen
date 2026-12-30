@@ -3,11 +3,13 @@
 use rules::access::Devices;
 use rules::{Allowed, Caller, Command, Denied, Kind, Level, Permission, Setting, Turn};
 
-const PERMISSIONS: [Permission; 5] = [
+const PERMISSIONS: [Permission; 7] = [
     Permission::Read,
     Permission::Control,
+    Permission::SeeLock,
     Permission::Lock,
     Permission::Unlock,
+    Permission::UnlockWithPin,
     Permission::Pretend,
 ];
 const KINDS: [Kind; 6] = [
@@ -50,7 +52,8 @@ fn every_list_of_permissions_allows_only_what_it_says() {
             let lock = kind == Kind::Lock;
             assert_eq!(
                 caller.sees(kind),
-                has(Permission::Read) && (!lock || has(Permission::Lock)),
+                has(Permission::Read)
+                    && (!lock || has(Permission::Lock) || has(Permission::SeeLock)),
                 "{may:?} sees {kind:?}"
             );
             for command in commands() {
@@ -70,13 +73,24 @@ fn every_list_of_permissions_allows_only_what_it_says() {
                         }
                     }
                     Err(Denied::Unseen) => assert!(!caller.reaches(kind), "{context}"),
+                    // By itself, the right to unlock with a PIN never gives an order.
+                    Err(Denied::NeedsPin) => {
+                        assert!(lock && command == Command::Turn(Turn::Unlock), "{context}");
+                        assert!(has(Permission::UnlockWithPin), "{context}");
+                        assert!(
+                            has(Permission::Lock) && !has(Permission::Unlock),
+                            "{context}"
+                        );
+                    }
                     // Both of these tell the caller that the device exists.
                     Err(Denied::Forbidden | Denied::WrongKind) => {
                         assert!(caller.reaches(kind), "{context}");
                     }
                 }
                 if lock && !has(Permission::Lock) {
-                    assert_eq!(answer, Err(Denied::Unseen), "{context}");
+                    assert!(answer.is_err(), "{context}");
+                    let sees = has(Permission::Read) && has(Permission::SeeLock);
+                    assert_eq!(answer == Err(Denied::Unseen), !sees, "{context}");
                 }
                 if may.is_empty() {
                     assert_eq!(answer, Err(Denied::Unseen), "{context}");

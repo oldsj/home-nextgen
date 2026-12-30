@@ -27,6 +27,7 @@ setup_code_file = "/var/lib/house/setup-code"
 ```
 
 - The pairing belongs in `/var/lib/house`. That is the volume, and the only place where the service can write.
+- So does the file with parents' PINs, `file = "/var/lib/house/pins.json"` in `[pins]`, because the service counts wrong tries in it. Its secret doesn't belong beside it, but in the Secret: `house new-pin-secret ~/pin-secret` makes it on your computer, outside of any repo. It gets into the Secret with `--from-file="$HOME/pin-secret"`, and the settings call it `secret_file = "/run/house/pin-secret"`. Once both are there, `kubectl exec -it deploy/house -c house -- /house set-pin /run/house/house.toml NAME` sets a PIN and makes the file.
 - Each key, token or password is a key of the same Secret, and the settings call it `/run/house/NAME`, such as `token_file = "/run/house/gull-bond-token"`.
 
 ```sh

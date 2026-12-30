@@ -376,7 +376,8 @@ const fn refusal(error: SendError) -> Refusal {
         | SendError::Jammed
         | SendError::Replaced
         | SendError::AskAgain
-        | SendError::UnlockFirst => Refusal::NotNow,
+        | SendError::UnlockFirst
+        | SendError::NeedsPin => Refusal::NotNow,
         SendError::NoSuchDevice | SendError::Offline | SendError::Failed => Refusal::Unreachable,
         SendError::NotConfirmed => Refusal::TimedOut,
     }

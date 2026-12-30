@@ -37,7 +37,7 @@ impl<T> Report<T> {
 /// That is safe, because "now" never gets there: it counts from the start of the service. Before
 /// that, nothing is decided in another way. A report from after it is still from the future, no
 /// report is too old for a limit that long, and no wait and no order gets that far.
-fn nanoseconds(time: Duration) -> u64 {
+pub(crate) fn nanoseconds(time: Duration) -> u64 {
     u64::try_from(time.as_nanos()).unwrap_or(u64::MAX)
 }
 

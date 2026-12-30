@@ -14,8 +14,8 @@ lint:
 test:
 	cargo test --workspace --locked
 
-prove: ## the rules of the bolt, for every sequence of events; its own check in CI
-	@tools/prover/prove crates/bolt
+prove: ## the rules of the bolt and of the PIN, for every sequence of events; its own check in CI
+	@tools/prover/prove crates/bolt crates/pin
 
 private: ## every commit on this branch
 	@tools/private-check.sh commits origin/main..HEAD

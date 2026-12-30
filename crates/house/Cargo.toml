@@ -10,6 +10,8 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+# For parents' PINs: slow on purpose.
+argon2 = { version = "0.6", default-features = false, features = ["alloc", "password-hash"] }
 getrandom = "0.4.4"
 homekit = { version = "0.1.0", path = "../homekit" }
 http-body-util = "0.1.5"
@@ -19,7 +21,7 @@ hyper-util = { version = "0.1.22", default-features = false, features = ["tokio"
 jiff = { version = "1", default-features = false, features = ["std", "tzdb-bundle-always", "tzdb-zoneinfo"] }
 log = "0.4"
 rules = { version = "0.1.0", path = "../rules" }
-rustix = { version = "1.1.6", default-features = false, features = ["process", "std"] }
+rustix = { version = "1.1.6", default-features = false, features = ["fs", "process", "std", "termios"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = { version = "0.11.3", default-features = false }

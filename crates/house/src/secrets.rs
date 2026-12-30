@@ -13,7 +13,11 @@ const MAX: u64 = 512;
 /// # Errors
 /// When it isn't there, others may read it, or there is anything else in it.
 pub(crate) fn read(file: &Path) -> Result<String, String> {
-    let open = fs::File::open(file).map_err(|error| error.to_string())?;
+    read_from(fs::File::open(file).map_err(|error| error.to_string())?)
+}
+
+/// The same, from a file that is open.
+pub(crate) fn read_from(open: fs::File) -> Result<String, String> {
     let about = open.metadata().map_err(|error| error.to_string())?;
     if about.permissions().mode() & 0o077 != 0 {
         return Err("other users may read it: chmod 600".into());

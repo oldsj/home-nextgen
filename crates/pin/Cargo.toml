@@ -1,0 +1,27 @@
+[package]
+name = "pin"
+description = "When a PIN may be looked at, and when it unlocks: proved with Verus"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[dependencies]
+# The proofs' library. Its version and the prover's (tools/prover/pins) are one release: change both together.
+vstd = { version = "=0.0.0-2026-12-13-1030", default-features = false, features = ["alloc"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+# What only a proof names is erased from an ordinary build.
+unused_variables = "allow"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_keep_ghost)'] }
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+# The prover checks that every place in a list is there.
+indexing_slicing = "allow"
+# The prover reads plain steps, and has no word for some of the shorter ways.
+collapsible_if = "allow"
+manual_is_multiple_of = "allow"

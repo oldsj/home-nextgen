@@ -2,6 +2,7 @@
 
 #![allow(clippy::unwrap_used)]
 
+use std::cell::RefCell;
 use std::fs::Permissions;
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::net::TcpStream;
@@ -26,6 +27,8 @@ struct House {
     settings: PathBuf,
     program: Child,
     log: Receiver<String>,
+    /// All that [`House::says`] has gone through.
+    heard: RefCell<String>,
 }
 
 impl House {
@@ -50,13 +53,17 @@ impl House {
             settings: path,
             program,
             log,
+            heard: RefCell::default(),
         }
     }
 
     /// The next line with this in it.
     fn says(&self, what: &str) -> Option<String> {
         let wait = || self.log.recv_timeout(Duration::from_secs(10)).ok();
-        std::iter::from_fn(wait).find(|line| line.contains(what))
+        std::iter::from_fn(wait).find(|line| {
+            *self.heard.borrow_mut() += &format!("{line}\n");
+            line.contains(what)
+        })
     }
 }
 
@@ -288,6 +295,167 @@ fn every_order_to_a_bolt_is_in_the_log() {
                 .is_some_and(|it| it.ends_with("bolt"))
         );
     }
+}
+
+/// From the command that sets it to the bolt, and what the log says about it.
+#[test]
+fn a_parents_pin_unlocks_and_nothing_typed_is_in_the_log() {
+    let [wall, den] = std::array::from_fn(|_| new_key().unwrap());
+    let folder = std::env::temp_dir().join(format!("house-pin-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let (pins, secret) = (folder.join("pins.json"), folder.join("secret"));
+    let settings = format!(
+        r#"
+        listen = "127.0.0.1:0"
+        devices = [
+            {{ name = "sea-door", kind = "door", silent_after_minutes = 5 }},
+            {{ name = "sea-bolt", kind = "lock", door = "sea-door", silent_after_minutes = 5, pretend = true }},
+        ]
+        [[callers]]
+        name = "wall"
+        key_hash = "{}"
+        devices = "all"
+        may = ["read", "lock", "unlock_with_pin", "pretend"]
+        [[callers]]
+        name = "den"
+        key_hash = "{}"
+        devices = ["sea-door"]
+        may = ["read", "lock", "unlock_with_pin"]
+        [pins]
+        file = {pins:?}
+        secret_file = {secret:?}
+        "#,
+        KeyHash::of(&wall).to_hex(),
+        KeyHash::of(&den).to_hex(),
+    );
+    let house = House::start("pin", &settings);
+    let listens = house.says("listening on ").unwrap();
+    let address = listens.rsplit(' ').next().unwrap();
+    let send = |key: &str, request: &str, body: &str| {
+        let mut stream = TcpStream::connect(address).unwrap();
+        let length = body.len();
+        write!(
+            stream,
+            "{request} HTTP/1.1\r\nhost: house\r\nauthorization: Bearer {key}\r\n\
+             content-length: {length}\r\n\r\n{body}"
+        )
+        .unwrap();
+        stream
+    };
+    // The status and the body.
+    let ask = |key: &str, request: &str, body: &str| {
+        let mut stream = send(key, request, body);
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).unwrap();
+        let (head, body) = answer.split_once("\r\n\r\n").unwrap();
+        (head.split(' ').nth(1).unwrap().to_owned(), body.to_owned())
+    };
+    let ticket = || {
+        let (status, body) = ask(&wall, "POST /devices/sea-bolt/ticket", "");
+        assert_eq!(status, "200", "{body}");
+        assert!(body.contains(r#""seconds":30"#), "{body}");
+        let ticket = body.split('"').find(|part| part.len() == 32);
+        ticket.unwrap().to_owned()
+    };
+    let with = |ticket: &str, pin: &str| {
+        format!(r#"{{"state": "unlocked", "ticket": "{ticket}", "pin": "{pin}"}}"#)
+    };
+    let set_pin = |pin: &str| {
+        let mut program = Command::new(env!("CARGO_BIN_EXE_house"))
+            .args(["set-pin", house.settings.to_str().unwrap(), "ezra"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = program.stdin.take().unwrap();
+        writeln!(stdin, "{pin}").unwrap();
+        drop(stdin);
+        let done = program.wait_with_output().unwrap();
+        let says = [done.stdout, done.stderr].concat();
+        assert!(!String::from_utf8(says).unwrap().contains(pin));
+        done.status.success()
+    };
+
+    let (status, body) = ask(&wall, "POST /devices/sea-bolt/ticket", "");
+    assert!(status == "409" && body.contains("pins_off"), "{body}");
+    assert!(!set_pin("407162"));
+    let new_secret = || {
+        let mut program = Command::new(env!("CARGO_BIN_EXE_house"));
+        program.arg("new-pin-secret").arg(&secret).output().unwrap()
+    };
+    assert!(new_secret().status.success());
+    let kept = std::fs::read_to_string(&secret).unwrap();
+    let again = new_secret();
+    assert!(!again.status.success());
+    assert!(!set_pin("123456") && set_pin("407162"));
+    ask(&wall, "POST /pretend/sea-bolt", r#"{"fails_percent": 0}"#);
+
+    // Not on its list, so it is the same as nothing.
+    let good = ticket();
+    for (request, body) in [
+        ("POST /devices/{}/ticket", String::new()),
+        ("PATCH /devices/{}", with(&good, "407162")),
+        ("PATCH /devices/{}", with(&good, "407163")),
+    ] {
+        let hidden = ask(&den, &request.replace("{}", "sea-bolt"), &body);
+        let nothing = ask(&den, &request.replace("{}", "no-such-bolt"), &body);
+        assert_eq!(hidden, nothing);
+        assert_eq!(hidden.0, "404");
+    }
+
+    let wrong = ask(&wall, "PATCH /devices/sea-bolt", &with(&good, "407163"));
+    assert_eq!(wrong.0, "403");
+    assert!(wrong.1.contains("wrong_pin") && wrong.1.contains(r#""tries_left":4"#));
+    // Somebody hangs up before the house has looked, because another program has the file.
+    let before = with(&ticket(), "407162");
+    let busy = std::fs::File::open(folder.join("pins.json.lock")).unwrap();
+    busy.lock().unwrap();
+    let hangs_up = send(&wall, "PATCH /devices/sea-bolt", &before);
+    let other = with(&"0".repeat(32), "407162");
+    let began = Instant::now();
+    while !ask(&wall, "PATCH /devices/sea-bolt", &other)
+        .1
+        .contains("busy")
+    {
+        assert!(began.elapsed() < Duration::from_secs(10));
+        thread::sleep(Duration::from_millis(10));
+    }
+    drop(hangs_up);
+    let never_over = house.says("wall: wrong PIN for sea-bolt (counted as wrong");
+    drop(busy);
+    assert!(never_over.is_some());
+
+    let good = ticket();
+    for (body, status, code) in [
+        (r#"{"state": "unlocked"}"#.to_owned(), "403", "pin_needed"),
+        (with(&good, "40716"), "400", "not_understood"),
+        (
+            with(&good, "407162").replace("unlocked", "locked"),
+            "400",
+            "not_understood",
+        ),
+        (with("", "407162"), "400", "not_understood"),
+        (with(&"0".repeat(32), "407162"), "409", "ticket_gone"),
+    ] {
+        let answer = ask(&wall, "PATCH /devices/sea-bolt", &body);
+        assert_eq!(answer.0, status, "{body}");
+        assert!(answer.1.contains(&format!(r#""code":"{code}""#)));
+    }
+    let right = ask(&wall, "PATCH /devices/sea-bolt", &with(&good, "407162"));
+    assert_eq!(right, ("200".into(), r#"{"wrong_tries":2}"#.into()));
+
+    house
+        .says("wall: unlock sea-bolt, with the PIN of ezra, after 2 wrong")
+        .unwrap();
+    house.says("order: sea-bolt: done").unwrap();
+    let log = house.heard.borrow();
+    assert!(log.contains("nobody can unlock with a PIN: the secret isn't there"));
+    assert_eq!(log.matches("wall: wrong PIN for sea-bolt\n").count(), 1);
+    for never in ["den:", &good, "407162", "407163", kept.trim()] {
+        assert!(!log.contains(never), "{never}: {log}");
+    }
+    std::fs::remove_dir_all(folder).unwrap();
 }
 
 /// The whole way of a TV's state, and nobody else hears of it: no caller, and not the log.
