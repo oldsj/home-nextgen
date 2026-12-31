@@ -15,6 +15,7 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 
 const EXAMPLE: &str = include_str!("../../../examples/tide-cottage.toml");
+const TWO_DOORS: &str = include_str!("../../../examples/two-doors.toml");
 
 struct Service {
     address: SocketAddr,
@@ -24,7 +25,11 @@ struct Service {
 impl Service {
     /// The example, with each caller's name, key, permissions and devices.
     async fn start(callers: &[(&str, &str, &str, &str)]) -> Self {
-        let mut settings = EXAMPLE.to_owned();
+        Self::start_in(EXAMPLE, callers).await
+    }
+
+    async fn start_in(house: &str, callers: &[(&str, &str, &str, &str)]) -> Self {
+        let mut settings = house.to_owned();
         for (name, key, may, devices) in callers {
             let hash = KeyHash::of(key).to_hex();
             settings += &format!(
@@ -360,6 +365,85 @@ fn passes_are_for_screens_and_asking_about_them_is_for_somebody_else() {
         Settings::parse(&(EXAMPLE.to_owned() + &screens.collect::<String>())).is_ok()
     };
     assert!(screens(16) && !screens(17));
+}
+
+#[tokio::test]
+async fn a_lock_names_its_own_sensor_and_only_to_whoever_may_see_it() {
+    let [captain, bolts, porter] = std::array::from_fn(|_| new_key().unwrap());
+    let service = Service::start_in(
+        TWO_DOORS,
+        &[
+            ("captain", &captain, EVERYTHING, ALL),
+            (
+                "bolts",
+                &bolts,
+                r#"["read", "lock"]"#,
+                r#"["mussel-bolt", "urchin-bolt"]"#,
+            ),
+            (
+                "porter",
+                &porter,
+                r#"["read", "see_lock"]"#,
+                r#"["mussel-bolt", "urchin-bolt", "urchin-door"]"#,
+            ),
+        ],
+    )
+    .await;
+    for (name, key, mussel, urchin) in [
+        (
+            "captain",
+            &captain,
+            Some("mussel-door"),
+            Some("urchin-door"),
+        ),
+        ("bolts", &bolts, None, None),
+        ("porter", &porter, None, Some("urchin-door")),
+    ] {
+        let own = |lock: &str| {
+            if lock == "mussel-bolt" {
+                mussel
+            } else {
+                urchin
+            }
+        };
+        // In the first list, and in each change after it.
+        let front = service.hub.front(name).unwrap();
+        let mut changes = front.changes();
+        for lock in ["mussel-bolt", "urchin-bolt"] {
+            let captain = service.hub.front("captain").unwrap();
+            captain.pretend(lock, Pretend::Connected(false)).unwrap();
+        }
+        let mut lost = [false; 2];
+        while lost != [true; 2] {
+            let device = changes.next().await;
+            let is_lock = device.kind() == Kind::Lock;
+            let door = if is_lock { own(&device.name) } else { None };
+            assert_eq!(device.door.as_deref(), door, "{name}: {device:?}");
+            if is_lock && device.state.is_unknown() {
+                lost[usize::from(&*device.name == "urchin-bolt")] = true;
+            }
+        }
+        // Over the network, in the list and one by one.
+        let all = service.ask(key, "GET /devices", "").await;
+        for lock in ["mussel-bolt", "urchin-bolt"] {
+            let one = service.ask(key, &format!("GET /devices/{lock}"), "").await;
+            let one = one.lines().last().unwrap();
+            assert!(all.contains(one), "{name}: {one} {all}");
+            match own(lock) {
+                Some(door) => assert!(one.contains(&format!(r#""door":"{door}""#)), "{one}"),
+                None => assert!(!one.contains("-door"), "{name}: {one}"),
+            }
+        }
+        for lock in ["mussel-bolt", "urchin-bolt"] {
+            let captain = service.hub.front("captain").unwrap();
+            captain.pretend(lock, Pretend::Connected(true)).unwrap();
+        }
+    }
+
+    // With one sensor for two locks, a door could look closed that isn't.
+    assert!(Settings::parse(TWO_DOORS).is_ok());
+    let shared = TWO_DOORS.replace("door = \"urchin-door\"", "door = \"mussel-door\"");
+    assert!(shared != TWO_DOORS && Settings::parse(&shared).is_err());
 }
 
 #[test]

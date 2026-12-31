@@ -75,9 +75,23 @@ pub struct Device {
     pub alert: Option<Alert>,
     /// Only for the lock: whether somebody should look because the door isn't known to be locked.
     pub look: Look,
+    /// Only for the lock: the sensor on its door, for a caller who may see that one too. The room doesn't say
+    /// it, because two doors can be in one.
+    pub door: Option<Arc<str>>,
 }
 
 impl Device {
+    /// What this caller may know of it. `None`: nothing.
+    fn seen_by(&self, caller: &Caller) -> Option<Self> {
+        caller.sees_device(&self.name, self.kind()).then(|| {
+            let mut device = self.clone();
+            device
+                .door
+                .take_if(|door| !caller.sees_device(door, Kind::Door));
+            device
+        })
+    }
+
     #[must_use]
     pub const fn kind(&self) -> Kind {
         self.state.kind()
@@ -621,6 +635,10 @@ impl Hub {
                     may_not_hold_door: false,
                     alert: None,
                     look: Look::default(),
+                    door: match &device.role {
+                        Role::Lock { door, .. } => Some(Arc::clone(door)),
+                        _ => None,
+                    },
                 },
                 over: false,
                 orders: 0,
@@ -987,9 +1005,9 @@ impl Hub {
                     }
                 }
                 for (known, changes) in &self.inner.callers {
-                    if known.caller.sees_device(&device.name, device.kind()) {
+                    if let Some(device) = device.seen_by(&known.caller) {
                         // An error only means that nobody listens.
-                        let _ = changes.send(device.clone());
+                        let _ = changes.send(device);
                     }
                 }
                 slot.told = device;
@@ -1182,6 +1200,7 @@ impl Slot {
             may_not_hold_door: false,
             alert: None,
             look: Look::default(),
+            door: self.told.door.clone(),
         };
         match &self.known {
             What::Ordinary(latest) => device.state = latest.get(now).unwrap_or(device.state),
@@ -1543,8 +1562,7 @@ impl Front {
 
     fn visible(&self, core: &Core) -> Vec<Device> {
         let told = core.devices.iter().map(|slot| &slot.told);
-        told.filter(|device| self.caller.sees_device(&device.name, device.kind()))
-            .cloned()
+        told.filter_map(|device| device.seen_by(&self.caller))
             .collect()
     }
 
@@ -1552,10 +1570,7 @@ impl Front {
     #[must_use]
     pub fn device(&self, name: &str) -> Option<Device> {
         let mut core = self.hub.core();
-        let slot = self.slot(&mut core, name).ok()?;
-        self.caller
-            .sees(slot.told.kind())
-            .then(|| slot.told.clone())
+        self.slot(&mut core, name).ok()?.told.seen_by(&self.caller)
     }
 
     /// What kind of device this is, for a caller who may see it or control it.
