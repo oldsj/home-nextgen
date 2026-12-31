@@ -1,0 +1,31 @@
+[package]
+name = "tv"
+description = "Whether an Apple TV is on"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[features]
+# A pretend TV, for tests and the examples. Never in the service.
+pretend = []
+
+[dependencies]
+# Cryptography: the same crates as `homekit`.
+chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc", "zeroize"] }
+crypto-bigint = { version = "0.7", default-features = false, features = ["zeroize"] }
+ed25519-dalek = { version = "3", default-features = false, features = ["zeroize"] }
+getrandom = "0.4"
+hkdf = "0.13"
+sha2 = "0.11"
+subtle = "2.6"
+x25519-dalek = { version = "3", default-features = false, features = ["static_secrets", "zeroize"] }
+zeroize = "1.9"
+
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+
+[dev-dependencies]
+tv = { path = ".", features = ["pretend"] }
+
+[lints]
+workspace = true

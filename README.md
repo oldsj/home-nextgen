@@ -10,9 +10,10 @@ A small home automation service in Rust: lights, fans, plugs and a door lock, th
 | `crates/pin` | When a parent's PIN may be looked at, and whether it unlocks, opens a garage door, turns an alarm off or gives a pass, proved too |
 | `crates/rules` | What else the house decides, in plain Rust: no clock, no network, no HomeKit |
 | `crates/homekit` | A small HomeKit accessory server |
+| `crates/tv` | Whether an Apple TV is on. The service doesn't use it yet |
 | `crates/house` | The service that puts them together |
 | `charts/house` | [How to run it in a Kubernetes cluster](charts/house/README.md) |
-| `docs/` | [The design](docs/design.md), and [how it talks to Apple Home](docs/homekit.md) |
+| `docs/` | [The design](docs/design.md), [how it talks to Apple Home](docs/homekit.md), and [how it knows that a TV is on](docs/tv.md) |
 | `experiments/` | Checks and measurements that need more than Rust |
 
 ## Build
