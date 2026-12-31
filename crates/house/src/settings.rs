@@ -112,6 +112,8 @@ pub struct Apple {
     pub(crate) listen: SocketAddr,
     /// The network interface to announce the bridge on. Without one, only this computer can use it.
     pub(crate) announce_on: Option<String>,
+    /// There is a home hub, so somebody hears of it when none gets in.
+    pub(crate) home_hub: bool,
     pub(crate) state_file: PathBuf,
     pub(crate) setup_code_file: PathBuf,
     /// The devices with a `homekit_id`.
@@ -387,6 +389,8 @@ struct HomekitEntry {
     name: String,
     listen: SocketAddr,
     announce_on: Option<String>,
+    #[serde(default)]
+    home_hub: bool,
     state_file: PathBuf,
     setup_code_file: PathBuf,
 }
@@ -1079,6 +1083,7 @@ impl File {
             name: entry.name.clone(),
             listen: entry.listen,
             announce_on: entry.announce_on.clone(),
+            home_hub: entry.home_hub,
             state_file: entry.state_file.clone(),
             setup_code_file: entry.setup_code_file.clone(),
             shown,

@@ -909,6 +909,22 @@ async fn many_connections_shut_nobody_out() {
     rig.session(&owner).await;
 }
 
+#[tokio::test]
+async fn only_a_verified_connection_counts() {
+    let rig = Rig::new().await;
+    let owner = rig.let_in("owner", true);
+    let (mut stranger, mut unknown) = (rig.line().await, rig.line().await);
+    assert_eq!(stranger.get("/accessories").await.0, 470);
+    assert!(unknown.verify(&Person::new("nobody")).await.is_err());
+    assert_eq!(rig.bridge.verified(), 0);
+    let session = rig.session(&owner).await;
+    assert_eq!(rig.bridge.verified(), 1);
+    drop(session);
+    while rig.bridge.verified() > 0 {
+        sleep(Duration::from_millis(5)).await;
+    }
+}
+
 /// A phone needs a moment between its messages. One computer that keeps connecting mustn't push it out.
 #[tokio::test]
 async fn a_crowd_from_one_address_pushes_out_only_itself() {

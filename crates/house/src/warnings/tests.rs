@@ -10,7 +10,7 @@ use rules::{Bolt, Command, Door, Fan, Leak, Level, State, Turn};
 use tokio::time::{advance, timeout};
 
 use super::*;
-use crate::apple::Absence;
+use crate::apple::{Absence, HomeHub};
 use crate::hub::{Driver, Job, drive};
 use crate::pretend::{LeakMove, Pretend};
 use crate::{Front, Settings};
@@ -167,6 +167,51 @@ async fn apple_home_that_stays_away_is_told_once_and_a_restart_isnt() {
         }
         assert_eq!(house.told(), Vec::from_iter(told));
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_home_hub_that_stays_away_is_told_once_and_a_visit_isnt_its_return() {
+    let house = House::new();
+    let mut home_hub = HomeHub::default();
+    let (there, away, nobody_can) = (Some(true), Some(false), None);
+    // Whether somebody gets in, for how many minutes, and what is told by then.
+    for (gets_in, minutes, told) in [
+        (away, 30, None),
+        (nobody_can, 1, None),
+        (away, 30, None),
+        (there, 1, None),
+        (away, 30, None),
+        (away, 1, Some("NoHomeHub home-hub")),
+        (away, 300, None),
+        // Phones that come by. Another text after each would say when they left.
+        (there, 30, None),
+        (away, 300, None),
+        (nobody_can, 300, None),
+        (there, 30, None),
+        (there, 1, Some("NoHomeHub home-hub over")),
+        (there, 300, None),
+        (away, 30, None),
+        (away, 1, Some("NoHomeHub home-hub")),
+    ] {
+        for _ in 0..minutes {
+            home_hub.look(&house.hub, gets_in);
+            advance(MINUTE).await;
+        }
+        assert_eq!(house.told(), Vec::from_iter(told));
+    }
+
+    // From the start on, and a sleep begins the time again.
+    let (house, mut home_hub) = (House::new(), HomeHub::default());
+    for minute in 0..=50 {
+        if minute == 20 {
+            house.hub.sleeps_for(60 * MINUTE);
+        }
+        home_hub.look(&house.hub, away);
+        assert_eq!(house.told(), [""; 0], "{minute}");
+        advance(MINUTE).await;
+    }
+    home_hub.look(&house.hub, away);
+    assert_eq!(house.told(), ["NoHomeHub home-hub"]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -363,6 +408,7 @@ async fn nothing_tells_who_is_home() {
         What::QuietSensor,
         What::StillOn,
         What::NoAppleHome,
+        What::NoHomeHub,
         What::ScreenTime,
     ];
     let texts = all.map(|it| it.text("sea-bolt"));
