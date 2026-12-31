@@ -768,6 +768,12 @@ impl File {
             }
             (KindEntry::Lock, Some(door), Some(max_age)) => {
                 let sensor = self.find(door, KindEntry::Door, name)?;
+                let has_it = |other: &&DeviceEntry| other.door.as_ref() == Some(door);
+                if self.devices.iter().filter(has_it).count() > 1 {
+                    return bad(format!(
+                        "{name}: another lock has {door} too. Each lock needs a door sensor of its own"
+                    ));
+                }
                 let door_max_age = sensor.silent_after_minutes.map_or(Duration::ZERO, minutes);
                 let rule = self.auto_lock.iter().find(|rule| rule.lock == *name);
                 let delay = match rule {

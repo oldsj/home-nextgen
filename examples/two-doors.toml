@@ -1,0 +1,49 @@
+# A made-up house with two doors in one room, each with a lock and a sensor of its own. For everything that shows
+# doors: which sensor belongs to which lock is in here and in the API (`door`), and never follows from the room.
+# examples/tide-cottage.toml explains the settings.
+#
+#   cargo run -p house -- run examples/two-doors.toml
+#
+# To try it: give the captain a key (`house new-key`), open the urchin door, and look at both locks.
+
+listen = "127.0.0.1:7117"
+time_zone = "America/New_York"
+
+[[devices]]
+name = "mussel-door"
+label = "Shore door"
+room = "Boathouse"
+kind = "door"
+silent_after_minutes = 5
+
+[[devices]]
+name = "urchin-door"
+label = "Pier door"
+room = "Boathouse"
+kind = "door"
+silent_after_minutes = 5
+
+[[devices]]
+name = "mussel-bolt"
+label = "Shore door lock"
+room = "Boathouse"
+kind = "lock"
+door = "mussel-door"
+silent_after_minutes = 5
+pretend = true
+
+[[devices]]
+name = "urchin-bolt"
+label = "Pier door lock"
+room = "Boathouse"
+kind = "lock"
+# No two locks may name the same sensor.
+door = "urchin-door"
+silent_after_minutes = 5
+pretend = true
+
+# [[callers]]
+# name = "captain"
+# key_hash = "the 64 digits that `house new-key` prints"
+# devices = "all"
+# may = ["read", "control", "lock", "unlock", "pretend"]

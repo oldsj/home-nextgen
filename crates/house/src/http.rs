@@ -457,6 +457,9 @@ fn view(device: &Device) -> Value {
     if let (true, Some(view)) = (device.may_not_hold_door, view.as_object_mut()) {
         view.insert("bolt".into(), json!("may_not_hold_door"));
     }
+    if let (Some(door), Some(view)) = (&device.door, view.as_object_mut()) {
+        view.insert("door".into(), json!(&**door));
+    }
     view
 }
 
