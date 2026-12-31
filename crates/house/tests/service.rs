@@ -406,7 +406,8 @@ async fn a_lock_names_its_own_sensor_and_only_to_whoever_may_see_it() {
                 urchin
             }
         };
-        // In the first list, and in each change after it.
+        // In the first list, where both locks are known, and in each change after it.
+        service.ready().await;
         let front = service.hub.front(name).unwrap();
         let mut changes = front.changes();
         for lock in ["mussel-bolt", "urchin-bolt"] {
