@@ -11,8 +11,7 @@ use std::future::poll_fn;
 use std::io::{ErrorKind, Write as _};
 use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::task::Poll;
 use std::time::Duration;
 
@@ -41,6 +40,9 @@ const LOOK: Duration = Duration::from_secs(60);
 /// Somebody hears of it when Apple Home couldn't for this long. A restart of the service takes seconds,
 /// and one of the computer or the router a few minutes.
 const TOO_LONG: Duration = Duration::from_secs(10 * 60);
+/// The same when no home hub gets in. A restart of the hub or the router takes some minutes, and an update of
+/// one can take longer. The rules go on without it, so there is no hurry.
+const NO_HUB_TOO_LONG: Duration = Duration::from_secs(30 * 60);
 
 type Error = Box<dyn std::error::Error>;
 
@@ -118,20 +120,32 @@ fn read_code(path: &Path) -> Result<SetupCode, Error> {
 /// When it can't start, it says why, now and every hour, and tries again. A network that isn't up
 /// yet, or a missing file, must not stop the rules.
 pub async fn serve(apple: Apple, hub: &Hub) -> Infallible {
-    let started = AtomicBool::new(false);
+    let started = OnceLock::new();
     tokio::select! {
         never = keep_showing(&apple, hub, &started) => never,
         never = keep_looking(&apple, hub, &started) => never,
     }
 }
 
-/// Whether Apple Home can reach the bridge, for a warning. `started` alone wouldn't do: the bridge goes on
-/// when its address goes away. And the address alone wouldn't either: another program can listen there.
-async fn keep_looking(apple: &Apple, hub: &Hub, started: &AtomicBool) -> Infallible {
-    let mut absence = Absence::default();
+/// The bridge, once it has started.
+type Started = OnceLock<Bridge<Arc<House>>>;
+
+/// Whether Apple Home can reach the bridge, for a warning. That the bridge has started isn't enough: it goes on
+/// when its address goes away. And the address alone isn't either: another program can listen there.
+///
+/// If the settings say that there is a home hub, also whether that gets in, for a warning of its own.
+async fn keep_looking(apple: &Apple, hub: &Hub, started: &Started) -> Infallible {
+    let (mut absence, mut home_hub) = (Absence::default(), HomeHub::default());
     loop {
-        let is_there = started.load(Ordering::Relaxed) && probe::is_open_here(apple.listen).await;
-        absence.look(hub, is_there);
+        let bridge = match started.get() {
+            Some(bridge) if probe::is_open_here(apple.listen).await => Some(bridge),
+            _ => None,
+        };
+        absence.look(hub, bridge.is_some());
+        if apple.home_hub {
+            let paired = bridge.filter(|bridge| bridge.paired());
+            home_hub.look(hub, paired.map(|bridge| bridge.verified() > 0));
+        }
         sleep(LOOK).await;
     }
 }
@@ -162,7 +176,49 @@ impl Absence {
     }
 }
 
-async fn keep_showing(apple: &Apple, hub: &Hub, started: &AtomicBool) -> Infallible {
+/// How long no home hub has got in. The bridge doesn't say who is connected, so a phone counts as one too.
+///
+/// That is why the warning is only over when somebody was there for just as long. Otherwise each phone that
+/// comes by while the hub is out would bring another warning after it left, and that says who is home.
+#[derive(Default)]
+pub(crate) struct HomeHub {
+    /// It was told that none gets in.
+    told: bool,
+    /// Since when it has been the other way around.
+    since: Option<Instant>,
+    sleeps: u64,
+}
+
+impl HomeHub {
+    /// `None`: nobody can get in, or nobody is paired. Then the time begins again, and so it does when the
+    /// computer slept or its clock jumped.
+    pub fn look(&mut self, hub: &Hub, gets_in: Option<bool>) {
+        let sleeps = hub.sleeps();
+        let slept = std::mem::replace(&mut self.sleeps, sleeps) != sleeps;
+        if slept || gets_in != Some(self.told) {
+            self.since = None;
+            return;
+        }
+        if self.since.get_or_insert_with(Instant::now).elapsed() < NO_HUB_TOO_LONG {
+            return;
+        }
+        self.since = None;
+        self.told = !self.told;
+        if self.told {
+            log(format_args!(
+                "ALERT homekit: no home hub gets in, for {} minutes now",
+                NO_HUB_TOO_LONG.as_secs() / 60
+            ));
+        } else {
+            log(format_args!(
+                "homekit: the alert about the home hub is over"
+            ));
+        }
+        hub.no_home_hub(!self.told);
+    }
+}
+
+async fn keep_showing(apple: &Apple, hub: &Hub, started: &Started) -> Infallible {
     let mut said: Option<(String, Instant)> = None;
     loop {
         let Err(error) = show(apple, hub, started).await;
@@ -180,7 +236,7 @@ async fn keep_showing(apple: &Apple, hub: &Hub, started: &AtomicBool) -> Infalli
 
 /// It never returns, unless it can't start: a file is missing or wrong, or the address is taken or
 /// isn't on the network in the settings.
-async fn show(apple: &Apple, hub: &Hub, started: &AtomicBool) -> Result<Infallible, Error> {
+async fn show(apple: &Apple, hub: &Hub, started: &Started) -> Result<Infallible, Error> {
     if apple.announce_on.is_none() && !apple.listen.ip().is_loopback() {
         return Err("only an address of this computer".into());
     }
@@ -193,7 +249,7 @@ async fn show(apple: &Apple, hub: &Hub, started: &AtomicBool) -> Result<Infallib
 
     let mut changes = house.front.changes();
     let bridge = Bridge::start(config, &accessories, Arc::clone(&house)).await?;
-    started.store(true, Ordering::Relaxed);
+    let bridge = started.get_or_init(|| bridge);
     log(format_args!("homekit: listening on {}", bridge.address()));
     if let Some(network) = &apple.announce_on {
         log(format_args!("homekit: everyone on {network} can see it"));
@@ -1002,6 +1058,7 @@ mod tests {
             name: "Tide Cottage".into(),
             listen: "127.0.0.1:0".parse().unwrap(),
             announce_on: None,
+            home_hub: false,
             state_file: folder.join("bridge.json"),
             setup_code_file: folder.join("setup-code"),
             shown: Vec::new(),

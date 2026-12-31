@@ -591,6 +591,24 @@ impl Hub {
             .tell(Warning::NoAppleHome, &"apple-home".into(), over);
     }
 
+    /// No home hub has got in for too long, or that is over.
+    pub(crate) fn no_home_hub(&self, over: bool) {
+        let core = self.core();
+        core.warnings
+            .tell(Warning::NoHomeHub, &"home-hub".into(), over);
+    }
+
+    /// How often the computer slept, or its clock jumped, since the start.
+    pub(crate) fn sleeps(&self) -> u64 {
+        self.core().sleeps
+    }
+
+    /// As if the computer had slept for so long: only the wall clock went on.
+    #[cfg(test)]
+    pub(crate) fn sleeps_for(&self, time: Duration) {
+        self.core().last.1 -= time;
+    }
+
     /// Whether the rules still run.
     pub(crate) fn is_ticking(&self) -> bool {
         let ticked = self.core().ticked;

@@ -248,7 +248,8 @@ lock = "barnacle-bolt"
 delay_minutes = 10
 
 # --- Warnings on a phone: water, a lock that needs a look, something that a rule at a set time
-# couldn't turn off, and a leak sensor that went quiet. Without this they only reach the log.
+# couldn't turn off, a leak sensor that went quiet, and Apple Home or its hub that can't reach the
+# house. Without this they only reach the log.
 #
 # `send_to` takes texts and passes them on, such as a topic on an ntfy server. `key_file` holds the
 # key for it. `still_here_file` holds an address outside the house that hears from us every five
@@ -302,6 +303,9 @@ listen = "127.0.0.1:7118"
 # names the network. Everyone on it can then see the bridge. It is refused while anything but
 # a light or a fan has a `homekit_id`. Only with the owner's yes.
 #   announce_on = "eth0"
+# Only for a house with a home hub, such as a HomePod: a warning when none has got in for half an hour. With
+# only phones it would come after the last one left, and say who is home.
+#   home_hub = true
 state_file = "data/bridge.json"
 setup_code_file = "data/setup-code"
 
