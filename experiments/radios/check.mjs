@@ -174,7 +174,7 @@ if (what === 'closed' || what === 'open') {
 } else if (what === 'tell') {
 	const wish = rest[0] && JSON.parse(rest[0])
 	if (!wish?.device) console.log('Z-Wave', await stick(wish))
-	if (!wish?.node) console.log('Zigbee', json(await zigbeeStick(wish), null, 1))
+	if (!wish || wish.device) console.log('Zigbee', json(await zigbeeStick(wish), null, 1))
 	process.exit()
 } else if (what === 'send') {
 	const [user, topic, message, retain] = rest
