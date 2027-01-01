@@ -476,11 +476,12 @@ impl PretendRadio {
     }
 
     async fn get(self, name: String, question: String) {
-        if self.way_of(&name) == Way::Deaf {
-            return;
-        }
         for what in map(serde_json::from_str(&question).unwrap()).keys() {
             sleep(RADIO).await;
+            // Also when it only went deaf since the question.
+            if self.way_of(&name) == Way::Deaf {
+                return;
+            }
             let is = self.world().things[&name].real.get(what).cloned();
             self.hear(&name, is.map(|is| (what.clone(), is)).into_iter().collect());
         }
