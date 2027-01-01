@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use rules::timed::LocalTime;
-use rules::{Bolt, Command, Door, Fan, Leak, Level, State, Turn};
+use rules::{Bolt, Command, Door, Fan, Kind, Leak, Level, Light, State, Turn};
 use tokio::time::{advance, timeout};
 
 use super::*;
@@ -410,6 +410,7 @@ async fn nothing_tells_who_is_home() {
         What::NoAppleHome,
         What::NoHomeHub,
         What::ScreenTime,
+        What::Gone(24),
     ];
     let texts = all.map(|it| it.text("sea-bolt"));
     let [_, lock, ..] = &texts;
@@ -423,6 +424,120 @@ async fn nothing_tells_who_is_home() {
             assert!(!text.to_lowercase().contains(word), "{text}");
         }
     }
+}
+
+/// Devices that nobody heard from yet. The lamp and the plug can be silent for longer than the fan before they are unknown.
+const GONE: &str = r#"
+    listen = "127.0.0.1:0"
+    devices = [
+        { name = "sea-fan", kind = "fan", silent_after_minutes = 1 },
+        { name = "sea-lamp", kind = "light", silent_after_minutes = 5 },
+        { name = "sea-plug", kind = "plug", silent_after_minutes = 5 },
+        { name = "sea-door", kind = "door", silent_after_minutes = 1 },
+        { name = "sea-bolt", kind = "lock", door = "sea-door", silent_after_minutes = 1, pretend = true },
+        { name = "sea-garage", kind = "garage", silent_after_minutes = 1, pretend = true },
+        { name = "kelp-sink", kind = "leak", silent_after_minutes = 1 },
+    ]
+    callers = []
+    [warnings]
+    send_to = "https://phone.example/tide-cottage"
+    key_file = "key"
+    still_here_file = "here"
+    gone_after_hours = 2
+"#;
+
+#[tokio::test(start_paused = true)]
+async fn what_is_gone_for_too_long_is_told_once_and_all_together() {
+    for hours in ["0", "169"] {
+        let wrong = GONE.replace("hours = 2", &format!("hours = {hours}"));
+        assert!(Settings::parse(&wrong).is_err());
+    }
+    let (hub, drivers) = Hub::new(Settings::parse(GONE).unwrap());
+    let [fan, lamp, plug, ..] = &drivers[..] else {
+        panic!("no devices");
+    };
+    let unread = hub.warn();
+    let level = Level::new(40).unwrap();
+    let hear = |driver: &Driver| {
+        driver.link.report(match driver.kind {
+            Kind::Fan => State::Fan(Some(Fan {
+                on: false,
+                speed: level,
+            })),
+            Kind::Light => State::Light(Some(Light {
+                on: false,
+                brightness: Some(level),
+            })),
+            _ => State::Plug(Some(false)),
+        });
+    };
+    // What is told by the end of so many minutes, and who speaks in each of them.
+    let pass = async |minutes: u32, heard: &[&Driver]| {
+        let mut told = Vec::new();
+        for _ in 0..minutes {
+            heard.iter().for_each(|driver| hear(driver));
+            for _ in 0..60 {
+                advance(Duration::from_secs(1)).await;
+                hub.tick(None);
+            }
+            let news = unread.take().into_iter();
+            let gone = news.filter(|news| matches!(news.what, What::Gone(2)));
+            let gone = gone.map(|News { device, over, .. }| (device.to_string(), over));
+            told.push(gone.collect::<Vec<_>>());
+        }
+        told.retain(|told| !told.is_empty());
+        told
+    };
+    let gone = |names: &[&str]| {
+        let all = names.iter().map(|name| ((*name).to_owned(), false));
+        vec![all.collect::<Vec<_>>()]
+    };
+    let nothing: [Vec<(String, bool)>; 0] = [];
+
+    // One word from each begins the time again, and so does a sleep.
+    assert_eq!(pass(100, &[]).await, nothing);
+    assert_eq!(pass(1, &[fan, lamp, plug]).await, nothing);
+    assert_eq!(pass(100, &[]).await, nothing);
+    hub.sleeps_for(60 * MINUTE);
+    assert_eq!(pass(110, &[]).await, nothing);
+    // They weren't unknown at the same time, and are one text. Nobody hears of the door, the bolt, the garage
+    // door or the leak sensor in this way.
+    for driver in [fan, lamp, plug] {
+        hear(driver);
+    }
+    assert_eq!(pass(130, &[]).await, nothing);
+    let all = gone(&["sea-fan", "sea-lamp", "sea-plug"]);
+    assert_eq!(pass(2, &[]).await, all);
+    assert_eq!(pass(600, &[]).await, nothing);
+
+    // It is back, so a text that still waits is over. In the same week there is no other.
+    let over = vec![vec![("sea-fan".to_owned(), true)]];
+    assert_eq!(pass(1, &[fan]).await, over);
+    assert_eq!(pass(600, &[]).await, nothing);
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_is_gone_is_one_text_after_all_others() {
+    let mut queue = Queue::new(PACE);
+    let start = Instant::now();
+    for device in ["sea-fan", "sea-lamp", "sea-plug"] {
+        queue.take(start, news(What::Gone(24), device, false));
+    }
+    queue.take(start, news(What::Water, "kelp-sink", false));
+    let texts = |queue: &Queue| {
+        let texts = queue.texts(start).into_iter();
+        texts.map(|(_, text, _)| text).collect::<Vec<_>>()
+    };
+    let water = "Kelp sink: there is water.";
+    let three = "Sea fan and 2 others haven't answered for a day.";
+    assert_eq!(texts(&queue), [water, three]);
+    // One of them is known again before the text went out.
+    queue.take(start, news(What::Gone(24), "sea-fan", true));
+    let two = "Sea lamp and 1 other haven't answered for a day.";
+    assert_eq!(texts(&queue), [water, two]);
+    queue.take(start, news(What::Gone(24), "sea-plug", true));
+    let one = "Sea lamp hasn't answered for a day.";
+    assert_eq!(texts(&queue), [water, one]);
 }
 
 fn news(what: What, device: &str, over: bool) -> News {

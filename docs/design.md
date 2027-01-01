@@ -338,7 +338,7 @@ A right PIN on the same screen is another matter. It starts both counts over, so
 
 ## Warnings on a phone
 
-Seven things need a person, wherever they are. Each is one short text, sent through a message service that the settings name, such as an ntfy server.
+Eight things need a person, wherever they are. Each is one short text, sent through a message service that the settings name, such as an ntfy server.
 
 | What | When | The text |
 |---|---|---|
@@ -349,10 +349,11 @@ Seven things need a person, wherever they are. Each is one short text, sent thro
 | Apple Home | It is in the settings, and hasn't been able to reach the house for ten minutes, such as when the network interface or a file is missing | "Apple Home can't reach the house." |
 | The home hub | The settings say that there is one, somebody is paired, and nobody has been connected for half an hour, although the bridge is open | "Apple Home's hub doesn't reach the house." |
 | Screen time | [The app](#telling-a-screen-time-app-about-a-tv) hasn't taken the state of a TV for ten minutes | "Screen time may be wrong. The app doesn't hear from the house." |
+| A device that is gone | The settings have `gone_after_hours`, and a fan, a light or a plug has been unknown for that long without a break | "Gull fan hasn't answered for a day." Or, for many, "Gull fan and 12 others haven't answered for a day." |
 
 **No text says who is home.** So there is none about a door, none that says whether it is locked, and none when something is over, because then somebody was there. When a warning comes can still say a little: a bolt that jams was moving, and with the one about screen time, some TV went on or off, went silent or was heard again. It doesn't say which.
 
-**A text stays until it is delivered.** After trouble it tries again every 30 seconds, the most urgent first. One about the lock, a quiet sensor, Apple Home, the home hub or screen time is dropped when that is over before it went out. After it was delivered, the same text about the same device waits for ten minutes, later and not never. So a sensor that changes all the time gives a text every ten minutes at most, and it never holds up or pushes out one about something else. When the service takes a text but its answer gets lost, the text comes again. A restart forgets what was waiting: a wet sensor and a jam are noticed again, something that a rule couldn't turn off isn't, apart from a plug that a rule turns on, and what is on for too long once more. It also gives a quiet leak sensor its whole time again, as does a jump of the clock.
+**A text stays until it is delivered.** After trouble it tries again every 30 seconds, the most urgent first. One about the lock, a quiet sensor, Apple Home, the home hub, screen time or a device that is gone is dropped when that is over before it went out. After it was delivered, the same text about the same device waits for ten minutes, later and not never. So a sensor that changes all the time gives a text every ten minutes at most, and it never holds up or pushes out one about something else. When the service takes a text but its answer gets lost, the text comes again. A restart forgets what was waiting: a wet sensor and a jam are noticed again, something that a rule couldn't turn off isn't, apart from a plug that a rule turns on, and what is on for too long once more. It also gives a quiet leak sensor and a device that is gone their whole time again, as does a jump of the clock.
 
 **The one about Apple Home** means the same as `house ready`, and that the bridge itself has started. The service looks once a minute. Ten minutes, because a restart of the service takes seconds, and one of the computer or the router a few minutes. After a start the time begins again. A service that starts again and again never gets that far, but then "still here" stops. It comes once, until Apple Home was there again. It can't know whether a phone really finds the bridge, only that the bridge is open on its address.
 
@@ -361,6 +362,14 @@ Seven things need a person, wherever they are. Each is one short text, sent thro
 **It is off unless `[homekit]` has `home_hub = true`,** and that is only for a house with a hub. The bridge can count connections, but it doesn't say whose they are, so a phone looks the same as a hub. In a house with only phones, the text would come half an hour after the last one left. With a hub that works, phones make no difference. While the hub is out, a phone that is connected puts the text off, so then its time can still say a little. But it doesn't come again after each visit: once it was told, somebody has to be connected for half an hour without a break before there can be another. After a restart of the service it comes once more if there is still no hub.
 
 **The lock's text comes each time that something begins,** even when something else is still wrong with it, and for each of a person's orders to lock that fails. While the door goes on not being known to be locked, it comes again every 12 hours.
+
+**The one about a device that is gone** is off unless `[warnings]` has `gone_after_hours`, from 1 to 168. 24 is a good start. It is for what gets orders: fans, lights and plugs. The lock and leak sensors have warnings of their own. Doors, garage doors, alarms and thermometers have none, and a text about a door could say who is home.
+
+- It is the least urgent one. In each round it goes out after all others.
+- When a broker or a radio is down, many are gone at once. So once the first has been gone for long enough, the text waits ten minutes more, and then it is one for all that are.
+- It comes once each time that a device is gone, and at most once a week for the same device, or a lamp with a switch on the wall would bring one again and again. One that came back and then dies for good is told when that week is over.
+- A lamp that is off at a switch on the wall counts as gone too. So its text can say that nobody turned it on there for that long. Who doesn't want that leaves the setting out.
+- Nothing is stored. The time begins again with a start of the service, and after a sleep or a jump of the clock. **With a restart each day, 24 hours are never over, and the text never comes.**
 
 **A silent house can't say so itself.** So every five minutes it says "still here" to a watcher outside, such as healthchecks.io, which warns when it has heard nothing for 15. It says so only while the rules really run, and not when a driver broke or a text couldn't be delivered for a quarter of an hour. So the watcher also notices when the way to the phone is broken. Its own warning has to take another way to the phone than ours. The first "still here" comes after five minutes, or a service that starts again and again would sound healthy.
 

@@ -70,6 +70,8 @@ pub struct Settings {
     pub apple: Option<Apple>,
     /// Without this, warnings only reach the log, and only a pretend lock may be in the house.
     pub warnings: Option<Warnings>,
+    /// A fan, a light or a plug that hasn't been known for so long is a warning.
+    pub(crate) gone_after_hours: Option<u64>,
     /// Tells a screen-time app whether a TV is on. See [`crate::screen_time`].
     pub(crate) screen_time: Option<ScreenTime>,
     /// The files for parents' PINs. See [`crate::pins`].
@@ -369,6 +371,7 @@ struct WarningsEntry {
     send_to: String,
     key_file: PathBuf,
     still_here_file: PathBuf,
+    gone_after_hours: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -759,6 +762,7 @@ impl Settings {
             clock_is_set_file: file.clock_is_set_file.clone(),
             apple: file.apple(&devices, &callers)?,
             warnings: file.warnings()?,
+            gone_after_hours: file.warnings.as_ref().and_then(|it| it.gone_after_hours),
             screen_time: file.screen_time()?,
             pins: file.pins(&callers)?,
             devices,
@@ -1237,6 +1241,13 @@ impl File {
                  Only on this computer may it start with http://",
             );
         };
+        if let Some(hours) = entry.gone_after_hours
+            && !(1..=168).contains(&hours)
+        {
+            return bad(format!(
+                "warnings: `gone_after_hours` is {hours}, and not between 1 and 168"
+            ));
+        }
         Ok(Some(Warnings {
             send_to,
             key_file: entry.key_file.clone(),
