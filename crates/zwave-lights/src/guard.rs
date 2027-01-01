@@ -50,6 +50,9 @@ const MOST: usize = 64;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct File {
+    /// Then this program has no connection, and does nothing.
+    #[serde(default)]
+    stopped: bool,
     /// Where the radio program's WebSocket server listens. Only ever on this computer, because nothing is
     /// encrypted on the way there.
     radio: SocketAddr,
@@ -71,13 +74,17 @@ struct Entry {
 
 /// The program's settings. Only [`Settings::read`] makes one.
 pub struct Settings {
-    pub gate: Gate,
+    pub stopped: bool,
+    pub radio: Radio,
     /// Where our service listens, such as `192.0.2.10:8770`.
     pub house: String,
     /// This program's certificate and key, beside the settings.
     pub keys: PathBuf,
     pub lights: Vec<Chosen>,
 }
+
+/// Where the radio program is. Only this file can look inside.
+pub struct Radio(SocketAddr);
 
 /// A light or a plug that the settings name. There is no other way to get one.
 pub struct Chosen(Entry);
@@ -89,7 +96,18 @@ impl Settings {
     /// Says what is wrong.
     pub fn read(file: &Path) -> Result<Self, String> {
         let text = fs::read_to_string(file).map_err(|error| error.to_string())?;
-        let said: File = toml::from_str(&text).map_err(|error| error.to_string())?;
+        // Neither the line itself nor a value of the wrong type: somebody may have put a key there.
+        let said: File = toml::from_str(&text).map_err(|error| {
+            let before = error.span().and_then(|at| text.get(..at.start));
+            let line = before.map_or(0, |before| before.matches('\n').count() + 1);
+            let message = error.message();
+            match message.rsplit_once(", expected ") {
+                Some((_, it)) if message.starts_with("invalid ") => {
+                    format!("line {line}: this should be {it}")
+                }
+                _ => format!("line {line}: {message}"),
+            }
+        })?;
         if !said.radio.ip().is_loopback() {
             return Err("radio: it should be on this computer, such as 127.0.0.1:3000".into());
         }
@@ -104,9 +122,7 @@ impl Settings {
         for Entry { name, node, .. } in &said.light {
             let simple = |it: u8| it.is_ascii_lowercase() || it.is_ascii_digit() || it == b'-';
             if name.is_empty() || name.len() > 40 || !name.bytes().all(simple) {
-                return Err(format!(
-                    "{name:?}: a name is 1 to 40 of a to z, 0 to 9 and -"
-                ));
+                return Err(format!("{name:?}: a name is 1 to 40 of a-z, 0-9 and -"));
             }
             // The numbers in between aren't for one node, and 255 would be all of them.
             if !matches!(node, 1..=232 | 256..=4000) {
@@ -117,11 +133,8 @@ impl Settings {
             }
         }
         Ok(Self {
-            gate: Gate {
-                address: said.radio,
-                writer: None,
-                pace: Pace::default(),
-            },
+            stopped: said.stopped,
+            radio: Radio(said.radio),
             house: said.house,
             keys: file.parent().unwrap_or(Path::new("")).join(said.keys),
             lights: said.light.into_iter().map(Chosen).collect(),
@@ -230,8 +243,7 @@ pub fn check(chosen: &Chosen, node: &Node) -> Result<Target, String> {
         return Err("this node doesn't list what a light or a plug can do".into());
     }
     for needed in ["currentValue", "targetValue"] {
-        let has = node.values.iter().any(|it| it.is(value, needed));
-        if !has {
+        if !node.values.iter().any(|it| it.is(value, needed)) {
             return Err("this node has nothing that turns it on and off".into());
         }
     }
@@ -310,9 +322,10 @@ impl Command {
     }
 }
 
-/// The way out. There is one, for as long as this program runs, so a new connection doesn't start the limit over.
+/// The way out. There is one for as long as this program runs, so neither a new connection nor other settings
+/// start the limit over.
+#[derive(Default)]
 pub struct Gate {
-    address: SocketAddr,
     writer: Option<OwnedWriteHalf>,
     pace: Pace,
 }
@@ -355,9 +368,8 @@ impl Pace {
 
 impl Gate {
     /// Opens a connection, and gives away the half that only reads.
-    pub async fn open(&mut self) -> Result<Ear, Problem> {
-        self.writer = None;
-        let stream = TcpStream::connect(self.address).await;
+    pub async fn open(&mut self, radio: &Radio) -> Result<Ear, Problem> {
+        let stream = TcpStream::connect(radio.0).await;
         let stream = stream.map_err(|_| Problem::NoConnection)?;
         stream.set_nodelay(true)?;
         let (reader, mut writer) = stream.into_split();
@@ -366,6 +378,11 @@ impl Gate {
         socket::greeted(&mut ear).await?;
         self.writer = Some(writer);
         Ok(ear)
+    }
+
+    /// Ends the connection. What was used up stays used up.
+    pub fn close(&mut self) {
+        self.writer = None;
     }
 
     pub fn is_free(&self, now: Instant) -> bool {
@@ -449,15 +466,7 @@ pub mod tests {
         check(chosen, &serde_json::from_value(node).unwrap())
     }
 
-    /// The way out without a connection, for its limits. Something leaves as soon as that is free.
-    pub fn gate() -> Gate {
-        Gate {
-            address: ([127, 0, 0, 1], 0).into(),
-            writer: None,
-            pace: Pace::default(),
-        }
-    }
-
+    /// Something leaves, as far as the limits are concerned.
     pub fn takes(gate: &mut Gate, now: Instant) {
         assert!(gate.is_free(now));
         gate.pace.take(now);

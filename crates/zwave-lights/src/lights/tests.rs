@@ -4,7 +4,8 @@ use serde_json::{Value, json};
 use zwave_lights::words::Level;
 
 use super::*;
-use crate::guard::tests::{chosen, gate, light, takes};
+use crate::guard::Gate;
+use crate::guard::tests::{chosen, light, takes};
 
 const HALL: u16 = 12;
 const PLUG: u16 = 300;
@@ -487,7 +488,7 @@ fn a_light_that_only_begins_to_change_is_asked_again() {
 /// Ten minutes of a plug that goes on and off all the time.
 #[test]
 fn one_light_leaves_enough_for_orders() {
-    let (mut play, mut gate) = (Play::new(), gate());
+    let (mut play, mut gate) = (Play::new(), Gate::default());
     for step in 0..12_000 {
         play.pass(50);
         let on = json!(step % 8 < 4);

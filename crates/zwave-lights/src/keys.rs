@@ -5,6 +5,7 @@
 //! thrown away when they were made, so nobody can make a third.
 
 use std::fs::File;
+use std::hash::{BuildHasher as _, BuildHasherDefault, DefaultHasher};
 use std::io::Read as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
@@ -17,6 +18,7 @@ use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use tokio_rustls::rustls::server::{NoServerSessionStorage, WebPkiClientVerifier};
 use tokio_rustls::rustls::version::TLS13;
 use tokio_rustls::rustls::{ClientConfig, RootCertStore, ServerConfig};
+use zeroize::Zeroizing;
 
 /// What our service is called in its certificate, wherever it listens.
 pub const HOUSE: &str = "house";
@@ -24,8 +26,36 @@ pub const HOUSE: &str = "house";
 #[cfg(feature = "program")]
 const LIGHTS: &str = "zwave-lights";
 /// More than this isn't such a file.
-const MAX: u64 = 16 * 1024;
+const MAX: u16 = 16 * 1024;
 const WRONG: &str = "it should hold the root's certificate, then its own, then its key, as `zwave-lights new-keys` made it";
+
+/// What is in such a file. It is wiped when nobody needs it any more.
+fn text(file: &Path) -> Result<Zeroizing<Vec<u8>>, String> {
+    let open = File::open(file).map_err(|error| error.to_string())?;
+    let about = open.metadata().map_err(|error| error.to_string())?;
+    if about.permissions().mode() & 0o077 != 0 {
+        return Err("other users may read it: chmod 600".into());
+    }
+    // Room for all of it from the start, so nothing is left behind where it grew.
+    let mut text = Zeroizing::new(Vec::with_capacity(usize::from(MAX) + 1));
+    let read = open.take(MAX.into()).read_to_end(&mut text);
+    read.map_err(|error| error.to_string())?;
+    Ok(text)
+}
+
+/// A number for a text, to see whether it is still the same one. It says nothing about what is in there.
+#[must_use]
+pub fn number(text: &[u8]) -> u64 {
+    BuildHasherDefault::<DefaultHasher>::default().hash_one(text)
+}
+
+/// The number of a file with keys.
+///
+/// # Errors
+/// When it can't be read, or others can.
+pub fn seen(file: &Path) -> Result<u64, String> {
+    Ok(number(&text(file)?))
+}
 
 /// One side's file.
 struct Keys {
@@ -36,14 +66,7 @@ struct Keys {
 
 impl Keys {
     fn read(file: &Path) -> Result<Self, String> {
-        let open = File::open(file).map_err(|error| error.to_string())?;
-        let about = open.metadata().map_err(|error| error.to_string())?;
-        if about.permissions().mode() & 0o077 != 0 {
-            return Err("other users may read it: chmod 600".into());
-        }
-        let mut text = Vec::new();
-        let read = open.take(MAX).read_to_end(&mut text);
-        read.map_err(|error| error.to_string())?;
+        let text = text(file)?;
         let certificates: Result<Vec<_>, _> = CertificateDer::pem_slice_iter(&text).collect();
         let Ok([root, own]) = certificates.map_err(|_| ()).and_then(|all| {
             let all: Result<[CertificateDer<'static>; 2], _> = all.try_into();

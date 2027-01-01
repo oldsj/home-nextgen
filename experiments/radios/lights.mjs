@@ -30,15 +30,18 @@ const ALL = {
 const NEVER = ['barnacle-bolt', 'sardine-lamp']
 const OURS = Object.keys(ALL).filter((name) => !NEVER.includes(name))
 
-write(
-	'zwave-lights.toml',
-	`radio = "127.0.0.1:3000"
+/** The settings of `zwave-lights`, which may have something more at the top. */
+const settings = (first) =>
+	write(
+		'zwave-lights.toml',
+		`${first}radio = "127.0.0.1:3000"
 house = "192.0.2.30:8770"
 keys = "zwave-lights.pem"
 ${Object.entries(ALL)
 	.map(([name, it]) => `[[light]]\nname = "${name}"\nnode = ${it.node}\nkind = "${it.kind}"\nmodel = [0xfff0, 1, ${it.model}]\n`)
 	.join('')}`,
-)
+	)
+settings('')
 for (const file of ['zwave-lights.toml', 'zwave-lights.pem']) chownSync(`${FOLDER}/${file}`, USER, USER)
 write(
 	'house.toml',
@@ -223,6 +226,14 @@ async function check() {
 	// --- Each part stops, crashes and freezes. An order that is given meanwhile never comes later.
 	const count = await allTold()
 	const same = async (why) => say((await allTold()) === count, `${why}: no order from before came late`)
+	settings('stopped = true\n')
+	const off = performance.now()
+	say(await until(20, unknown), `\`stopped = true\` in the settings of \`zwave-lights\`: everything is unknown after ${seconds(off)}`)
+	say((await ask('whale-kettle', ON)) === 502, 'an order is refused at once')
+	settings('')
+	await calm('without that line')
+	await same('and')
+	say(json((await stick()).lock_orders) === json(before), 'the lock got nothing from that')
 	for (const [which, name, ways] of [
 		['lights', '`zwave-lights`', ['stop', 'kill', 'pause']],
 		['gateway', 'Z-Wave JS UI', ['stop', 'kill', 'pause']],

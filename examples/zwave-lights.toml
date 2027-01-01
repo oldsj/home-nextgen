@@ -2,8 +2,13 @@
 # runs on the same computer as Z-Wave JS UI, and can use what is in here and nothing else.
 #
 #   cargo run -p zwave-lights -- new-keys FOLDER                      once: the keys for both sides
-#   cargo run -p zwave-lights -- check examples/zwave-lights.toml     after every change
+#   cargo run -p zwave-lights -- check examples/zwave-lights.toml     before every change
 #   cargo run -p zwave-lights -- run examples/zwave-lights.toml
+
+# `true` turns the program off: it has no connection, and asks and sends nothing. It looks at this file every ten
+# seconds, so neither this nor another light needs a restart. When there is a mistake in here, it is off too, and its
+# log says why.
+stopped = false
 
 # The WebSocket server of Z-Wave JS UI: Settings, Home Assistant, "WS Server". It has to be on this computer. Any
 # other address is refused.
