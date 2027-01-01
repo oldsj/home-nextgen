@@ -518,6 +518,19 @@ fn refuses_settings_that_make_no_sense() {
             "[[heats_again]]\n",
             "[[heats_again]]\nname = \"kettle-more\"\nplug = \"whale-kettle\"\nwatts = 700\nseconds = 20\nafter_minutes = 25\n[[heats_again]]\n",
         ),
+        // On for too long.
+        ("device = \"whale-kettle\"", "device = \"barnacle-bolt\""),
+        ("device = \"whale-kettle\"", "device = \"pelican-garage\""),
+        ("device = \"whale-kettle\"", "device = \"foghorn-alarm\""),
+        ("device = \"whale-kettle\"", "device = \"kelp-sink\""),
+        ("device = \"whale-kettle\"", "device = \"nothing-here\""),
+        ("after_minutes = 90", "after_minutes = 4"),
+        ("after_minutes = 90", "after_minutes = 1441"),
+        ("name = \"kettle-forgotten\"", "name = \"kettle-again\""),
+        (
+            "[[on_too_long]]\n",
+            "[[on_too_long]]\nname = \"kettle-more\"\ndevice = \"whale-kettle\"\nafter_minutes = 90\n[[on_too_long]]\n",
+        ),
         // On without an off later that day.
         ("at = \"07:20\"", "at = \"06:20\""),
         (

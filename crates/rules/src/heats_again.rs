@@ -9,15 +9,9 @@ use std::time::Duration;
 
 use crate::device::Setting;
 use crate::timed::Known;
+use crate::tries::Tries;
 
-/// How long to wait before the next try.
-const TRY_AGAIN: Duration = Duration::from_secs(60);
-/// An order is over after this long. What the plug said before that can be from before the order.
-const ORDER_TAKES: Duration = Duration::from_secs(10);
-/// So many orders in a row that didn't turn it off are enough.
-const TRIES: u8 = 5;
-/// The same when nobody knows whether they did.
-const GIVE_UP_AFTER: Duration = Duration::from_secs(10 * 60);
+pub use crate::tries::Act;
 
 /// What counts as heating again.
 #[derive(Clone, Copy, Debug)]
@@ -30,15 +24,6 @@ pub struct Limits {
     pub after: Duration,
     /// Watts that were said longer ago than this aren't known any more.
     pub max_age: Duration,
-}
-
-/// What there is to do.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Act {
-    /// Send this order. It always turns the plug off.
-    Order(Setting),
-    /// It was never seen to be off. Said once.
-    GiveUp,
 }
 
 /// Looks after one plug.
@@ -57,7 +42,7 @@ pub struct HeatsAgain {
     /// Since when it is known to be on without a break.
     on_since: Option<Duration>,
     heat: Heat,
-    trying: Trying,
+    tries: Tries,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -76,17 +61,6 @@ enum Heat {
     },
 }
 
-#[derive(Clone, Copy, Debug)]
-enum Trying {
-    No,
-    Yes {
-        first: Duration,
-        last: Duration,
-        tries: u8,
-    },
-    GaveUp,
-}
-
 impl HeatsAgain {
     #[must_use]
     pub const fn new(plug: Arc<str>, limits: Limits) -> Self {
@@ -95,7 +69,7 @@ impl HeatsAgain {
             limits,
             on_since: None,
             heat: Heat::Unknown,
-            trying: Trying::No,
+            tries: Tries::new(Setting::Plug { on: false }),
         }
     }
 
@@ -110,17 +84,9 @@ impl HeatsAgain {
             Some(true) => {
                 self.on_since.get_or_insert(now);
             }
-            Some(false) => {
-                self.on_since = None;
-                self.trying = Trying::No;
-            }
-            None => {
-                self.on_since = None;
-                if matches!(self.trying, Trying::GaveUp) {
-                    self.trying = Trying::No;
-                }
-            }
+            Some(false) | None => self.on_since = None,
         }
+        self.tries.changed(is_on);
     }
 
     /// What the plug said about its watts, and when. `None`: it makes no sense.
@@ -147,57 +113,34 @@ impl HeatsAgain {
     /// Somebody else gave an order for the plug. `true`: this ended the tries to turn it off.
     pub fn overruled(&mut self, now: Duration) -> bool {
         self.on_since = self.on_since.map(|_| now);
-        let trying = std::mem::replace(&mut self.trying, Trying::No);
-        matches!(trying, Trying::Yes { .. })
+        self.tries.end()
     }
 
     /// The computer slept, or its clock jumped: nobody knows what happened.
     pub fn forget(&mut self) {
         self.on_since = None;
         self.heat = Heat::Unknown;
-        self.trying = Trying::No;
+        self.tries.end();
     }
 
     /// Call it every second or so. `plug` is `None` when its state isn't known.
     pub fn tick(&mut self, now: Duration, plug: Option<Known>) -> Option<Act> {
         // Most of the time nothing is new. After a jump of the clock, nobody says it another way.
         self.changed(now, plug.map(|plug| plug.on));
-        let known = plug.filter(|plug| plug.on);
         let watts_known =
             (self.heat.said()).is_some_and(|said| now.saturating_sub(said) <= self.limits.max_age);
-        let can = known.filter(|_| watts_known);
-        match self.trying {
-            Trying::No => {
-                can?;
-                let Heat::Started { at, said } = self.heat else {
-                    return None;
-                };
-                let long_on = at.saturating_sub(self.on_since?) >= self.limits.after;
-                // The plug itself has to say so at the end, not only at the start.
-                let lasts = said.saturating_sub(at) >= self.limits.lasts;
-                (long_on && lasts).then(|| self.order(now, now, 0))
-            }
-            Trying::Yes { first, last, tries } => {
-                let since = now.saturating_sub(last);
-                let is_over = tries >= TRIES && since >= TRY_AGAIN;
-                if is_over || now.saturating_sub(first) >= GIVE_UP_AFTER {
-                    self.trying = Trying::GaveUp;
-                    return Some(Act::GiveUp);
-                }
-                let is_new = can?.age < since.saturating_sub(ORDER_TAKES);
-                (since >= TRY_AGAIN && is_new).then(|| self.order(now, first, tries))
-            }
-            Trying::GaveUp => None,
-        }
+        let can = plug.filter(|_| watts_known);
+        self.tries.tick(now, can, self.heats_again())
     }
 
-    fn order(&mut self, now: Duration, first: Duration, tries: u8) -> Act {
-        self.trying = Trying::Yes {
-            first,
-            last: now,
-            tries: tries + 1,
+    /// Whether a new start lasted long enough, after the plug had been on for long enough.
+    fn heats_again(&self) -> bool {
+        let (Heat::Started { at, said }, Some(on_since)) = (self.heat, self.on_since) else {
+            return false;
         };
-        Act::Order(Setting::Plug { on: false })
+        let long_on = at.saturating_sub(on_since) >= self.limits.after;
+        // The plug itself has to say so at the end, not only at the start.
+        long_on && said.saturating_sub(at) >= self.limits.lasts
     }
 }
 

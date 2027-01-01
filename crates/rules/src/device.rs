@@ -197,6 +197,23 @@ impl Setting {
             Self::Plug { .. } => Kind::Plug,
         }
     }
+
+    /// Whether who gives this order wants the device to be on. A speed or a brightness alone doesn't turn
+    /// it on, but it is for a device that is on.
+    #[must_use]
+    pub const fn wants_on(self) -> bool {
+        match self {
+            Self::Fan { on, speed: level }
+            | Self::Light {
+                on,
+                brightness: level,
+            } => match on {
+                Some(on) => on,
+                None => level.is_some(),
+            },
+            Self::Plug { on } => on,
+        }
+    }
 }
 
 /// What a caller asks for. It does nothing by itself: see [`crate::Caller::allow`].

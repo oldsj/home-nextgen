@@ -242,13 +242,21 @@ watts = 700
 seconds = 20
 after_minutes = 25
 
+# Turn a fan, a light or a plug off when it has been on for `after_minutes`, whoever turned it on: 5 to
+# 1440, which is a day. An order to turn it on, or for another speed or brightness, starts the time over.
+# This is no safety switch: it needs this service, and a device that listens.
+[[on_too_long]]
+name = "kettle-forgotten"
+device = "whale-kettle"
+after_minutes = 90
+
 # Lock when the door has been closed and the bolt unlocked for this long.
 [[auto_lock]]
 lock = "barnacle-bolt"
 delay_minutes = 10
 
-# --- Warnings on a phone: water, a lock that needs a look, something that a rule at a set time
-# couldn't turn off, a leak sensor that went quiet, and Apple Home or its hub that can't reach the
+# --- Warnings on a phone: water, a lock that needs a look, something that a rule couldn't
+# turn off, a leak sensor that went quiet, and Apple Home or its hub that can't reach the
 # house. Without this they only reach the log.
 #
 # `send_to` takes texts and passes them on, such as a topic on an ntfy server. `key_file` holds the
