@@ -104,8 +104,13 @@ pub(crate) struct Tv {
     pub name: Arc<str>,
     /// What the app calls it.
     pub id: String,
-    /// It is a pretend one: this file says `on` or `off`.
-    pub pretend_file: PathBuf,
+    pub source: TvSource,
+}
+
+pub(crate) enum TvSource {
+    Pretend(PathBuf),
+    Google(IpAddr),
+    Apple { address: IpAddr, keys_file: PathBuf },
 }
 
 /// How to show the house in Apple Home.
@@ -304,7 +309,42 @@ struct ScreenTimeEntry {
 struct TvEntry {
     name: String,
     id: String,
-    pretend_file: PathBuf,
+    pretend_file: Option<PathBuf>,
+    google_tv: Option<IpAddr>,
+    apple_tv: Option<IpAddr>,
+    keys_file: Option<PathBuf>,
+}
+
+impl TvEntry {
+    fn source(&self, addresses: &mut HashSet<IpAddr>) -> Result<TvSource, BadSettings> {
+        let name = &self.name;
+        let mut check = |ip: IpAddr| {
+            let ip = ip.to_canonical();
+            if ip.is_unspecified() || ip.is_multicast() || ip == Ipv4Addr::BROADCAST {
+                return bad(format!("tv {name}: use the IP address of one TV"));
+            }
+            if !addresses.insert(ip) {
+                return bad(format!("tv {name}: another TV has this address"));
+            }
+            Ok(ip)
+        };
+        match (
+            &self.pretend_file,
+            self.google_tv,
+            self.apple_tv,
+            &self.keys_file,
+        ) {
+            (Some(file), None, None, None) => Ok(TvSource::Pretend(file.clone())),
+            (None, Some(ip), None, None) => Ok(TvSource::Google(check(ip)?)),
+            (None, None, Some(ip), Some(file)) => Ok(TvSource::Apple {
+                address: check(ip)?,
+                keys_file: file.clone(),
+            }),
+            _ => bad(format!(
+                "tv {name}: choose one of `pretend_file`, `google_tv` or `apple_tv` with `keys_file`"
+            )),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -617,7 +657,13 @@ impl Settings {
         let mqtt = settings.mqtt.iter_mut().map(|it| &mut it.password_file);
         let clock = settings.clock_is_set_file.iter_mut();
         let screen_time = settings.screen_time.iter_mut().flat_map(|it| {
-            let tvs = it.tvs.iter_mut().map(|tv| &mut tv.pretend_file);
+            let tvs = it.tvs.iter_mut().filter_map(|tv| match &mut tv.source {
+                TvSource::Pretend(file)
+                | TvSource::Apple {
+                    keys_file: file, ..
+                } => Some(file),
+                TvSource::Google(_) => None,
+            });
             tvs.chain([&mut it.key_file])
         });
         let files = tokens.chain(apple).chain(warnings).chain(screen_time);
@@ -1160,7 +1206,10 @@ impl File {
         }
         unique("tv", entry.tvs.iter().map(|tv| &tv.name))?;
         let mut ids = HashSet::new();
-        for TvEntry { name, id, .. } in &entry.tvs {
+        let mut addresses = HashSet::new();
+        let mut tvs = Vec::new();
+        for tv in &entry.tvs {
+            let TvEntry { name, id, .. } = tv;
             if id.trim().is_empty() || id.len() > MAX_TOPIC || id.contains(char::is_control) {
                 return bad(format!("tv {name}: `id` is what the app calls the TV"));
             }
@@ -1168,16 +1217,16 @@ impl File {
             if !ids.insert(id) {
                 return bad(format!("tv {name}: another TV has this `id`"));
             }
+            tvs.push(Tv {
+                name: name.as_str().into(),
+                id: id.clone(),
+                source: tv.source(&mut addresses)?,
+            });
         }
-        let tvs = entry.tvs.iter().map(|tv| Tv {
-            name: tv.name.as_str().into(),
-            id: tv.id.clone(),
-            pretend_file: tv.pretend_file.clone(),
-        });
         Ok(Some(ScreenTime {
             send_to,
             key_file: entry.key_file.clone(),
-            tvs: tvs.collect(),
+            tvs,
         }))
     }
 

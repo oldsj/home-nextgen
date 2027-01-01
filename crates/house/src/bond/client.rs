@@ -36,7 +36,7 @@ pub(crate) fn read_token(bond: &Bond) -> Result<Token, BadSettings> {
         let file = bond.token_file.display();
         BadSettings(format!("{}: {file}: {why}", bond.name))
     };
-    let token = secrets::read(&bond.token_file).map_err(|why| bad(&why))?;
+    let token = secrets::read_word(&bond.token_file).map_err(|why| bad(&why))?;
     let mut token = HeaderValue::from_str(&token).map_err(|_| bad("this can't be a token"))?;
     token.set_sensitive(true);
     Ok(Token(token))

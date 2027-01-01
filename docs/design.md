@@ -29,7 +29,7 @@ Cameras, thermostats, cars, solar panels and calendars should end at one of the 
 | `crates/pin` | When a parent's PIN may be looked at, and whether it unlocks, opens a garage door, turns an alarm off or gives a [pass](#passes). [Proved](#what-is-proved-about-the-pin) | The PIN itself, and everything else |
 | `crates/rules` | Devices, the other rules, who may do what | Clocks, files, networks, HomeKit |
 | `crates/homekit` | Apple's protocol: pairing, encryption, accessories | This house, its rules |
-| `crates/tv` | Whether an Apple TV or a Google TV is on. [Not used yet](tv.md) | This house, and any way to control a TV |
+| `crates/tv` | [Whether an Apple TV or a Google TV is on](tv.md), for screen time | This house, and any way to control a TV |
 | `crates/house` | Everything else: state, time, drivers, the HTTP API, the settings file | How HomeKit's encryption works |
 
 All reports, orders and ticks go through one place, the hub in `crates/house`, one at a time. The HTTP API and Apple Home both use the hub as a named caller, so neither has a way around the permissions.
@@ -316,9 +316,17 @@ Not there: a warning when a door sensor goes quiet that no lock depends on.
 
 ## Telling a screen-time app about a TV
 
-A screen-time app counts a child's minutes while a TV is on. `[screen_time]` in the settings says where it is, which TVs it wants to hear about, and what it calls each. Then `crates/house/src/screen_time.rs` sends it `{"entityId": ID, "state": "on"}` or `"off"`. **So far there are only pretend TVs, each a small file that says `on` or `off`, and only a pretend app has heard of them.**
+A screen-time app counts a child's minutes while a TV is on. `[screen_time]` in the settings says where it is, which TVs it wants to hear about, and what it calls each. Then `crates/house/src/screen_time.rs` sends it `{"entityId": ID, "state": "on"}` or `"off"`. **So far the service has met only pretend TVs and a pretend app. A real TV needs its owner's yes.**
 
-**The TVs are no devices.** They never reach the hub. So they aren't in the API or in Apple Home, and no caller can see or change them. The log has a TV's name when its state becomes known or unknown, or when the app doesn't take it, but never whether it is on.
+Give each `[[screen_time.tvs]]` a `name`, the app's `id` and one of these:
+
+- `pretend_file` names a file that says `on` or `off`. Anything else is unknown.
+- `google_tv` is the TV's IP address. Anyone at that address can answer.
+- `apple_tv` is the TV's IP address. Add `keys_file` for the file that [pairing](tv.md#in-the-service) with `cargo run -p tv --example tv` makes. Only its owner may read it. **Whoever has it can press buttons on the TV.**
+
+Each TV needs its own address, without a port. `house check` reads the key files without contacting a TV.
+
+**The TVs are no devices.** They never reach the hub. So they aren't in the API or in Apple Home, and no caller can see or change them. The log names the TV when its state becomes known or unknown, or when the app refuses a report. It says why the reader can't tell, once each time the reason changes. It never says whether the TV is on or gives its address or keys. If the reader itself stops, the TV is unknown at once. A new reader starts a minute later.
 
 **What is sent:** a change between on and off, at once, and the first state that is known after a start or a gap, even if it is the same as before.
 

@@ -7,6 +7,7 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::Read as _;
+use std::net::IpAddr;
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -17,11 +18,16 @@ use serde_json::json;
 use tokio::sync::Notify;
 use tokio::task::spawn_blocking;
 use tokio::time::{Instant, sleep, sleep_until};
+use tv::{Keys, Place, Power, Why, cast};
 
+#[cfg(not(test))]
+use crate::log;
 use crate::outside::{Address, Failing, Outside, Problem, Trouble, bearer};
-use crate::settings::{self, BadSettings};
+use crate::secrets;
+use crate::settings::{self, BadSettings, TvSource};
 use crate::warnings::{News, Unread, What, until};
-use crate::{log, secrets};
+#[cfg(test)]
+use tests::log;
 
 /// How often a pretend TV looks into its file.
 const LOOK: Duration = Duration::from_secs(1);
@@ -62,20 +68,27 @@ pub(crate) struct App {
     send_to: Address,
     key: HeaderValue,
     pace: Pace,
+    /// One per TV, in settings order. Taken out before the app is shared.
+    readers: Vec<Reader>,
 }
 
 impl App {
-    /// Reads the file with the key.
+    /// Reads every key before anything starts. `house check` stops here.
     pub fn open(settings: &settings::ScreenTime, pace: Pace) -> Result<Self, BadSettings> {
         let file = settings.key_file.display();
         let bad = |why: &str| BadSettings(format!("screen_time: {file}: {why}"));
-        let key = secrets::read(&settings.key_file).map_err(|why| bad(&why))?;
+        let key = secrets::read_word(&settings.key_file).map_err(|why| bad(&why))?;
         Ok(Self {
             outside: Outside::new(pace.answer_within)
                 .ok_or_else(|| BadSettings("screen_time: there is no TLS".into()))?,
             send_to: settings.send_to.clone(),
             key: bearer(&key).ok_or_else(|| bad("it can't be a key"))?,
             pace,
+            readers: settings
+                .tvs
+                .iter()
+                .map(Reader::open)
+                .collect::<Result<_, _>>()?,
         })
     }
 
@@ -91,18 +104,87 @@ impl App {
 }
 
 /// Starts all that the settings name. `unread` takes the warning, if there is a phone for it.
-pub(crate) fn start(app: App, tvs: Vec<settings::Tv>, unread: Option<Arc<Unread>>) {
+pub(crate) fn start(mut app: App, tvs: Vec<settings::Tv>, unread: Option<Arc<Unread>>) {
+    let readers = std::mem::take(&mut app.readers);
     let app = Arc::new(app);
     let alarm = Arc::new(Alarm::new(unread));
-    for settings::Tv {
-        name,
-        id,
-        pretend_file,
-    } in tvs
-    {
+    for (settings::Tv { name, id, .. }, reader) in tvs.into_iter().zip(readers) {
         let tv = Arc::new(Tv::new(name));
-        tokio::spawn(pretend(pretend_file, Arc::clone(&tv)));
+        tokio::spawn(reader.follow(Arc::clone(&tv)));
         tokio::spawn(run(Arc::clone(&app), id, tv, Arc::clone(&alarm)));
+    }
+}
+
+enum Reader {
+    Pretend(std::path::PathBuf),
+    Apple(Place, Box<Keys>),
+    Google(IpAddr),
+    #[cfg(test)]
+    LocalGoogle(u16),
+}
+
+enum Watch {
+    Apple(tv::Watch),
+    Google(cast::Watch),
+}
+
+impl Reader {
+    fn open(tv: &settings::Tv) -> Result<Self, BadSettings> {
+        Ok(match &tv.source {
+            TvSource::Pretend(file) => Self::Pretend(file.clone()),
+            TvSource::Google(ip) => Self::Google(*ip),
+            TvSource::Apple { address, keys_file } => {
+                let keys = secrets::read(keys_file, Keys::from_text).map_err(|why| {
+                    let file = keys_file.display();
+                    BadSettings(format!("screen_time: {}: {file}: {why}", tv.name))
+                })?;
+                Self::Apple(Place::of(*address), Box::new(keys))
+            }
+        })
+    }
+
+    async fn follow(self, tv: Arc<Tv>) {
+        let pace = tv::Pace::default();
+        let mut last = None;
+        loop {
+            let mut watch = match self {
+                Self::Pretend(file) => return pretend(file, tv).await,
+                Self::Apple(place, ref keys) => {
+                    Watch::Apple(tv::Watch::start(place, keys.as_ref().clone(), pace))
+                }
+                Self::Google(ip) => Watch::Google(cast::Watch::start(ip, pace)),
+                #[cfg(test)]
+                Self::LocalGoogle(port) => Watch::Google(cast::Watch::local(port, pace)),
+            };
+            let first = match &watch {
+                Watch::Apple(it) => it.now(),
+                Watch::Google(it) => it.now(),
+            };
+            let mut next = Some(first);
+            while let Some(report) = next {
+                tv.report(report.power, &mut last);
+                next = match &mut watch {
+                    Watch::Apple(it) => it.changed().await,
+                    Watch::Google(it) => it.changed().await,
+                };
+            }
+            // The watch retries a lost connection itself. Only a broken reader ends here.
+            tv.report(Power::Unknown(Why::Stopped), &mut last);
+            sleep(Duration::from_mins(1)).await;
+        }
+    }
+}
+
+fn reason(why: Why) -> &'static str {
+    match why {
+        Why::Starting => "waiting for the first answer",
+        Why::Unreachable => "can't reach the TV",
+        Why::Silent => "the TV didn't answer",
+        Why::Odd => "the TV's answer makes no sense",
+        Why::Refused => "the TV refused to say",
+        Why::AnotherTv => "another device is at this address, check the TV's address",
+        Why::NotPaired => "the TV has forgotten us, pair it again",
+        Why::Stopped => "the TV reader stopped, trying again in a minute",
     }
 }
 
@@ -138,6 +220,21 @@ impl Said {
 }
 
 impl Tv {
+    fn report(&self, power: Power, last: &mut Option<Why>) {
+        let (on, why) = match power {
+            Power::On => (Some(true), None),
+            Power::Off => (Some(false), None),
+            Power::Unknown(why) => (None, Some(why)),
+        };
+        self.is(on);
+        if why != *last
+            && let Some(why) = why
+        {
+            log(format_args!("screen_time: {}: {}", self.name, reason(why)));
+        }
+        *last = why;
+    }
+
     pub fn new(name: Arc<str>) -> Self {
         Self {
             name,

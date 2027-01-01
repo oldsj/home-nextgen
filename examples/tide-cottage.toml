@@ -280,8 +280,17 @@ delay_minutes = 10
 # docs/design.md.
 #
 # The TVs are no devices: no caller sees them, and Apple Home doesn't either. `id` is what the app calls
-# the TV. For now each is a pretend one: it is what its `pretend_file` says, `on` or `off`, and anything
-# else is not known. `key_file` holds the app's key, and only you can read it (chmod 600).
+# the TV. A pretend TV is what its `pretend_file` says, `on` or `off`. Anything else is unknown.
+# `key_file` holds the app's key, and only you can read it (chmod 600).
+#
+# Only pretend TVs have been tried. With the owner's yes, replace a TV's `pretend_file` line
+# with one of these choices. Each TV needs its own IP address, without a port.
+#   google_tv = "192.0.2.21"
+# Or both lines for an Apple TV:
+#   apple_tv = "192.0.2.20"
+#   keys_file = "data/lagoon-keys"
+# Pair once with `cargo run -p tv --example tv` as in docs/tv.md. Only the owner may read the
+# file it makes (chmod 600). Whoever has it can press buttons on the TV.
 #
 # To try it, start a pretend app with
 #   cargo run -p house --example pretend-screen-time -- 7160 made-up-key

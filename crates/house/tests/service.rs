@@ -833,6 +833,34 @@ fn a_mistake_about_a_tv_is_refused() {
         assert_ne!(changed, part, "{from}");
         assert!(!is_fine(&changed), "{to}");
     }
+
+    let apple = "apple_tv = '192.0.2.20'\nkeys_file = 'data/tv-keys'";
+    let google = "google_tv = '192.0.2.21'";
+    let pair = part.replace("pretend_file = \"data/lagoon-tv\"", apple);
+    let works = |source: &str| is_fine(&pair.replace("pretend_file = \"data/grotto-tv\"", source));
+    assert!(works(google));
+    for source in [
+        "keys_file = 'keys'",
+        "apple_tv = '192.0.2.21'",
+        "pretend_file = 'tv'\nkeys_file = 'keys'",
+        "google_tv = '192.0.2.21'\nkeys_file = 'keys'",
+        "pretend_file = 'tv'\ngoogle_tv = '192.0.2.21'",
+        "pretend_file = 'tv'\napple_tv = '192.0.2.21'\nkeys_file = 'keys'",
+        "google_tv = '192.0.2.21'\napple_tv = '192.0.2.22'\nkeys_file = 'keys'",
+        "google_tv = '192.0.2.20'",
+        "google_tv = '::ffff:192.0.2.20'",
+        "google_tv = 'tv.example'",
+        "apple_tv = '127.0.0.1:1234'\nkeys_file = 'keys'",
+        "google_tv = '127.0.0.1:8009'",
+        "google_tv = '0.0.0.0'",
+        "google_tv = '::'",
+        "google_tv = 'ff02::1'",
+        "google_tv = '224.0.0.1'",
+        "google_tv = '255.255.255.255'",
+        "google_tv = '::ffff:255.255.255.255'",
+    ] {
+        assert!(!works(source), "{source}");
+    }
 }
 
 #[test]
