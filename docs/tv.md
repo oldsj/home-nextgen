@@ -1,8 +1,34 @@
 # Whether a TV is on
 
-`crates/tv` connects to one Apple TV and says whether it is on, off, or not known, and since when. A screen-time app needs that: it counts a child's minutes while a TV is on, and when nobody tells it that the TV went off, they run on.
+`crates/tv` connects to one Apple TV or Google TV and says whether it is on, off, or not known, and since when. A screen-time app counts a child's minutes while a TV is on. When nobody tells it that the TV went off, they run on.
 
 **So far it has only met pretend TVs,** and the service doesn't use it yet.
+
+**"Since"** is when we first said so. After a gap, the TV may have gone off long before. For "not known" it is when the TV last said how it was, so whoever counts minutes can see from when on nobody knew. If the TV has never said anything, it is when we began to watch.
+
+## Google TV
+
+`tv::cast::Watch` asks Google Cast on the TV, at one address on TCP port 8009. It needs no pairing. It sends only a greeting (`CONNECT`), a question (`GET_STATUS`) and the two messages that show both sides are still there (`PING` and `PONG`).
+
+**Anyone on the same network can pretend to be the TV.** TLS 1.2 or 1.3 encrypts the connection. The TV signs its own certificate, so we have no way to check who it is. We go by the address alone and send nothing secret.
+
+| What the receiver says | We say |
+|---|---|
+| `isStandBy` is false | On |
+| `isStandBy` is true | Off |
+| The field is missing, the answer makes no sense or the connection ends | Not known |
+
+The TV can send a change by itself. We believe it at once and ask again within a second. An answer to an earlier question can't undo the change. We also ask every 30 seconds while it is on or unknown, and every 5 minutes while it sleeps.
+
+Every 5 seconds we send a ping. After three unanswered pings or three unanswered questions, the TV is unknown. A pong alone tells us nothing about power. We try again after 5 seconds, then 10, 20 and so on up to 5 minutes. After half an hour on one connection the pauses start over.
+
+**What only a real Google TV can show.** Does it say it is in standby when the screen goes dark? Does it leave the field out, or go silent? Does asking wake it or keep it awake? Try the idle screen and another input too. Each step needs the owner's yes.
+
+For that trial, `cargo run -p tv --example cast -- ADDRESS --real-tv-and-its-owner-said-yes` prints changes. Without that flag it takes only `127.0.0.1:PORT`. The summary gives `isStandBy`, `isActiveInput`, whether an app runs and whether it is the idle screen. It leaves out app names, IDs and what is playing. Only `isStandBy` decides. No app doesn't mean off: an app that somebody starts on the TV itself may not be in the answer.
+
+`cargo test -p tv` includes a pretend Google TV, silence and a lost connection. `experiments/tv/check-cast.sh` runs our reader against a receiver built with castv2 and PyChromecast against our pretend TV. Only the build needs a network.
+
+## Apple TV
 
 **It gives a TV no orders:** there is no code for a button, for sleep, wake or apps. What it does send:
 
@@ -12,7 +38,7 @@
 
 Whether a connection or a question alone can light up the screen of a sleeping TV [isn't known yet](#what-only-a-real-tv-can-show).
 
-## How it knows
+### How it knows
 
 It speaks Companion, the protocol of Apple's own remote. Apple doesn't document it. What we know comes from the source, the documentation and the bug reports of [pyatv](https://pyatv.dev) 0.18.0, which has years of use with real Apple TVs.
 
@@ -31,7 +57,7 @@ So when a TV goes off without a word, that is known after about 30 seconds. **Wh
 
 **Why not the other way.** AirPlay can be asked too. It works out "on" from the speakers that are connected, so with a HomePod a TV that sleeps still looks on. It also needs a connection that seems to [wake a sleeping TV](https://github.com/home-assistant/core/issues/184074) again and again.
 
-## What on and off mean
+### What on and off mean
 
 | The TV says | We say | Why |
 |---|---|---|
@@ -43,9 +69,7 @@ So when a TV goes off without a word, that is known after about 30 seconds. **Wh
 
 **It is about the Apple TV, not the screen.** When somebody switches the screen off, or to another input, and the Apple TV stays awake, it is still "on". Many screens send an Apple TV to sleep when they go off (HDMI-CEC), but not all do.
 
-**"Since"** is when we first said so. After a gap, the TV may have gone off long before. For "not known" it is when the TV last said how it was, so whoever counts minutes can see from when on nobody knew. If the TV has never said anything, it is when we began to watch.
-
-## Who is who
+### Who is who
 
 - Somebody pairs once, with the four digits that the TV shows. After a wrong one it starts again, with a new code.
 - After that, both sides show who they are on every connection, and everything is encrypted. The TV has to go first. Another device at the same address is refused, and learns nothing about us.
@@ -53,7 +77,7 @@ So when a TV goes off without a word, that is known after about 30 seconds. **Wh
 - When the TV says that it doesn't know us, somebody has to pair again. That counts only after it has shown who it is. Somebody who can change what goes over the network can still make us believe it, but gets nothing for it: pairing needs the code on the TV.
 - The port changes, so before each connection the TV's address, and nobody else, gets one DNS question. A forged answer can only lead to another port, where the TV would have to be.
 
-## What is proven
+### What is proven
 
 - `cargo test -p tv`: pairing, a wrong code, another TV, messages that were changed, repeated or cut, and the official test numbers for SRP. Also a TV that can't be reached, that hangs up, says nothing, refuses, has forgotten us or contradicts itself.
 - `experiments/tv/check.sh`: our client with the pretend TV of pyatv's own tests, and pyatv with ours, in a container without a network. Run it after every change to `crates/tv`.
@@ -61,7 +85,7 @@ So when a TV goes off without a word, that is known after about 30 seconds. **Wh
 
 All of them could share a mistake about what a real TV does. Only a real one can show that.
 
-## What only a real TV can show
+### What only a real TV can show
 
 In this order. `cargo run -p tv --example tv` does it all, without the service. It connects only to a port on this computer, unless its line ends with `--real-tv-and-its-owner-said-yes`. **Each step on a real TV needs the owner's yes.**
 

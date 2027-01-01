@@ -1,6 +1,6 @@
 [package]
 name = "tv"
-description = "Whether an Apple TV is on"
+description = "Whether an Apple TV or a Google TV is on"
 version.workspace = true
 edition.workspace = true
 license-file.workspace = true
@@ -8,7 +8,7 @@ publish.workspace = true
 
 [features]
 # A pretend TV, for tests and the examples. Never in the service.
-pretend = []
+pretend = ["dep:rcgen"]
 
 [dependencies]
 # Cryptography: the same crates as `homekit`.
@@ -23,6 +23,10 @@ x25519-dalek = { version = "3", default-features = false, features = ["static_se
 zeroize = "1.9"
 
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws-lc-rs", "tls12"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rcgen = { version = "0.14.12", optional = true, default-features = false, features = ["aws_lc_rs"] }
 
 [dev-dependencies]
 tv = { path = ".", features = ["pretend"] }
