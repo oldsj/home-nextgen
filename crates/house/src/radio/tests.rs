@@ -160,6 +160,8 @@ fn until(mut true_now: impl FnMut() -> bool) -> impl Future<Output = ()> {
         };
         let done = timeout(Duration::from_secs(5), waiting).await;
         assert!(done.is_ok(), "it never came: {place}");
+        // Messages count whole milliseconds. What is sent in the same one as the last looks older than it.
+        sleep(Duration::from_millis(2)).await;
     }
 }
 
@@ -1320,7 +1322,12 @@ async fn new_water_while_nobody_was_connected_is_told() {
             let before = house.radio.topics().len();
             house.radio.mood(Mood::Fine);
             until(|| house.radio.topics()[before..].iter().any(|it| it == topic)).await;
-            sleep(Duration::from_millis(50)).await;
+            // What the broker kept comes first. So when the door is known, the sink's message was read.
+            until(|| {
+                house.door_says(speech, true, millis());
+                house.state("sea-window") == State::Door(Door::Open)
+            })
+            .await;
             told.push(!warnings.take().is_empty());
         }
         assert_eq!(told, [true, true, false, true], "{speech:?}");
