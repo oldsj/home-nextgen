@@ -1,0 +1,37 @@
+[package]
+name = "zwave-lights"
+description = "Chosen lights and plugs on Z-Wave, and nothing else there"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = ["program"]
+# The program itself. The service takes the crate without it, and gets only what both sides share.
+program = ["dep:getrandom", "dep:rcgen", "dep:toml", "dep:zeroize", "tokio/macros", "tokio/net", "tokio/rt", "tokio/signal", "tokio/sync", "tokio/time"]
+
+[[bin]]
+name = "zwave-lights"
+required-features = ["program"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", default-features = false, features = ["io-util"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws-lc-rs"] }
+
+# Only for the program.
+# A mask for each message, as WebSocket wants it.
+getrandom = { version = "0.4.4", optional = true }
+# Makes the keys for both sides.
+rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs", "crypto", "pem"], optional = true }
+toml = { version = "1", default-features = false, features = ["parse", "serde", "std"], optional = true }
+# Wipes the radio program's first answer, which has the codes of every lock in it.
+zeroize = { version = "1.9", optional = true }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["process"] }

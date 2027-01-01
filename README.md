@@ -2,7 +2,7 @@
 
 A small home automation service in Rust: lights, fans, plugs and a door lock, the few rules they follow, Apple Home, and short warnings on a phone. "home-nextgen" is a working title.
 
-**It is an experiment.** There is an image and [a chart](charts/house/README.md) to try it in a cluster. The made-up house has only pretend devices. The drivers for real ones, for ceiling fans on a Bond and for lights, plugs and sensors on Zigbee and Z-Wave, have only met pretend ones so far. Don't connect it to a real lock. A garage door and an alarm are only there as pretend devices.
+**It is an experiment.** There is an image and [a chart](charts/house/README.md) to try it in a cluster. The made-up house has only pretend devices. The drivers for real ones, for ceiling fans on a Bond and for lights, plugs and sensors on Zigbee and Z-Wave (there over MQTT, or through `zwave-lights`), have only met pretend ones so far. Don't connect it to a real lock. A garage door and an alarm are only there as pretend devices.
 
 | Folder | What it holds |
 |---|---|
@@ -10,7 +10,8 @@ A small home automation service in Rust: lights, fans, plugs and a door lock, th
 | `crates/pin` | When a parent's PIN may be looked at, and whether it unlocks, opens a garage door, turns an alarm off or gives a pass, proved too |
 | `crates/rules` | What else the house decides, in plain Rust: no clock, no network, no HomeKit |
 | `crates/homekit` | A small HomeKit accessory server |
-| `crates/tv` | Whether an Apple TV is on. The service doesn't use it yet |
+| `crates/tv` | Whether an Apple TV or a Google TV is on, which the service uses for screen time |
+| `crates/zwave-lights` | A program of its own that runs beside Z-Wave JS UI, and lets the service use the chosen lights and plugs there and nothing else |
 | `crates/house` | The service that puts them together |
 | `charts/house` | [How to run it in a Kubernetes cluster](charts/house/README.md) |
 | `docs/` | [The design](docs/design.md), [how it talks to Apple Home](docs/homekit.md), and [how it knows that a TV is on](docs/tv.md) |

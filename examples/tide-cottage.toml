@@ -205,6 +205,20 @@ silent_after_minutes = 30
 # zigbee2mqtt = "zigbee2mqtt"
 # zwave = { prefix = "zwave", name = "cottage" }
 
+# --- Lights and plugs on Z-Wave, through the program `zwave-lights` beside Z-Wave JS UI, without MQTT. Here
+# they only have names. Which node is which is in that program's own settings, examples/zwave-lights.toml,
+# and there is nothing else that it can use. docs/design.md says what that is good for.
+#
+# It calls us, so `listen` is this computer's own address, and a port that only that program uses. In a pod that is
+# on a home network, too, it is "0.0.0.0:8770" together with `only_on = "eth0"`, the interface of the cluster.
+# `cargo run -p zwave-lights -- new-keys FOLDER` makes the keys for both sides. A light has to say in its own
+# entry whether it is `dimmable`, and both settings have to agree: `kind = "dimmer"` or `"switch"` there.
+#
+# [zwave_lights]
+# listen = "127.0.0.1:8770"
+# keys_file = "data/house.pem"
+# devices = ["lantern-fish"]
+
 # --- Rules.
 
 # Turn these fans, lights and plugs "off" or "on" at this time, on these `days` or on all. A name is for

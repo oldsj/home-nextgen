@@ -31,6 +31,7 @@ use crate::radio;
 use crate::screen_time::{self, App};
 use crate::settings::{self, BadSettings, CONFIRM_WITHIN, Known, Role, Settings};
 use crate::warnings::{self, News, Phone, Unread, What as Warning};
+use crate::zwave_lights;
 use crate::{log, record};
 
 mod unlock;
@@ -502,6 +503,7 @@ impl Sent {
 struct Opened {
     bonds: Vec<(bond::Token, settings::Bond)>,
     mqtt: Option<(radio::Password, settings::Mqtt)>,
+    zwave: Option<(zwave_lights::Keys, settings::ZWaveLights)>,
     phone: Option<Phone>,
     app: Option<(App, Vec<settings::Tv>)>,
 }
@@ -515,6 +517,8 @@ impl Opened {
             .collect::<Result<_, _>>()?;
         let mqtt = settings.mqtt.take();
         let mqtt = mqtt.map(|mqtt| Ok((radio::read_password(&mqtt)?, mqtt)));
+        let zwave = settings.zwave_lights.take();
+        let zwave = zwave.map(|it| Ok((zwave_lights::read_keys(&it)?, it)));
         let phone = settings.warnings.take();
         let phone = phone.map(|it| Phone::open(&it));
         let app = settings.screen_time.take();
@@ -522,6 +526,7 @@ impl Opened {
         Ok(Self {
             bonds,
             mqtt: mqtt.transpose()?,
+            zwave: zwave.transpose()?,
             phone: phone.transpose()?,
             app: app.transpose()?,
         })
@@ -541,8 +546,8 @@ impl Hub {
     /// inside a Tokio runtime, and then keep [`Hub::run`] going.
     ///
     /// # Errors
-    /// When a file with a Bond's token, the broker's password, or one for the warnings or for screen time,
-    /// is missing or wrong. Then nothing has started.
+    /// When a file with a Bond's token, the broker's password, the keys for Z-Wave, or one for the warnings or
+    /// for screen time, is missing or wrong. Then nothing has started.
     pub fn start(settings: Settings) -> Result<Self, BadSettings> {
         Self::start_at(settings, bond::PACE, radio::PACE)
     }
@@ -555,6 +560,7 @@ impl Hub {
         let Opened {
             bonds,
             mqtt,
+            zwave,
             phone,
             app,
         } = Opened::open(&mut settings)?;
@@ -586,6 +592,11 @@ impl Hub {
             let links = radios.iter().map(|driver| driver.link.clone()).collect();
             let run = radio::run(mqtt, password, radios, radio_pace);
             tokio::spawn(drive(links, run));
+        }
+        if let Some((keys, zwave)) = zwave {
+            let lights: Vec<_> = zwave.devices.iter().filter_map(|name| take(name)).collect();
+            let links = lights.iter().map(|driver| driver.link.clone()).collect();
+            tokio::spawn(drive(links, zwave_lights::run(zwave, keys, lights)));
         }
         for driver in drivers {
             tokio::spawn(drive(vec![driver.link.clone()], pretend::run(driver)));

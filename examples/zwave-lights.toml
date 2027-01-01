@@ -1,0 +1,31 @@
+# The settings of `zwave-lights`, for the lights and plugs of Tide Cottage, which doesn't exist. The program
+# runs on the same computer as Z-Wave JS UI, and can use what is in here and nothing else.
+#
+#   cargo run -p zwave-lights -- new-keys FOLDER                      once: the keys for both sides
+#   cargo run -p zwave-lights -- check examples/zwave-lights.toml     after every change
+#   cargo run -p zwave-lights -- run examples/zwave-lights.toml
+
+# The WebSocket server of Z-Wave JS UI: Settings, Home Assistant, "WS Server". It has to be on this computer. Any
+# other address is refused.
+radio = "127.0.0.1:3000"
+
+# Where the service listens: `listen` in its section [zwave_lights].
+house = "127.0.0.1:8770"
+
+# This side's certificate and key. Only you may read it (chmod 600). It counts from the folder of this file.
+keys = "data/zwave-lights.pem"
+
+# One of these for each light and plug. `name` is the same as in the service's settings. `kind` is "dimmer", or
+# "switch" for a plug or a light that can't be dimmed.
+#
+# Z-Wave JS UI shows the other numbers. `node` is the ID in its list. `model` are the three numbers of its
+# manufacturer, its product type and its product ID, such as "0xfff0 0x0001-0x0005". When another device gets
+# this node, it is another model, and then it gets no order.
+#
+# Never name a relay that opens a garage door or a lock. It looks like a plug, so nothing but these lines protects
+# it. And run only one copy of the program.
+[[light]]
+name = "lantern-fish"
+node = 6
+kind = "dimmer"
+model = [0xfff0, 0x0001, 0x0005]

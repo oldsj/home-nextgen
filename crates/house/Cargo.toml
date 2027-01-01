@@ -32,8 +32,11 @@ toml = { version = "1", default-features = false, features = ["parse", "serde", 
 tv = { version = "0.1.0", path = "../tv" }
 webpki-roots = "1.0.12"
 zeroize = "1.9"
+# Only what we share with that program: the words between us, and who may say them.
+zwave-lights = { version = "0.1.0", path = "../zwave-lights", default-features = false }
 
 [dev-dependencies]
 rcgen = { version = "0.14.12", default-features = false, features = ["crypto", "aws_lc_rs"] }
 tokio = { version = "1", features = ["io-util", "test-util"] }
 tv = { path = "../tv", features = ["pretend"] }
+zwave-lights = { path = "../zwave-lights", features = ["program"] }
