@@ -5,7 +5,7 @@ use std::fmt::Write as _;
 use sha2::{Digest, Sha256};
 use subtle::{Choice, ConstantTimeEq};
 
-/// SHA-256 of a key. A slow password hash would add nothing: a key is 32 random bytes, which
+/// SHA-256 of a key or a pass. A slow password hash would add nothing: each is 32 random bytes, which
 /// nobody can guess.
 #[derive(Clone, PartialEq, Eq)]
 pub struct KeyHash([u8; 32]);
@@ -39,9 +39,18 @@ impl KeyHash {
 /// # Errors
 /// When the system has no random numbers to give.
 pub fn new_key() -> Result<String, getrandom::Error> {
+    random("house")
+}
+
+/// Makes a new random pass. It is as hard to guess as a key, and opens nothing in the API.
+pub(crate) fn new_pass() -> Result<String, getrandom::Error> {
+    random("pass")
+}
+
+fn random(what: &str) -> Result<String, getrandom::Error> {
     let mut bytes = [0; 32];
     getrandom::fill(&mut bytes)?;
-    Ok(format!("house_{}", to_hex(&bytes)))
+    Ok(format!("{what}_{}", to_hex(&bytes)))
 }
 
 /// Reads 64 hexadecimal digits.

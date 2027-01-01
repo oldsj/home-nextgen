@@ -1,6 +1,6 @@
 # The house in a Kubernetes cluster
 
-This chart runs one copy of the [service](../../docs/design.md), with its settings from a Secret of yours and its pairing with Apple Home on a small volume. It opens no port in the cluster: no Service, no Ingress.
+This chart runs one copy of the [service](../../docs/design.md), with its settings and keys from one or two Secrets of yours and its pairing with Apple Home on a small volume. It opens no port in the cluster: no Service, no Ingress.
 
 **The image and the chart are on GitHub:** `ghcr.io/oldsj/home-nextgen` and `oci://ghcr.io/oldsj/charts/house`. They come out when the owner starts [Publish](../../.github/workflows/publish.yml), whose summary names the image with its digest. Each image has the commit as its tag, and `gh attestation verify oci://IMAGE --repo oldsj/home-nextgen` says whether it was built here. Or build your own, from the root of this repo: `docker build -t registry.example/house .`
 
@@ -36,12 +36,21 @@ kubectl create secret generic tide-cottage --from-file=house.toml --from-file=gu
 
 A Secret that something else makes, such as an operator for a password manager, is just as good. The chart only names it.
 
+**The keys can have a Secret of their own,** so that the settings live in one place and the keys in another. Leave them out of the first one, and name the second in `keysSecretName`:
+
+```sh
+kubectl create secret generic tide-cottage --from-file=house.toml
+kubectl create secret generic tide-cottage-keys --from-file=gull-bond-token
+```
+
+The settings still call each key `/run/house/NAME`. When a name is in both Secrets, or `house.toml` in the one with the keys, the pod doesn't start, and `kubectl logs deploy/house -c copy-secret` says which.
+
 ## 2. The values
 
 [examples/cluster-values.yaml](../../examples/cluster-values.yaml) has them for the made-up house, and [values.yaml](values.yaml) explains each. Two are needed: `image` and `secretName`. A value that the chart doesn't know is refused.
 
 ```sh
-helm install house oci://ghcr.io/oldsj/charts/house --version 0.1.0 -f my-values.yaml
+helm install house oci://ghcr.io/oldsj/charts/house --version 0.2.0 -f my-values.yaml
 ```
 
 ## 3. Apple Home, once
@@ -56,7 +65,7 @@ Within ten seconds the service finds it. If you already have a bridge from anoth
 
 ## Changing the settings
 
-The pod copies the Secret when it starts, so afterwards: `kubectl rollout restart deploy/house`. The old copy stops before the new one starts, and with one mistake the new one doesn't start at all. So ask the one that still runs first. This changes nothing:
+The pod copies its Secrets when it starts, so afterwards: `kubectl rollout restart deploy/house`. The old copy stops before the new one starts, and with one mistake the new one doesn't start at all. So ask the one that still runs first. This changes nothing:
 
 ```sh
 kubectl exec -i deploy/house -c house -- /house check /dev/stdin <house.toml
@@ -137,5 +146,7 @@ kubectl exec -i house-files -- sh -c 'umask 077; cat >/var/lib/house/bridge.json
 ```
 
 `setup-code` goes the same way. An old copy brings back controllers that were removed since. Delete the pod before you start the service again.
+
+**A bridge can move to another address** with these two files, and nobody has to pair again. [check-house.sh](../../experiments/homekit/check-house.sh) tries it on one computer, with pretend devices and a controller that isn't ours: it pairs, the service stops, and a second one starts from copies of the files at another address and port. The same controller then reads there, switches a light and hears of a change. But it is told the new address. **Not tried: a real home hub,** which has to find it by itself from the announcement on the network.
 
 **To unpair everyone,** use the same pod with the service's own image, `args: [forget-controllers, /settings/house.toml]` instead of `command`, and the Secret mounted at `/settings`.

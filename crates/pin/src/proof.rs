@@ -120,8 +120,17 @@ impl Memory {
             let own = self.saved.screens[ticket.screen as int];
             &&& new.looking is None && new.tickets == self.tickets && new.saved.waited == self.saved.waited
             &&& if right {
-                &&& answer matches Answer::Unlock(unlock) && unlock.ticket == ticket && (self.saved.wrong > 0 ==> unlock.wrong
-                    == self.saved.wrong - 1)
+                &&& match answer {
+                    Answer::Unlock(unlock) => unlock.was_for() == ticket && (self.saved.wrong > 0 ==> unlock.wrong
+                        == self.saved.wrong - 1),
+                    Answer::OpenGarage(open) => open.was_for() == ticket && (self.saved.wrong > 0 ==> open.wrong
+                        == self.saved.wrong - 1),
+                    Answer::AlarmOff(off) => off.was_for() == ticket && (self.saved.wrong > 0 ==> off.wrong
+                        == self.saved.wrong - 1),
+                    Answer::Pass(pass) => pass.was_for() == ticket && (self.saved.wrong > 0 ==> pass.wrong
+                        == self.saved.wrong - 1),
+                    _ => false,
+                }
                 &&& new.saved.wrong == 0 && self.has_own(ticket.screen, Tries { wrong: 0, waited: own.waited }, new)
             } else {
                 &&& answer == (Answer::Wrong {
@@ -509,12 +518,12 @@ impl Memory {
         self.finds_look(now, event, awake, next);
         new.keeps_tickets(self, awake, next);
         new.keeps_look(self, awake, next);
-        assert(next.unlocks_only_for_a_right_pin()) by {
-            if let Answer::Unlock(unlock) = answer {
-                let ticket = unlock.was_for();
+        assert(next.gives_only_what_the_ticket_was_for()) by {
+            if next.was_right(end) {
+                let ticket = event->ticket;
                 let (g, l) = choose|g: int, l: int| #[trigger] next.is_looking(g, l, ticket);
                 assert(next.is_looking(g, l, ticket));
-                unlocks_once(next, g, l, ticket);
+                gives_once(next, g, l, ticket);
             }
         }
         assert(next.five_and_then_a_pause());
@@ -724,14 +733,14 @@ impl Memory {
 }
 
 /// Whoever looked at a PIN for the ticket from moment `g` before, it is the same look, and it isn't over yet.
-proof fn unlocks_once(history: History, g: int, l: int, ticket: Ticket)
+proof fn gives_once(history: History, g: int, l: int, ticket: Ticket)
     requires
         history.is_looking(g, l, ticket),
     ensures
-        history.gave_no_unlock_yet(g),
+        history.gave_nothing_yet(g),
 {
     assert forall|n: int, m: int, other: Ticket|
-        0 <= n < history.end() && #[trigger] history.until(n).is_looking(g, m, other) implies !(history.moments[n].answer is Unlock) by {
+        0 <= n < history.end() && #[trigger] history.until(n).is_looking(g, m, other) implies !history.was_right(n) by {
         let then = history.until(n);
         assert(then.until(m).gave(g, other) && history.until(l).gave(g, ticket));
         assert(then.looked(m, other));

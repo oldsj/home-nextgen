@@ -14,6 +14,7 @@ use jiff::tz::TimeZone;
 use rules::access::Devices;
 use rules::heats_again::{self, HeatsAgain};
 use rules::lock::Limits;
+use rules::passes::Purpose;
 use rules::pins::MOST_SCREENS;
 use rules::timed::{Days, Timed, WINDOW_SECONDS, Weekday};
 use rules::{Caller, Kind, Permission};
@@ -23,8 +24,8 @@ use crate::keys::KeyHash;
 use crate::outside::Address;
 use crate::pins;
 
-/// An order that the lock doesn't confirm in this time is over.
-const CONFIRM_WITHIN: Duration = Duration::from_secs(20);
+/// An order that the lock, the garage door or the alarm doesn't confirm in this time is over.
+pub(crate) const CONFIRM_WITHIN: Duration = Duration::from_secs(20);
 /// Auto-lock stops after this many orders in a row that didn't lock.
 const TRIES: u8 = 3;
 /// Somebody hears of it when the door wasn't known to be locked for auto-lock's delay and this many
@@ -111,6 +112,8 @@ pub struct Apple {
     pub(crate) listen: SocketAddr,
     /// The network interface to announce the bridge on. Without one, only this computer can use it.
     pub(crate) announce_on: Option<String>,
+    /// There is a home hub, so somebody hears of it when none gets in.
+    pub(crate) home_hub: bool,
     pub(crate) state_file: PathBuf,
     pub(crate) setup_code_file: PathBuf,
     /// The devices with a `homekit_id`.
@@ -220,12 +223,17 @@ pub(crate) enum Role {
         door: Arc<str>,
         limits: Limits,
     },
+    /// A garage door or an alarm.
+    Goal {
+        kind: Kind,
+        max_age: Duration,
+    },
 }
 
 impl Role {
     pub const fn kind(&self) -> Kind {
         match self {
-            Self::Ordinary { kind, .. } => *kind,
+            Self::Ordinary { kind, .. } | Self::Goal { kind, .. } => *kind,
             Self::Door { .. } => Kind::Door,
             Self::Lock { .. } => Kind::Lock,
         }
@@ -354,6 +362,8 @@ enum KindEntry {
     Leak,
     Temperature,
     Lock,
+    Garage,
+    Alarm,
 }
 
 impl From<KindEntry> for Kind {
@@ -366,6 +376,8 @@ impl From<KindEntry> for Kind {
             KindEntry::Leak => Self::Leak,
             KindEntry::Temperature => Self::Temperature,
             KindEntry::Lock => Self::Lock,
+            KindEntry::Garage => Self::Garage,
+            KindEntry::Alarm => Self::Alarm,
         }
     }
 }
@@ -377,6 +389,8 @@ struct HomekitEntry {
     name: String,
     listen: SocketAddr,
     announce_on: Option<String>,
+    #[serde(default)]
+    home_hub: bool,
     state_file: PathBuf,
     setup_code_file: PathBuf,
 }
@@ -539,6 +553,14 @@ enum PermissionEntry {
     Lock,
     Unlock,
     UnlockWithPin,
+    SeeGarage,
+    OpenGarageWithPin,
+    SeeAlarm,
+    SetAlarm,
+    CamerasWithPin,
+    WallWithPin,
+    FamilyWithPin,
+    CheckPasses,
     Pretend,
 }
 
@@ -551,6 +573,14 @@ impl From<PermissionEntry> for Permission {
             PermissionEntry::Lock => Self::Lock,
             PermissionEntry::Unlock => Self::Unlock,
             PermissionEntry::UnlockWithPin => Self::UnlockWithPin,
+            PermissionEntry::SeeGarage => Self::SeeGarage,
+            PermissionEntry::OpenGarageWithPin => Self::OpenGarageWithPin,
+            PermissionEntry::SeeAlarm => Self::SeeAlarm,
+            PermissionEntry::SetAlarm => Self::SetAlarm,
+            PermissionEntry::CamerasWithPin => Self::PassWithPin(Purpose::Cameras),
+            PermissionEntry::WallWithPin => Self::PassWithPin(Purpose::Wall),
+            PermissionEntry::FamilyWithPin => Self::PassWithPin(Purpose::Family),
+            PermissionEntry::CheckPasses => Self::CheckPasses,
             PermissionEntry::Pretend => Self::Pretend,
         }
     }
@@ -689,6 +719,18 @@ impl File {
                 "{name}: thermometers aren't in Apple Home yet. Remove `homekit_id`"
             ));
         }
+        let is_goal = matches!(entry.kind, KindEntry::Garage | KindEntry::Alarm);
+        if is_goal && entry.homekit_id.is_some() {
+            return bad(format!(
+                "{name}: garage doors and alarms aren't in Apple Home. Remove `homekit_id`"
+            ));
+        }
+        if is_goal && !entry.pretend {
+            return bad(format!(
+                "{name}: there is no driver for a real garage door or a real alarm yet. Only a pretend one with \
+                 `pretend = true` works"
+            ));
+        }
         let thermometer = entry.kind == KindEntry::Temperature
             && (entry.zigbee.is_some() || entry.zwave.is_some());
         if thermometer && entry.unit.is_none() {
@@ -718,8 +760,24 @@ impl File {
                     "{name}: a thermometer needs `silent_after_minutes`"
                 ));
             }
+            // No usual value either: until then it would be "closed" or "off" without anybody knowing.
+            (KindEntry::Garage | KindEntry::Alarm, None, Some(max_age)) => Role::Goal {
+                kind: entry.kind.into(),
+                max_age,
+            },
+            (KindEntry::Garage | KindEntry::Alarm, None, None) => {
+                return bad(format!(
+                    "{name}: a garage door or an alarm needs `silent_after_minutes`"
+                ));
+            }
             (KindEntry::Lock, Some(door), Some(max_age)) => {
                 let sensor = self.find(door, KindEntry::Door, name)?;
+                let has_it = |other: &&DeviceEntry| other.door.as_ref() == Some(door);
+                if self.devices.iter().filter(has_it).count() > 1 {
+                    return bad(format!(
+                        "{name}: another lock has {door} too. Each lock needs a door sensor of its own"
+                    ));
+                }
                 let door_max_age = sensor.silent_after_minutes.map_or(Duration::ZERO, minutes);
                 let rule = self.auto_lock.iter().find(|rule| rule.lock == *name);
                 let delay = match rule {
@@ -782,9 +840,13 @@ impl File {
                 return bad(format!("{name}: only a lock has `door`"));
             }
         };
-        if entry.kind != KindEntry::Lock && (entry.alert_after_minutes.is_some() || entry.pretend) {
+        let is_lock = entry.kind == KindEntry::Lock;
+        if !is_lock && entry.alert_after_minutes.is_some() {
+            return bad(format!("{name}: only a lock has `alert_after_minutes`"));
+        }
+        if entry.pretend && !is_lock && !is_goal {
             return bad(format!(
-                "{name}: only a lock has `alert_after_minutes` and `pretend`"
+                "{name}: only a lock, a garage door and an alarm say `pretend`"
             ));
         }
         if entry.dimmable.is_some() && entry.kind != KindEntry::Light {
@@ -990,7 +1052,13 @@ impl File {
         // docs/homekit.md says what the others still need.
         let ready = |kind| match kind {
             Kind::Fan | Kind::Light => true,
-            Kind::Plug | Kind::Door | Kind::Leak | Kind::Temperature | Kind::Lock => false,
+            Kind::Plug
+            | Kind::Door
+            | Kind::Leak
+            | Kind::Temperature
+            | Kind::Lock
+            | Kind::Garage
+            | Kind::Alarm => false,
         };
         let not_ready = shown.iter().find(|shown| !ready(shown.kind));
         entry.check_reach(not_ready.map(|shown| &*shown.name))?;
@@ -1015,6 +1083,7 @@ impl File {
             name: entry.name.clone(),
             listen: entry.listen,
             announce_on: entry.announce_on.clone(),
+            home_hub: entry.home_hub,
             state_file: entry.state_file.clone(),
             setup_code_file: entry.setup_code_file.clone(),
             shown,
@@ -1022,21 +1091,23 @@ impl File {
     }
 
     fn pins(&self, callers: &[Known]) -> Result<Option<PinFiles>, BadSettings> {
-        let with_pin = |known: &&Known| known.caller.may(Permission::UnlockWithPin);
-        let screens: Vec<_> = callers.iter().filter(with_pin).collect();
-        if screens.len() > MOST_SCREENS {
+        let screens = callers.iter().filter(|known| known.caller.takes_pins());
+        if screens.count() > MOST_SCREENS {
             return bad(format!(
-                "callers: only {MOST_SCREENS} may have `unlock_with_pin`"
+                "callers: only {MOST_SCREENS} may have rights with a PIN"
             ));
         }
-        for Known { caller, key } in screens {
+        for Known { caller, key } in callers {
+            if !caller.takes_pins() && !caller.may(Permission::CheckPasses) {
+                continue;
+            }
             let name = caller.name();
             if self.pins.is_none() {
-                return bad(format!("caller {name}: `unlock_with_pin` needs [pins]"));
+                return bad(format!("caller {name}: PINs and passes need [pins]"));
             }
             if key.is_none() {
                 return bad(format!(
-                    "caller {name}: `unlock_with_pin` is only for the API, so it needs a `key_hash`"
+                    "caller {name}: PINs and passes are only for the API, so it needs a `key_hash`"
                 ));
             }
         }
@@ -1325,9 +1396,14 @@ fn callers(file: &File) -> Result<Vec<Known>, BadSettings> {
         if (caller.may(unlock) || caller.may(with_pin)) && !caller.may(Permission::Lock) {
             return bad(format!("caller {name}: to unlock, it needs `lock` too"));
         }
-        if caller.may(unlock) && caller.may(with_pin) {
+        if caller.may(unlock) && caller.takes_pins() {
             return bad(format!(
-                "caller {name}: with `unlock` it needs no PIN, so leave out one of the two"
+                "caller {name}: where somebody types PINs, nobody unlocks without one, so leave out `unlock`"
+            ));
+        }
+        if caller.may(Permission::CheckPasses) && (caller.takes_pins() || caller.may(unlock)) {
+            return bad(format!(
+                "caller {name}: `check_passes` is for the agent, with a key of its own that never unlocks and takes no PIN"
             ));
         }
         known.push(Known {

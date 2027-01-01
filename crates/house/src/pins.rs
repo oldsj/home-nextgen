@@ -4,7 +4,7 @@
 //! The file belongs to one user alone. Its first line is JSON, its second the SHA-256 of that. It is always
 //! replaced as a whole, by the service, which counts tries in it, and by `house set-pin`. Both can do so at any
 //! time, because each reads it anew under a lock first. A file that is missing, isn't right or can't be written
-//! means that nobody can unlock with a PIN.
+//! means that nobody can do anything with a PIN.
 //!
 //! A second file holds a secret that goes into every hash. Whoever has only the first can't try a single PIN.
 //!
@@ -25,8 +25,8 @@ use std::time::{Duration, Instant};
 use argon2::password_hash::phc::PasswordHash;
 use argon2::password_hash::{Error as HashError, PasswordHasher as _, PasswordVerifier as _};
 use argon2::{Algorithm, Argon2, Params, Version};
-use rules::Caller;
 use rules::pins::{Guard, MOST_COUNTS, Saved, TooMany, Tries};
+use rules::{Caller, Kind};
 use rustix::fs::OFlags;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -151,10 +151,11 @@ struct Screen {
     waited_seconds: u64,
 }
 
-#[derive(Serialize, Deserialize)]
+/// Two are the same only as long as nobody has set the PIN anew: then the salt is another.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Parent {
-    name: String,
+pub(crate) struct Parent {
+    pub name: String,
     /// In the usual form, `$argon2id$v=19$...`, with a salt of its own.
     hash: String,
 }
@@ -196,10 +197,10 @@ impl Book {
     pub fn guard<'a>(
         &self,
         callers: impl IntoIterator<Item = &'a Caller>,
-        locks: Vec<Arc<str>>,
+        devices: Vec<(Arc<str>, Kind)>,
         now: Duration,
     ) -> Result<Guard, String> {
-        Guard::start(callers, locks, self.saved(), now).map_err(|TooMany { gone }| {
+        Guard::start(callers, devices, self.saved(), now).map_err(|TooMany { gone }| {
             format!(
                 "the file still counts wrong PINs from {gone} screens that aren't in the settings any more, and \
                  there is no room for the new screens. Give those the names of old ones, or delete the file and \
@@ -212,11 +213,11 @@ impl Book {
     ///
     /// # Errors
     /// When it couldn't look, such as without enough memory.
-    fn whose(&self, pin: &Pin, secret: &Secret) -> Result<Option<&str>, String> {
+    fn whose(&self, pin: &Pin, secret: &Secret) -> Result<Option<&Parent>, String> {
         let mut found = None;
         for parent in &self.parents {
             if is_right(pin, &parent.hash, secret)? {
-                found = Some(parent.name.as_str());
+                found = Some(parent);
             }
         }
         Ok(found)
@@ -271,11 +272,24 @@ pub(crate) struct PinFile {
 
 /// Whose PIN it is, or `None` when it is wrong.
 ///
-/// As long as this lives, nobody can take a PIN away or change one. So keep it until the unlock is on its way:
-/// then `forget-pin` can't say "done" in between.
+/// As long as this lives, nobody can take a PIN away or change one. So keep it until the unlock is on its way, or
+/// the pass is given: then `forget-pin` can't say "done" in between.
 pub(crate) struct Looked {
-    pub parent: Option<String>,
+    pub parent: Option<Parent>,
     _lock: File,
+}
+
+/// Everybody who has a PIN. As long as this lives, that stays so, as with [`Looked`].
+pub(crate) struct Parents {
+    all: Vec<Parent>,
+    _lock: File,
+}
+
+impl Parents {
+    /// Whether this one still has that same PIN.
+    pub fn have(&self, parent: &Parent) -> bool {
+        self.all.contains(parent)
+    }
 }
 
 impl PinFile {
@@ -312,16 +326,13 @@ impl PinFile {
     /// When the file isn't right, or can't be written. Then nobody may look at a PIN.
     pub fn save(&self, now: impl FnOnce() -> Option<Saved>) -> Result<(), String> {
         let lock = lock_soon(&self.files.file)?;
-        self.save_under(&lock, now).map(drop)
+        let now = now().ok_or("nobody counts the tries")?;
+        self.save_under(&lock, &now).map(drop)
     }
 
-    fn save_under(
-        &self,
-        _lock: &File,
-        now: impl FnOnce() -> Option<Saved>,
-    ) -> Result<(Book, Secret), String> {
+    fn save_under(&self, _lock: &File, now: &Saved) -> Result<(Book, Secret), String> {
         let (mut book, secret) = self.read()?;
-        book.count(&now().ok_or("nobody counts the tries")?);
+        book.count(now);
         replace(&self.files.file, &book)?;
         Ok((book, secret))
     }
@@ -329,13 +340,37 @@ impl PinFile {
     /// Looks at a PIN. The try is saved first, or nobody looks. One look at a time, because each needs its
     /// memory.
     ///
+    /// `now` says `None` when this look is over, because nobody waits for it any more. Then nobody looks either, and the
+    /// answer is `None`. It is asked again after saving, which can take a while.
+    ///
     /// # Errors
     /// When nobody could look.
-    pub fn look(&self, pin: &Pin, now: impl FnOnce() -> Option<Saved>) -> Result<Looked, String> {
+    pub fn look(
+        &self,
+        pin: &Pin,
+        now: impl Fn() -> Option<Saved>,
+    ) -> Result<Option<Looked>, String> {
         let lock = lock_soon(&self.files.file)?;
-        let (book, secret) = self.save_under(&lock, now)?;
-        Ok(Looked {
-            parent: book.whose(pin, &secret)?.map(ToOwned::to_owned),
+        let Some(tries) = now() else {
+            return Ok(None);
+        };
+        let (book, secret) = self.save_under(&lock, &tries)?;
+        if now().is_none() {
+            return Ok(None);
+        }
+        Ok(Some(Looked {
+            parent: book.whose(pin, &secret)?.cloned(),
+            _lock: lock,
+        }))
+    }
+
+    /// # Errors
+    /// The same as for [`PinFile::open`].
+    pub fn parents(&self) -> Result<Parents, String> {
+        let lock = lock_soon(&self.files.file)?;
+        let (book, _) = self.read()?;
+        Ok(Parents {
+            all: book.parents,
             _lock: lock,
         })
     }
@@ -656,6 +691,7 @@ fn checksum(json: &[u8]) -> String {
 pub(crate) mod tests {
     use super::*;
 
+    use std::cell::Cell;
     use std::process::Command;
     use std::sync::mpsc::channel;
 
@@ -684,6 +720,18 @@ pub(crate) mod tests {
         pub fn new_secret(&self) {
             fs::remove_file(self.secret()).unwrap();
             new_secret(&self.secret()).unwrap();
+        }
+
+        /// Whether nobody has it locked.
+        pub fn is_free(&self) -> bool {
+            let file = File::open(beside(&self.pins(), LOCK)).unwrap();
+            file.try_lock().is_ok()
+        }
+
+        /// Whether a service has it.
+        pub fn is_in_use(&self) -> bool {
+            let file = File::open(beside(&self.pins(), SERVICE)).unwrap();
+            file.try_lock().is_err()
         }
 
         pub fn allow(&self, mode: u32) {
@@ -719,7 +767,7 @@ pub(crate) mod tests {
         fn whose(&self, pin: &str) -> Option<String> {
             let (book, secret) = read_all(&self.files()).unwrap();
             let whose = book.whose(&Pin::parse(pin).unwrap(), &secret).unwrap();
-            whose.map(ToOwned::to_owned)
+            whose.map(|parent| parent.name.clone())
         }
     }
 
@@ -866,7 +914,7 @@ pub(crate) mod tests {
         let new = Secret::read(&old).unwrap();
         book.secret_check = new.check();
         let pin = Pin::parse("407162").unwrap();
-        assert_eq!(book.whose(&pin, &new).unwrap(), None);
+        assert!(book.whose(&pin, &new).unwrap().is_none());
     }
 
     /// When a service hands over, the last try of the old one counts for the new one.
@@ -900,8 +948,9 @@ pub(crate) mod tests {
         folder.set("noor", "918304").unwrap();
         let service = PinFile::new(folder.files());
         let pin = Pin::parse("407162").unwrap();
-        let looked = service.look(&pin, || Some(wrong(1))).unwrap();
-        assert_eq!(looked.parent.as_deref(), Some("ezra"));
+        let looked = service.look(&pin, || Some(wrong(1))).unwrap().unwrap();
+        let parent = looked.parent.as_ref();
+        assert!(parent.is_some_and(|parent| parent.name == "ezra"));
         let settings = folder.settings();
         let (says, done) = channel();
         let forgets = thread::spawn(move || {
@@ -912,8 +961,27 @@ pub(crate) mod tests {
         done.recv_timeout(Duration::from_millis(50)).unwrap_err();
         drop(looked);
         forgets.join().unwrap();
-        let looked = service.look(&pin, || Some(wrong(1))).unwrap();
-        assert_eq!(looked.parent, None);
+        let looked = service.look(&pin, || Some(wrong(1))).unwrap().unwrap();
+        assert!(looked.parent.is_none());
+    }
+
+    /// The PIN is right, so a look that went on would say whose it is.
+    #[test]
+    fn nobody_looks_at_a_pin_once_the_look_is_over() {
+        let folder = Folder::new("over");
+        folder.set("ezra", "407162").unwrap();
+        let service = PinFile::new(folder.files());
+        let pin = Pin::parse("407162").unwrap();
+        assert!(service.look(&pin, || None).unwrap().is_none());
+        assert_eq!(saved(&folder).wrong, 0);
+        // It ends while the count is saved.
+        let asked = Cell::new(0);
+        let once = || {
+            asked.set(asked.get() + 1);
+            (asked.get() == 1).then(|| wrong(1))
+        };
+        assert!(service.look(&pin, once).unwrap().is_none());
+        assert_eq!((asked.get(), saved(&folder).wrong), (2, 1));
     }
 
     #[test]

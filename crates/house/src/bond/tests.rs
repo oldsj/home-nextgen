@@ -35,7 +35,7 @@ fn token_file(token: &str) -> PathBuf {
     let count = COUNT.fetch_add(1, Ordering::Relaxed);
     let name = format!("house-bond-{}-{count}", std::process::id());
     let file = std::env::temp_dir().join(name);
-    fs::write(&file, format!("{token}\n")).unwrap();
+    fs::write(&file, token).unwrap();
     fs::set_permissions(&file, Permissions::from_mode(0o600)).unwrap();
     file
 }
@@ -223,6 +223,14 @@ async fn a_change_is_found_when_its_push_got_lost() {
     let house = House::ready(NO_PUSH_NEEDED).await;
     house.bond.change_quietly("power", 1);
     house.fan_is(Some((true, 50))).await;
+}
+
+#[tokio::test]
+async fn a_token_works_with_and_without_a_line_end() {
+    for token in [TOKEN.to_owned(), format!("{TOKEN}\n")] {
+        let house = House::new(ONLY_PUSH, &token, true).await;
+        house.fan_is(Some((false, 50))).await;
+    }
 }
 
 #[tokio::test]

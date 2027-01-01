@@ -10,8 +10,9 @@ use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 use tokio::time::{MissedTickBehavior, interval, sleep};
 
-/// The Bond forgets who didn't ask again for 125 seconds.
-const ASK_AGAIN: Duration = Duration::from_secs(60);
+/// The Bond forgets who didn't ask again for 125 seconds. A router on the way may forget a quiet conversation
+/// in less than a minute, and then no push gets through.
+const ASK_AGAIN: Duration = Duration::from_secs(25);
 const AFTER_AN_ERROR: Duration = Duration::from_secs(10);
 /// A longer packet is cut off, and then it isn't JSON any more.
 const MAX_PACKET: usize = 4 * 1024;

@@ -14,11 +14,12 @@ use std::time::{Duration, SystemTime};
 use jiff::civil::date;
 use jiff::tz::TimeZone;
 use jiff::{Timestamp, ZonedDateTime};
+use rules::goal::{self, End};
 use rules::heats_again::{Act as Heating, HeatsAgain};
 use rules::lock::{Act, Alert, Event, Keeper, Latest, Look, Outcome, Report};
 use rules::timed::{self, LocalTime, Timed};
-use rules::{Allowed, Bolt, BoltOrder, Caller, Command, Denied, Door, Kind, Leak, Permission};
-use rules::{Setting, State, Turn};
+use rules::{Allowed, Bolt, BoltOrder, Caller, Command, Denied, Door, Goal, Kind, Leak};
+use rules::{Permission, Setting, State, Turn};
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::time::{Instant, MissedTickBehavior, interval, timeout};
 
@@ -27,14 +28,14 @@ use crate::keys::KeyHash;
 use crate::pretend::{self, Pretend};
 use crate::radio;
 use crate::screen_time::{self, App};
-use crate::settings::{self, BadSettings, Known, Role, Settings};
+use crate::settings::{self, BadSettings, CONFIRM_WITHIN, Known, Role, Settings};
 use crate::warnings::{self, News, Phone, Unread, What as Warning};
 use crate::{log, record};
 
 mod unlock;
 
 use unlock::Pins;
-pub use unlock::{PinError, RightPin, Ticket};
+pub use unlock::{NewPass, PinError, RightPin, Ticket};
 
 /// How often time is looked at.
 const TICK: Duration = Duration::from_secs(1);
@@ -55,7 +56,7 @@ const LEAVE_WITHIN: Duration = Duration::from_secs(4);
 const WARN_AGAIN: Duration = Duration::from_secs(12 * 3600);
 /// Orders waiting for one device. More are refused.
 const WAITING_ORDERS: usize = 8;
-/// Keep at least this many changes, and enough for every device to change twice.
+/// Keep at least this many changes, and enough for every device that the caller sees to change twice.
 const WAITING_CHANGES: usize = 64;
 const STREAMS_PER_CALLER: usize = 2;
 
@@ -74,9 +75,23 @@ pub struct Device {
     pub alert: Option<Alert>,
     /// Only for the lock: whether somebody should look because the door isn't known to be locked.
     pub look: Look,
+    /// Only for the lock: the sensor on its door, for a caller who may see that one too. The room doesn't say
+    /// it, because two doors can be in one.
+    pub door: Option<Arc<str>>,
 }
 
 impl Device {
+    /// What this caller may know of it. `None`: nothing.
+    fn seen_by(&self, caller: &Caller) -> Option<Self> {
+        caller.sees_device(&self.name, self.kind()).then(|| {
+            let mut device = self.clone();
+            device
+                .door
+                .take_if(|door| !caller.sees_device(door, Kind::Door));
+            device
+        })
+    }
+
     #[must_use]
     pub const fn kind(&self) -> Kind {
         self.state.kind()
@@ -86,7 +101,7 @@ impl Device {
 /// Why a command didn't work.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SendError {
-    /// There is no such device, or this caller may not know about it.
+    /// There is no such thing, or this caller may not know about it.
     NoSuchDevice,
     Forbidden,
     /// This kind of device can't do that.
@@ -105,8 +120,10 @@ pub enum SendError {
     AskAgain,
     /// The lock says that it is locked, but the door may only lean on its bolt.
     UnlockFirst,
-    /// This caller unlocks with a parent's PIN, or not at all: see [`Front::ticket`].
+    /// This caller does that with a parent's PIN, or not at all: see [`Front::ticket`].
     NeedsPin,
+    /// The alarm rings, so it isn't turned on again: that could silence it.
+    Ringing,
 }
 
 impl From<Denied> for SendError {
@@ -137,6 +154,7 @@ impl fmt::Display for SendError {
                 "the bolt was out in an open door: unlock it once, then lock again"
             }
             Self::NeedsPin => "it needs a parent's PIN",
+            Self::Ringing => "the alarm is ringing: only a parent's PIN turns it off",
         })
     }
 }
@@ -149,6 +167,7 @@ pub(crate) type Answer = oneshot::Sender<Result<(), SendError>>;
 pub(crate) enum Job {
     Set(SetJob),
     Bolt(BoltJob),
+    Goal(GoalJob),
 }
 
 /// An order for an ordinary device. It is only worth something for as long as somebody waits.
@@ -215,6 +234,20 @@ impl BoltJob {
     /// [`Link::report`] and not with the lock's own time.
     pub fn take(self, link: &Link) -> Option<Turn> {
         link.hub.take(&link.name)
+    }
+}
+
+/// The same for a garage door or an alarm.
+pub(crate) struct GoalJob(());
+
+impl GoalJob {
+    /// Where it has to go, once, or `None` when the order is over. The same rules hold as for
+    /// [`BoltJob::take`], except that it may say while it is on its way that it moves.
+    ///
+    /// Opening only ever opens: it never closes a door that is open or on its way. And turning an alarm on
+    /// never silences one that rings.
+    pub fn take(self, link: &Link) -> Option<Goal> {
+        link.hub.take_goal(&link.name)
     }
 }
 
@@ -338,10 +371,12 @@ struct Core {
     /// The rules at a set time, each with its name.
     timed: Vec<(Arc<str>, Timed)>,
     heats_again: Vec<(Arc<str>, HeatsAgain)>,
-    /// The steady clock and the wall clock at the last event.
+    /// The steady clock and the wall clock at the last look.
     last: (Instant, SystemTime),
     /// How often the computer slept, or its clock jumped.
     sleeps: u64,
+    /// The same at the last tick.
+    sleeps_at_tick: u64,
     /// When the program last went on after it had slept or hung.
     woke: Option<Instant>,
     /// When the rules ran last.
@@ -370,6 +405,8 @@ struct Slot {
     known: What,
     /// `false`: a light that can't dim.
     dimmable: bool,
+    /// How many orders people have given a lock, a garage door or an alarm. The last one is the one that counts.
+    orders: u64,
     /// What the front ends were told last.
     told: Device,
     /// Only for a leak sensor.
@@ -400,6 +437,14 @@ enum What {
     Ordinary(Latest<Option<State>>),
     Door(Latest<Door>),
     Lock(Box<Lock>),
+    /// A garage door or an alarm.
+    Goal(Box<goal::Keeper<Waits>>),
+}
+
+/// Whoever waits for the end of an order to a garage door or an alarm, and where the lines about it go.
+struct Waits {
+    answer: Answer,
+    log: fn(fmt::Arguments<'_>),
 }
 
 struct Lock {
@@ -408,19 +453,17 @@ struct Lock {
     sent: Option<Sent>,
     /// A person's order to lock just failed, and that has to be told.
     failed: bool,
-    /// How many orders people have given it. The last one is the one that counts.
-    orders: u64,
     /// When somebody was last told that something is wrong with it, until all of it is over.
     warned: Option<Duration>,
 }
 
-/// Whoever gave an order for the lock, and waits for the answer.
+/// Whoever gave an order for a lock, a garage door or an alarm, and waits for the answer.
 struct Person {
     came: Came,
     answer: Answer,
 }
 
-/// When an order for a lock came in, and which one it was. Whoever typed a PIN has to wait until somebody has
+/// When a person's order came in, and which one it was. Whoever typed a PIN has to wait until somebody has
 /// looked at it, so an order doesn't always go out at once.
 #[derive(Clone, Copy)]
 struct Came {
@@ -562,6 +605,24 @@ impl Hub {
             .tell(Warning::NoAppleHome, &"apple-home".into(), over);
     }
 
+    /// No home hub has got in for too long, or that is over.
+    pub(crate) fn no_home_hub(&self, over: bool) {
+        let core = self.core();
+        core.warnings
+            .tell(Warning::NoHomeHub, &"home-hub".into(), over);
+    }
+
+    /// How often the computer slept, or its clock jumped, since the start.
+    pub(crate) fn sleeps(&self) -> u64 {
+        self.core().sleeps
+    }
+
+    /// As if the computer had slept for so long: only the wall clock went on.
+    #[cfg(test)]
+    pub(crate) fn sleeps_for(&self, time: Duration) {
+        self.core().last.1 -= time;
+    }
+
     /// Whether the rules still run.
     pub(crate) fn is_ticking(&self) -> bool {
         let ticked = self.core().ticked;
@@ -592,8 +653,13 @@ impl Hub {
                     may_not_hold_door: false,
                     alert: None,
                     look: Look::default(),
+                    door: match &device.role {
+                        Role::Lock { door, .. } => Some(Arc::clone(door)),
+                        _ => None,
+                    },
                 },
                 over: false,
+                orders: 0,
                 name: device.name,
                 jobs,
                 world,
@@ -619,22 +685,31 @@ impl Hub {
                         door,
                         sent: None,
                         failed: false,
-                        orders: 0,
                         warned: None,
                     })),
+                    Role::Goal { max_age, .. } => {
+                        let limits = goal::Limits {
+                            max_age,
+                            leave_within: LEAVE_WITHIN,
+                            confirm_within: CONFIRM_WITHIN,
+                        };
+                        What::Goal(Box::new(goal::Keeper::new(kind, limits, Duration::ZERO)))
+                    }
                 },
             });
         }
-        let capacity = WAITING_CHANGES.max(2 * slots.len());
+        let changes = |known: Known| {
+            // Only from what this caller may see, or how much it can miss would tell that there is more.
+            let sees = |slot: &&Slot| known.caller.sees_device(&slot.name, slot.told.kind());
+            let capacity = WAITING_CHANGES.max(2 * slots.iter().filter(sees).count());
+            (known, broadcast::Sender::new(capacity))
+        };
+        let callers = settings.callers.into_iter().map(changes).collect();
         let start = Instant::now();
         let hub = Self {
             inner: Arc::new(Inner {
                 start,
-                callers: settings
-                    .callers
-                    .into_iter()
-                    .map(|known| (known, broadcast::Sender::new(capacity)))
-                    .collect(),
+                callers,
                 zone: settings.zone,
                 clock_is_set_file: settings.clock_is_set_file,
                 core: Mutex::new(Core {
@@ -644,6 +719,7 @@ impl Hub {
                     heats_again: settings.heats_again,
                     last: (start, wall_clock(start)),
                     sleeps: 0,
+                    sleeps_at_tick: 0,
                     woke: None,
                     ticked: None,
                     warnings: Warnings::default(),
@@ -737,13 +813,14 @@ impl Hub {
     /// `local` is `None` while the clock can be wrong.
     pub(crate) fn tick(&self, local: impl Into<Option<LocalTime>>) {
         let local = local.into();
-        let sleeps = self.core().sleeps;
         let due = self.with(|core, now| {
-            // When the clock jumps right now, nobody knows on which side of the jump this time is.
+            // When the clock has jumped since the last tick, nobody knows on which side of the jump this time is.
+            let sleeps = std::mem::replace(&mut core.sleeps_at_tick, core.sleeps);
             let local = local.filter(|_| core.sleeps == sleeps);
             core.ticked = Some(Instant::now());
             for slot in &mut core.devices {
                 slot.lock_event(now, Event::Tick, None);
+                slot.goal_event(now, goal::Event::Tick);
                 if slot.went_quiet(now) {
                     log(format_args!(
                         "ALERT {}: it says nothing any more",
@@ -773,6 +850,19 @@ impl Hub {
             let order = lock.sent.as_mut()?.order.take()?;
             slot.lock_event(now, Event::Taken, None);
             Some(order.turn())
+        })
+    }
+
+    /// The same for a garage door or an alarm.
+    fn take_goal(&self, name: &str) -> Option<Goal> {
+        self.with(|core, now| {
+            let slot = core.slot(name)?;
+            // When it is too late, whoever asked hears so at once.
+            slot.goal_event(now, goal::Event::Tick);
+            match &mut slot.known {
+                What::Goal(keeper) => keeper.take(now),
+                _ => None,
+            }
         })
     }
 
@@ -811,6 +901,10 @@ impl Hub {
                     }
                 }
                 State::Lock(value) => slot.lock_event(now, Event::Bolt(Report { value, at }), None),
+                State::Garage(_) | State::Alarm(_) => {
+                    let report = Report { value: state, at };
+                    slot.goal_event(now, goal::Event::Report(report));
+                }
                 _ => {
                     if let What::Ordinary(latest) = &mut slot.known {
                         latest.take(
@@ -882,10 +976,18 @@ impl Hub {
         });
     }
 
+    /// The only way to the core, for whoever reads and for every event. It looks at the clocks first, not only
+    /// on a tick: the first thing after a sleep can be a driver that asks whether its order still counts, or a
+    /// front end that asks whether the door is locked. After a hang, a read can also be what lets auto-lock give
+    /// its order, as the tick at that moment would.
     fn core(&self) -> MutexGuard<'_, Core> {
         // Only a panic poisons it, and then the state is still what the last report said.
         let core = self.inner.core.lock();
-        core.unwrap_or_else(PoisonError::into_inner)
+        let mut core = core.unwrap_or_else(PoisonError::into_inner);
+        let now = self.inner.start.elapsed();
+        core.look_at_clocks(self.inner.start, now);
+        self.tell(&mut core, now);
+        core
     }
 
     /// Changes something and tells the front ends what is different. The time is read with the
@@ -893,20 +995,20 @@ impl Hub {
     fn with<T>(&self, change: impl FnOnce(&mut Core, Duration) -> T) -> T {
         let mut core = self.core();
         let now = self.inner.start.elapsed();
-        // Before every event, not only on a tick: the first thing after a sleep can be a driver
-        // that asks whether its order still counts.
-        core.forget_after_sleep(self.inner.start, now);
-        if core.ticked.is_some_and(|at| at.elapsed() > HUNG) {
-            core.woke = Some(Instant::now());
-        }
         let result = change(&mut core, now);
+        self.tell(&mut core, now);
+        result
+    }
+
+    /// Tells the front ends what is different now.
+    fn tell(&self, core: &mut Core, now: Duration) {
         let Core {
             devices,
             warnings,
             timed,
             heats_again,
             ..
-        } = &mut *core;
+        } = core;
         for slot in devices {
             let device = slot.device(now);
             slot.warn(now, &device, warnings);
@@ -921,19 +1023,29 @@ impl Hub {
                     }
                 }
                 for (known, changes) in &self.inner.callers {
-                    if known.caller.sees_device(&device.name, device.kind()) {
+                    if let Some(device) = device.seen_by(&known.caller) {
                         // An error only means that nobody listens.
-                        let _ = changes.send(device.clone());
+                        let _ = changes.send(device);
                     }
                 }
                 slot.told = device;
             }
         }
-        result
     }
 }
 
 impl Core {
+    fn look_at_clocks(&mut self, start: Instant, now: Duration) {
+        self.forget_after_sleep(start, now);
+        if self.ticked.is_some_and(|at| at.elapsed() > HUNG) {
+            self.woke = Some(Instant::now());
+            // A keeper only knows how old a report is when it hears that time has passed.
+            for slot in &mut self.devices {
+                slot.lock_event(now, Event::Tick, None);
+            }
+        }
+    }
+
     /// The steady clock stops while the computer sleeps, so old reports look new. The wall clock
     /// doesn't stop. Setting it by more than [`SLEPT`] looks the same, forward or back. Then a door
     /// that was known to be open is unknown until its next report, and a person's order to lock
@@ -970,6 +1082,7 @@ impl Core {
                 What::Ordinary(latest) => latest.forget(now),
                 What::Door(latest) => latest.forget(now),
                 What::Lock(_) => slot.lock_event(now, Event::Forget, None),
+                What::Goal(_) => slot.goal_event(now, goal::Event::Forget),
             }
         }
     }
@@ -983,37 +1096,50 @@ impl Core {
         self.woke.is_some_and(|at| at.elapsed() < WAKES_UP)
     }
 
-    /// A person's order for this lock comes in, and they may give it.
+    /// A person's order for this lock, garage door or alarm comes in, and they may give it.
     fn comes(&mut self, now: Duration, name: &str) -> Came {
         let slot = self.slot(name);
-        let number = slot.map_or(0, |slot| match &mut slot.known {
-            What::Lock(lock) => {
-                lock.orders += 1;
-                lock.orders
-            }
-            _ => 0,
+        let number = slot.map_or(0, |slot| {
+            slot.orders += 1;
+            slot.orders
         });
         Came { at: now, number }
     }
 
-    /// Passes a person's order to the lock, unless a newer one has come in since. Then somebody has already
-    /// heard that the door is locked, and an older unlock must not open it again.
-    fn turn(&mut self, now: Duration, name: &str, order: BoltOrder, person: Person) {
-        let stands_still = order.turn() == Turn::Unlock && self.wakes_up();
+    /// Passes a person's order to the lock, the garage door or the alarm, unless a newer one has come in since.
+    /// Then somebody has already heard that the door is locked or the alarm on, and an older order must not
+    /// undo that.
+    fn pass_on(&mut self, now: Duration, name: &str, order: Allowed, person: Person) {
+        // Only an order to lock may be late.
+        let is_lock = matches!(&order, Allowed::Bolt(order) if order.turn() == Turn::Lock);
+        let stands_still = !is_lock && self.wakes_up();
         let Some(slot) = self.slot(name) else { return };
-        let What::Lock(lock) = &slot.known else {
-            return;
-        };
+        let is_newest = person.came.number == slot.orders;
+        let log = log_for(&order);
         let (why, error) = if stands_still {
+            if is_newest {
+                // Whoever asked for something else since then must not see the older order carried out. Nothing
+                // happens for a lock.
+                slot.goal_event(now, goal::Event::Refused);
+            }
             let why = "refused, because the service stood still until just now";
             (why, SendError::AskAgain)
-        } else if person.came.number != lock.orders {
+        } else if !is_newest {
             let why = "refused, because a person gave a newer order";
             (why, SendError::Replaced)
         } else {
-            return slot.lock_event(now, Event::Person(order), Some(person));
+            return match order {
+                Allowed::Bolt(order) => slot.lock_event(now, Event::Person(order), Some(person)),
+                Allowed::Goal(order) => {
+                    let Person { came, answer } = person;
+                    let (came, waits) = (came.at, Waits { answer, log });
+                    slot.goal_event(now, goal::Event::Person { order, came, waits });
+                }
+                // It doesn't come this way.
+                Allowed::Set(_) => {}
+            };
         };
-        record(format_args!("order: {name}: {why}"));
+        log(format_args!("order: {name}: {why}"));
         let _ = person.answer.send(Err(error));
     }
 
@@ -1083,10 +1209,6 @@ impl Core {
 }
 
 impl Slot {
-    const fn is_lock(&self) -> bool {
-        matches!(self.known, What::Lock(_))
-    }
-
     fn device(&self, now: Duration) -> Device {
         let mut device = Device {
             name: Arc::clone(&self.name),
@@ -1096,10 +1218,12 @@ impl Slot {
             may_not_hold_door: false,
             alert: None,
             look: Look::default(),
+            door: self.told.door.clone(),
         };
         match &self.known {
             What::Ordinary(latest) => device.state = latest.get(now).unwrap_or(device.state),
             What::Door(latest) => device.state = State::Door(latest.get(now)),
+            What::Goal(keeper) => device.state = keeper.state(now),
             What::Lock(lock) => {
                 let bolt = lock.keeper.bolt();
                 device.may_not_hold_door = bolt == Bolt::Locked && lock.keeper.may_lean_on_bolt();
@@ -1299,6 +1423,74 @@ impl Slot {
             }
         }
     }
+
+    /// Whether this order is refused and changes nothing: it is to turn an alarm on, and that one rings.
+    fn refuses(&self, now: Duration, order: &Allowed) -> bool {
+        match (&self.known, order) {
+            (What::Goal(keeper), Allowed::Goal(order)) => keeper.refuses(now, order.goal()),
+            _ => false,
+        }
+    }
+
+    /// The same as [`Slot::lock_event`] for a garage door or an alarm.
+    fn goal_event(&mut self, now: Duration, event: goal::Event<Waits>) {
+        let What::Goal(keeper) = &mut self.known else {
+            return;
+        };
+        let is_order = matches!(event, goal::Event::Person { .. });
+        for (Waits { answer, log }, end) in keeper.step(now, event) {
+            let (what, result) = match end {
+                End::Done => ("done", Ok(())),
+                End::Replaced => (
+                    "stopped, because a person gave an order",
+                    Err(SendError::Replaced),
+                ),
+                End::NotSent => (
+                    "stopped, because the driver didn't take it in time",
+                    Err(SendError::Offline),
+                ),
+                End::NotConfirmed => (
+                    "the device didn't say that it is done",
+                    Err(SendError::NotConfirmed),
+                ),
+                End::Rings => (IT_RINGS, Err(SendError::Ringing)),
+            };
+            log(format_args!("order: {}: {what}", self.name));
+            // An error only means that nobody waits any more.
+            let _ = answer.send(result);
+        }
+        if is_order {
+            // When it is full, the driver comes for an order anyway, and gets this one.
+            let _ = self.jobs.try_send(Job::Goal(GoalJob(())));
+        }
+    }
+}
+
+const IT_RINGS: &str = "refused, because it is ringing";
+
+/// Where the lines about a person's order go. One to turn an alarm on needs no PIN, so it comes as often as somebody
+/// likes, and must not take the room that is kept for the lock.
+fn log_for(order: &Allowed) -> fn(fmt::Arguments<'_>) {
+    match order {
+        Allowed::Goal(order) if order.goal() == Goal::AlarmOn => log,
+        _ => record,
+    }
+}
+
+/// What somebody ordered, for the log.
+const fn verb(order: &Allowed) -> &'static str {
+    match order {
+        Allowed::Set(_) => "change",
+        Allowed::Bolt(order) => match order.turn() {
+            Turn::Lock => "lock",
+            Turn::Unlock => "unlock",
+        },
+        Allowed::Goal(order) => match order.goal() {
+            Goal::GarageOpen => "open",
+            Goal::AlarmOn => "turn on",
+            Goal::AlarmOff => "turn off",
+        },
+    }
 }
 
 const fn result(outcome: Outcome) -> Result<(), SendError> {
@@ -1368,6 +1560,18 @@ impl Front {
         core.slot(name).ok_or(SendError::NoSuchDevice)
     }
 
+    /// Whether this caller has this right.
+    #[must_use]
+    pub fn may(&self, permission: Permission) -> bool {
+        self.caller.may(permission)
+    }
+
+    /// Whoever may not hears what they hear about nothing.
+    fn may_or_nothing(&self, permission: Permission) -> Result<(), SendError> {
+        let may = self.may(permission);
+        may.then_some(()).ok_or(SendError::NoSuchDevice)
+    }
+
     /// Every device this caller may see, in the order of the settings.
     #[must_use]
     pub fn devices(&self) -> Vec<Device> {
@@ -1376,8 +1580,7 @@ impl Front {
 
     fn visible(&self, core: &Core) -> Vec<Device> {
         let told = core.devices.iter().map(|slot| &slot.told);
-        told.filter(|device| self.caller.sees_device(&device.name, device.kind()))
-            .cloned()
+        told.filter_map(|device| device.seen_by(&self.caller))
             .collect()
     }
 
@@ -1385,10 +1588,7 @@ impl Front {
     #[must_use]
     pub fn device(&self, name: &str) -> Option<Device> {
         let mut core = self.hub.core();
-        let slot = self.slot(&mut core, name).ok()?;
-        self.caller
-            .sees(slot.told.kind())
-            .then(|| slot.told.clone())
+        self.slot(&mut core, name).ok()?.told.seen_by(&self.caller)
     }
 
     /// What kind of device this is, for a caller who may see it or control it.
@@ -1398,8 +1598,8 @@ impl Front {
         self.caller.reaches(kind).then_some(kind)
     }
 
-    /// Sends a command and waits until the device says it is done: a few seconds for a lock, and
-    /// up to 20 when it doesn't answer. By then the new state is known.
+    /// Sends a command and waits until the device says it is done: a few seconds for a lock, a garage door or
+    /// an alarm, and up to 20 when it doesn't answer. By then the new state is known.
     ///
     /// The command goes out at the first poll. Dropping the future after that only stops the
     /// waiting, not the command.
@@ -1436,14 +1636,16 @@ impl Front {
                     sent.map_err(|_| SendError::Failed)?;
                     Ok(true)
                 }
-                Ok(Allowed::Bolt(order)) => {
-                    let what = match order.turn() {
-                        Turn::Lock => "lock",
-                        Turn::Unlock => "unlock",
-                    };
-                    record(format_args!("{}: {what} {name}", self.caller.name()));
+                Ok(order @ (Allowed::Bolt(_) | Allowed::Goal(_))) => {
+                    let log = log_for(&order);
+                    log(format_args!("{}: {} {name}", self.caller.name(), verb(&order)));
+                    // Before it counts as the newest one: a parent's PIN goes on.
+                    if slot.refuses(now, &order) {
+                        log(format_args!("order: {name}: {IT_RINGS}"));
+                        return Err(SendError::Ringing);
+                    }
                     let came = core.comes(now, name);
-                    core.turn(now, name, order, Person { came, answer });
+                    core.pass_on(now, name, order, Person { came, answer });
                     Ok(false)
                 }
                 Err(denied) => Err(denied.into()),
@@ -1874,6 +2076,87 @@ mod tests {
         }
     }
 
+    /// Whichever way somebody asks first, before any tick or report.
+    #[tokio::test(start_paused = true)]
+    async fn who_asks_first_after_a_sleep_or_a_hang_hears_nothing_too_old() {
+        const HOUSE: &str = r#"
+            listen = "127.0.0.1:0"
+            devices = [
+                { name = "sea-door", kind = "door", silent_after_minutes = 5 },
+                { name = "sea-bolt", kind = "lock", door = "sea-door", silent_after_minutes = 5, pretend = true },
+                { name = "sea-garage", kind = "garage", silent_after_minutes = 5, pretend = true },
+                { name = "sea-alarm", kind = "alarm", silent_after_minutes = 5, pretend = true },
+            ]
+            callers = [{ name = "captain", devices = "all", may = ["read", "see_lock", "see_garage", "see_alarm"] }]
+        "#;
+        let ways: [fn(&Front) -> Vec<Device>; 5] = [
+            Front::devices,
+            |front| vec![front.device("sea-bolt").unwrap()],
+            |front| vec![front.device("sea-garage").unwrap()],
+            |front| front.stream().unwrap().first,
+            |front| front.changes().first.into(),
+        ];
+        for (way, ask) in ways.into_iter().enumerate() {
+            for what in ["slept", "set back", "hung"] {
+                let (hub, drivers) = Hub::new(Settings::parse(HOUSE).unwrap());
+                let front = hub.front("captain").unwrap();
+                hub.tick(NOON);
+                for (driver, state) in drivers.iter().zip([
+                    State::Door(Door::Closed),
+                    State::Lock(Bolt::Locked),
+                    State::Garage(rules::Garage::Closed),
+                    State::Alarm(rules::Alarm::Off),
+                ]) {
+                    driver.link.report(state);
+                }
+                assert!(ask(&front).iter().all(|it| !it.state.is_unknown()));
+                match what {
+                    "slept" => hub.core().last.1 -= Duration::from_secs(3600),
+                    "set back" => hub.core().last.1 += Duration::from_secs(3600),
+                    // Only what is too old by now is unknown then.
+                    _ => advance(Duration::from_secs(5 * 60 + 1)).await,
+                }
+                for device in ask(&front) {
+                    assert!(device.state.is_unknown(), "{what} {way} {device:?}");
+                }
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unlock_that_nobody_confirms_ends_an_older_locked() {
+        let mut house = House::new();
+        let front = house.hub.front("captain").unwrap();
+        let is = |bolt| front.device("sea-bolt").unwrap().state == State::Lock(bolt);
+        house.door.report(State::Door(Door::Closed));
+        let earlier = Instant::now();
+        advance(TICK).await;
+        house.bolt.link.report(State::Lock(Bolt::Locked));
+        let asks = house.hub.front("captain").unwrap();
+        let unlock = Command::Turn(Turn::Unlock);
+        let answer = tokio::spawn(async move { asks.send("sea-bolt", unlock).await });
+        tokio::task::yield_now().await;
+        let order = house.order().unwrap();
+        assert!(is(Bolt::Locked), "the bolt never heard of it yet");
+        let mut changes = front.changes();
+        while timeout(TICK, changes.next()).await.is_ok() {}
+
+        // From here on, the bolt may be in, and somebody who listens hears so at once.
+        assert_eq!(order.take(&house.bolt.link), Some(Turn::Unlock));
+        assert!(is(Bolt::Unknown));
+        let heard = timeout(TICK, changes.next()).await.unwrap();
+        assert_eq!(heard.state, State::Lock(Bolt::Unknown));
+        let late = State::Lock(Bolt::Locked);
+        house.bolt.link.report_at(late, Some(earlier + TICK));
+        assert!(is(Bolt::Unknown), "it came late, from before the order");
+        advance(CONFIRM_WITHIN).await;
+        house.hub.tick(NOON);
+        assert_eq!(answer.await.unwrap(), Err(SendError::NotConfirmed));
+        assert!(is(Bolt::Unknown));
+        house.bolt.link.report(State::Lock(Bolt::Locked));
+        assert!(is(Bolt::Locked));
+    }
+
     // Not with a paused clock: the time has to pass between the report and the look at it.
     #[tokio::test]
     async fn the_first_report_after_a_sleep_counts() {
@@ -2213,7 +2496,7 @@ mod tests {
             let jobs = std::iter::from_fn(|| self.plug.jobs.try_recv().ok());
             jobs.map(|job| match job {
                 Job::Set(job) => job.order.setting,
-                Job::Bolt(_) => panic!("there is no bolt"),
+                _ => panic!("there is no bolt"),
             })
             .collect()
         }
@@ -2267,13 +2550,19 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn an_on_is_skipped_when_the_clock_jumps_over_its_time_or_isnt_right() {
         // The time that belongs to the tick was read right before the clock jumped, or right after.
-        for before in [0, 1] {
+        // Or somebody asked for the devices in between, and so noticed the jump before the tick did.
+        for (before, asks) in [(0, false), (1, false), (1, true)] {
             let mut kettle = Kettle::new().await;
             kettle.hub.core().last.1 -= Duration::from_secs(3600);
+            if asks {
+                assert_eq!(kettle.hub.front("captain").unwrap().devices().len(), 1);
+            }
+            // The old time, from just before the rule's.
+            kettle.second -= 10;
             assert_eq!(kettle.run(before).await, []);
             kettle.plug.link.report(State::Plug(Some(false)));
             kettle.second = 6 * 3600 + 30 * 60 + 5;
-            assert_eq!(kettle.run(900).await, [], "{before}");
+            assert_eq!(kettle.run(900).await, [], "{before} {asks}");
         }
         let mut kettle = Kettle::new().await;
         kettle.hub.tick(None);
@@ -2374,7 +2663,7 @@ mod tests {
         std::iter::from_fn(|| plug.jobs.try_recv().ok())
             .map(|job| match job {
                 Job::Set(job) => assert_eq!(job.order.setting, OFF),
-                Job::Bolt(_) => panic!("there is no bolt"),
+                _ => panic!("there is no bolt"),
             })
             .count()
     }

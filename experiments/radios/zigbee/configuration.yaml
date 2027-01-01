@@ -1,0 +1,38 @@
+# For the real Zigbee2MQTT on the bench. The stick is made up, and so are its devices (database.db).
+version: 5
+homeassistant:
+  enabled: true
+frontend:
+  enabled: false
+mqtt:
+  base_topic: zigbee2mqtt
+  server: mqtt://broker:1883
+  user: zigbee
+  password: "PASSWORD"
+serial:
+  adapter: zstack
+  port: tcp://zigbee-stick:6638
+advanced:
+  # Without it, our own service believes nothing.
+  last_seen: ISO_8601
+  # For the leak sensor, which is made up, so Zigbee2MQTT doesn't know its model.
+  enable_external_js: true
+  log_output: [console]
+  log_level: info
+  channel: 11
+  pan_id: 6754
+  ext_pan_id: [2, 2, 2, 2, 2, 2, 2, 2]
+  network_key: [NETWORK_KEY]
+devices:
+  "0x0200000000001002":
+    friendly_name: urchin-lamp
+  "0x0200000000001003":
+    friendly_name: otter-kettle
+    # After an order, don't say how it should be now, as if the plug had said so. It tells by itself.
+    optimistic: false
+  "0x0200000000001004":
+    friendly_name: limpet-plug
+  "0x0200000000001005":
+    friendly_name: mussel-sink
+    # Only the sensor itself says "dry" or "wet". Without this, a word about its battery repeats the last one.
+    filtered_cache: [water_leak]

@@ -2,7 +2,7 @@
 
 A small service that runs the parts of a home that must always work: lights, fans, plugs, a door lock, and the few rules they follow. People use it through Apple Home.
 
-**Today it runs a made-up house (`examples/tide-cottage.toml`) with pretend devices.** It listens on its own computer and announces nothing. There is one driver for real devices, for ceiling fans on a Bond, and so far it has only been tried with a pretend Bond. A second one, for lights, plugs and sensors on Zigbee and Z-Wave, has only met pretend devices too.
+**Today it runs a made-up house (`examples/tide-cottage.toml`) with pretend devices.** It listens on its own computer and announces nothing. There is one driver for real devices, for ceiling fans on a Bond, and so far it has only been tried with a pretend Bond. A second one, for lights, plugs and sensors on Zigbee and Z-Wave, has met the real radio programs, but only pretend devices.
 
 ## What it must do
 
@@ -26,14 +26,15 @@ Cameras, thermostats, cars, solar panels and calendars should end at one of the 
 | | Knows about | Doesn't know about |
 |---|---|---|
 | `crates/bolt` | When the bolt may move, and nothing else. [Proved](#what-is-proved-about-the-bolt) | Everything else |
-| `crates/pin` | When a parent's PIN may be looked at, and when it unlocks. [Proved](#what-is-proved-about-the-pin) | The PIN itself, and everything else |
+| `crates/pin` | When a parent's PIN may be looked at, and whether it unlocks, opens a garage door, turns an alarm off or gives a [pass](#passes). [Proved](#what-is-proved-about-the-pin) | The PIN itself, and everything else |
 | `crates/rules` | Devices, the other rules, who may do what | Clocks, files, networks, HomeKit |
 | `crates/homekit` | Apple's protocol: pairing, encryption, accessories | This house, its rules |
+| `crates/tv` | Whether an Apple TV is on. [Not used yet](tv.md) | This house, and any way to control a TV |
 | `crates/house` | Everything else: state, time, drivers, the HTTP API, the settings file | How HomeKit's encryption works |
 
 All reports, orders and ticks go through one place, the hub in `crates/house`, one at a time. The HTTP API and Apple Home both use the hub as a named caller, so neither has a way around the permissions.
 
-A device is a pretend one unless the settings say that it is on a Bond, on Zigbee or on Z-Wave. There is no driver for a real lock yet, so a lock has to say `pretend = true`, or the settings are refused. All drivers sit in the same place, behind the hub. When one ends, by a mistake or a panic, its devices are unknown at once, the log says so, and ["still here"](#warnings-on-a-phone) stops, so that the watcher outside notices. It isn't started again until the service is, because what broke it is still there.
+A device is a pretend one unless the settings say that it is on a Bond, on Zigbee or on Z-Wave. There is no driver for a real lock, [a real garage door or a real alarm](#a-garage-door-and-an-alarm) yet, so each of these has to say `pretend = true`, or the settings are refused. All drivers sit in the same place, behind the hub. When one ends, by a mistake or a panic, its devices are unknown at once, the log says so, and ["still here"](#warnings-on-a-phone) stops, so that the watcher outside notices. It isn't started again until the service is, because what broke it is still there.
 
 **One mistake in the settings, and the house doesn't start.** That is on purpose: half a house would be harder to notice. So before a change, or a new version, run `house check SETTINGS` with the program that will use them. It reads the settings and the files with keys with the same code as the start, changes nothing, and may run beside the service. What it can't know: whether an address is right, a key still works, and the folder of the state file can be written to. Those only show afterwards.
 
@@ -67,7 +68,7 @@ Not there yet: the direction of a fan, its breeze mode, separate up and down lig
 
 ## Lights, plugs and sensors on Zigbee and Z-Wave
 
-We don't speak radio. [Zigbee2MQTT](https://www.zigbee2mqtt.io) and [Z-Wave JS UI](https://zwave-js.github.io/zwave-js-ui/) do, and they stay where they are, beside whatever else uses them. The driver (`crates/house/src/radio.rs`) talks to both through one MQTT broker. It runs lights, plugs, door sensors, leak sensors and thermometers. What it knows about Zigbee2MQTT comes from the source of version 2.14.4, and about Z-Wave JS UI from trying version 11.28.1 with made-up devices.
+We don't speak radio. [Zigbee2MQTT](https://www.zigbee2mqtt.io) and [Z-Wave JS UI](https://zwave-js.github.io/zwave-js-ui/) do, and they stay where they are, beside whatever else uses them. The driver (`crates/house/src/radio.rs`) talks to both through one MQTT broker. It runs lights, plugs, door sensors, leak sensors and thermometers. What it knows about them comes from trying both with made-up devices, Zigbee2MQTT 2.14.4 and Z-Wave JS UI 11.28.1, and from their source. `experiments/radios` does that again at any time, for Zigbee2MQTT together with this service. A real radio was never part of it.
 
 **Exact topics only.** It uses nothing but the topics that follow from the settings:
 
@@ -84,7 +85,7 @@ The settings refuse a name with a wildcard or a `/` in it, and every place where
 
 **What the two have to be told:**
 
-- Zigbee2MQTT: `last_seen` (`advanced: last_seen: ISO_8601`).
+- Zigbee2MQTT: `last_seen` (`advanced: last_seen: ISO_8601`), [`optimistic: false`](https://www.zigbee2mqtt.io/guide/configuration/devices-groups.html) for each plug, and `filtered_cache: [water_leak]` for each leak sensor. The reasons are below.
 - Z-Wave JS UI: the gateway type "Configured manually", with a topic for each chosen value, and never one for a lock. The payload type "JSON Time-Value". Polling for each light and plug, every minute or two, because we can't ask them ourselves without opening the way to the lock. And `disableOptimisticValueUpdate`, because otherwise it reports what it ordered as if the device had said so. We can't see whether that is on.
 
 Without a time in it, no message is believed, and the log says so. Both programs send what they remember in the same way as what they just heard: at their start, and when the broker or Home Assistant is back. Only the time shows whether that was now or an hour ago.
@@ -105,7 +106,9 @@ Without a time in it, no message is believed, and the log says so. Both programs
 
 A clock that is set back does the same as one that is ahead: what a program remembers from before can look new, once the clock passes the old time again. While we stay connected, we notice that. On a new connection we know nothing from before, so we can't.
 
-**What the radio programs make up.** When a sensor says something about its battery, Zigbee2MQTT sends its last "closed" or "dry" along, with the new time. That is wrong if the sensor's last change never reached Zigbee2MQTT, such as during its restart, and nothing in the message shows it. With `filtered_cache: [contact]` for a door sensor, Zigbee2MQTT says "closed" only when the sensor did. Then the door is unknown after a restart until the sensor says it again, here and in everything else that listens. A door that a lock depends on will need that.
+**What the radio programs make up.** When a sensor says something about its battery, Zigbee2MQTT sends its last "closed" or "dry" along, with the new time. That is wrong if the sensor's last change never reached Zigbee2MQTT, such as during its restart, and nothing in the message shows it. With `filtered_cache: [contact]` for a door sensor, or `[water_leak]` for a leak sensor, Zigbee2MQTT says "closed" or "dry" only when the sensor did. Then it is unknown after a restart until the sensor says it again, here and in everything else that listens. A door that a lock depends on will need that, and every leak sensor should have it.
+
+For a leak sensor it has a price. Until the sensor has said something about water, a word about its battery is no sign of life here. So after a restart, one that speaks of water only when that changes is [called quiet](#warnings-on-a-phone), although it would still notice. That is on the safe side: it also finds a sensor that never says anything about water. Zigbee2MQTT tells only a few models to repeat it by themselves, within about 18 hours, and then `silent_after_minutes` has to be longer than that. With any other, a damp cloth ends it.
 
 On Z-Wave each value has its own time, so one about the battery says nothing about water. But Z-Wave JS can say "dry" by itself, as if it were new: when it knows nothing about the sensor yet, such as after its store folder was lost, and for some models 5 minutes after an alarm. Nothing in the message shows it. It doesn't do that with "closed".
 
@@ -120,7 +123,8 @@ The first reading rounds to the nearest degree. After that the display holds unt
 
 **Orders** work as on a Bond: once, never repeated, and only to a device that was heard not long ago, and since its program was last gone. "Done" is only what the device itself says afterwards, within 10 seconds. While a light fades to its brightness, we wait. A device that says nothing at all after an order is unknown.
 
-- On Zigbee, "done" needs a question. Right after an order, Zigbee2MQTT says how the device *should* be now, and that looks like any other message. So we ask, and only what comes in newer than the question counts. A device that can't be asked never confirms anything, so it doesn't fit here. Two gaps are left. The answer to a question from before the order can come so late that it looks like one from after it. And whatever a device sends by itself after our question looks like the answer, together with what is only assumed: the power that a plug measures, or anything else that a light says. With `optimistic: false` for the device in Zigbee2MQTT, nothing is assumed. That helps only for a plug, or a light without brightness: a new brightness is never confirmed then.
+- On Zigbee, "done" needs a question. Right after an order, Zigbee2MQTT says how the device *should* be now, and that looks like any other message. So we ask, and only what comes in newer than the question counts. A device that can't be asked never confirms anything, so it doesn't fit here. Two gaps are left. The answer to a question from before the order can come so late that it looks like one from after it. And whatever a device sends by itself after our question looks like the answer, together with what is only assumed: the power that a plug measures, or anything else that a light says. With `optimistic: false` for the device in Zigbee2MQTT, nothing is assumed. **Every plug that measures power should have it:** on the bench, one that did nothing and went on telling its volts was "done" every time without it, and never with it. For a light with brightness it doesn't help: a new brightness is never confirmed then.
+- **On Zigbee, "not confirmed" doesn't mean that nothing happens.** When a device doesn't take an order, Zigbee2MQTT tries again by itself, on the bench for 17 seconds, and we stop waiting after 10. So a plug that comes back just then still switches, after somebody heard that it failed. Then its new state is shown. An order that the broker gets while Zigbee2MQTT is frozen is carried out when it goes on, on the bench 20 seconds later. Nothing here can take an order back. After a stop or a crash of Zigbee2MQTT, or a restart of the broker, no old order came through.
 - On Z-Wave, the gateway asks the device again by itself. An order that got lost looks the same as a slow one.
 
 A ping follows each order. Without an answer to it in time, the connection ends, and what hasn't left this computer by then is thrown away. What a broker that hangs already has, it may still pass on later. An order that the broker's access list refuses looks like one that nobody confirmed.
@@ -141,7 +145,7 @@ Not there yet: color, groups, a wall switch with two buttons, and fans on a radi
 
 ## The rules
 
-**At a set time** (`[[timed]]`), a rule turns fans, lights and plugs off, or on, every day or on chosen days, in the time zone that the settings name. It can never reach the lock: what such a rule gives is an order for a fan, a light or a plug, and the settings refuse anything else.
+**At a set time** (`[[timed]]`), a rule turns fans, lights and plugs off, or on, every day or on chosen days, in the time zone that the settings name. It can never reach the lock, a garage door or an alarm: what such a rule gives is an order for a fan, a light or a plug, and the settings refuse anything else.
 
 - **Off** tries every minute, for ten minutes, until the device is known to be off. From then on it leaves the device alone, because someone may want it on. It doesn't start later than that either, and when it gave up, that is a [warning](#warnings-on-a-phone). Something that someone turns on in the first of those minutes is turned off once.
 - **On** may heat something, so in doubt it does nothing: rather no hot water than an empty kettle that heats twice.
@@ -168,14 +172,14 @@ Nothing is remembered over a restart. So in the night when an hour comes twice, 
 
 It saves some power, and can't promise more. The watts come from Zigbee2MQTT, as `power`, and only for a plug that a rule names:
 
-- Every message holds the last watts that Zigbee2MQTT remembers, with a new time, whatever the message is about. So nobody can tell old watts from new ones that didn't change. Some plugs say them only after a change, some minutes late, and some only when Zigbee2MQTT asks. We don't ask: many can't be asked, and an answer about the watts would look like one about an order.
+- Every message holds the last watts that Zigbee2MQTT remembers, with a new time, whatever the message is about. So nobody can tell old watts from new ones that didn't change. Some plugs say them only after a change, some minutes late, and some only when Zigbee2MQTT asks. The rule needs to hear them again once the seconds are over, if only because the plug said its volts, or answered our next question about on or off. So "off" can come up to a minute late. We don't ask for the watts: many can't be asked, and an answer about the watts would look like one about an order.
 - So a short heating can be missed. And when "the watts are low again" got lost, a short one looks long, and the plug goes off for that.
 - `null`, text, less than nothing and more than 20,000 are unknown. The plug itself stays known. A plug that never says its watts is never turned off, and nobody is told.
 - Not on Z-Wave: there the watts have a topic and a time of their own, and nothing here listens to that yet.
 
 **A clock that isn't right yet.** A small computer without a battery for its clock doesn't know the time after a power cut. It goes on from an old time, which looks fine, until it has asked the network. `clock_is_set_file` names a file that exists from then on, such as the one that systemd-timesyncd makes. Until it is there, no rule at a set time runs. The log says so once, and once more when they begin. Without the internet they never begin. Without the setting, the clock is trusted from the start.
 
-When the clock is set, it jumps, and that looks like a sleep. Everything is unknown until each device speaks again, orders on their way are dropped, auto-lock starts its delay again, and a leak sensor gets its whole quiet time again. An "off" still runs if its ten minutes aren't over, and an "on" whose time has passed is skipped. Before that, what a radio program says can come from "the future", and then it isn't believed. A warning may not get out either, because TLS needs the right date.
+When the clock is set, it jumps, and that looks like a sleep. Everything is unknown until each device speaks again, also for whoever asks first after it. Orders on their way are dropped, auto-lock starts its delay again, and a leak sensor gets its whole quiet time again. An "off" still runs if its ten minutes aren't over, and an "on" whose time has passed is skipped. Before that, what a radio program says can come from "the future", and then it isn't believed. A warning may not get out either, because TLS needs the right date.
 
 **Auto-lock.** Lock the door when, for the whole delay and without a break, the door was known to be closed and the bolt was known to be unlocked. What follows from that:
 
@@ -190,9 +194,11 @@ When the clock is set, it jumps, and that looks like a sleep. Everything is unkn
 
 A bolt that is already moving can't be called back. If the door opens in that second, the bolt comes out anyway.
 
+**Once a driver took an unlock, a "locked" from before that counts for nothing.** The bolt may be in by then. So it is `unknown`, in the API and in Apple Home, until the lock says something newer. With every unlock it is so for a moment. When the lock stays silent, the time below runs until somebody hears of it. An older "unlocked" after an order to lock does count: it is the careful answer, and auto-lock goes by it.
+
 **An open door isn't locked,** wherever the bolt is. And when the bolt was out in an open door and the sensor then says "closed", the door may only be leaning on its bolt. So from then on a bolt that is out counts as unlocked for everybody, until it was known to be unlocked once: the API says "unlocked" with `"bolt": "may_not_hold_door"`, and Apple Home shows "unlocked". A person's order to lock is answered with "unlock it once, then lock again". That is also what it costs when a door sensor flickers while the door is locked, or when its "closed" arrives only after the "locked" of somebody who turned the bolt by hand. Before a real lock, that delay has to be measured and allowed for. A restart forgets it.
 
-**When the door isn't known to be locked for too long,** somebody hears of it, whatever the reason: a sensor or a lock that is silent, a door that stands open, a clock that jumps all the time, a driver that ended, or no auto-lock. "Locked" means that the door is known to be closed and the bolt known to be locked, that the door doesn't lean on it, and it only counts once that was so for a minute without a break. The time is `alert_after_minutes` of the lock:
+**When the door isn't known to be locked for too long,** somebody hears of it, whatever the reason: a sensor or a lock that is silent, a door that stands open, a clock that jumps all the time, a driver that ended, or no auto-lock. "Locked" means that the door is known to be closed and the bolt known to be locked, that no driver took an unlock since the lock said so, that the door doesn't lean on the bolt, and it only counts once that was so for a minute without a break. The time is `alert_after_minutes` of the lock:
 
 - Auto-lock's delay and 120 more if it says nothing.
 - At least 10 more than the delay, so that all its tries come first.
@@ -215,12 +221,13 @@ When a person's order to lock fails, there is no waiting: somebody hears of it a
 8. After a sleep, or a clock that was set back, no order from before it is on its way.
 9. An order that ends in another way than in 5 gives the true reason: its time is up; it would lock, and the door is known to be open, or for a rule's order, wasn't known to be closed all the time or a report said otherwise; a person gave the next one; or it is from before a sleep or a clock that was set back.
 10. A person's order always goes out, unless it is to lock and the door is known to be open.
-11. When the door wasn't known to be locked, for a minute without a break, at any moment of the time in the settings, somebody should look, whatever the alert of 6 says. And at once when a person's order to lock fails, unless a person gave the next order. Both last until the door is known to be locked for that minute, and no longer. A bolt that was out in an open door doesn't count until it was known to be unlocked. No sleep, no clock that is set back, no silence and no shorter "locked" starts the time over.
+11. When the door wasn't known to be locked, for a minute without a break, at any moment of the time in the settings, somebody should look, whatever the alert of 6 says. And at once when a person's order to lock fails, unless a person gave the next order. Both last until the door is known to be locked for that minute, and no longer. A bolt that was out in an open door doesn't count until it was known to be unlocked. And once a driver took an order to unlock, a "locked" from before that doesn't count either. No sleep, no clock that is set back, no silence and no shorter "locked" starts the time over.
 
 "Known" means what the newest report says, if it isn't too old, isn't from the future, and nothing was thrown away since. "Three" is the number of tries in the settings. `history.rs` says all of this once more, exactly, in terms of what happened and not of what the code remembers.
 
-Five details:
+Six details:
 
+- A "locked" from before an unlock that a driver took counts for nothing in 11, and nobody is shown it any more. For everything else it counts as what the lock did say: auto-lock gets its new tries from it, the alert of 6 ends with it, and a bolt that was out in an open door still was. Otherwise auto-lock would lock less often, and 11 would miss a door that leans on its bolt.
 - Time alone tells the code nothing. When the last "closed" gets too old, a rule's order ends with the next event, and the hub sends one every second. The same goes for an order whose time is up.
 - "Last locked or open" is the time of the report that said so. So a late report of a jam can give an alert although the door stayed open after it: rather too often than too rarely.
 - A bolt that is known to be jammed counts as jammed now, even when that report is older than the door's last "open".
@@ -230,7 +237,7 @@ Five details:
 **What isn't proved:**
 
 - That these are the right promises, and enough of them. People have to read them.
-- The hub's part: who asked, the time stamps, a sleep, the right door, the number of tries, the times in the settings, that a late unlock isn't handed over and one right after a sleep is refused, an event every second, that it keeps one keeper from start to end, and that a driver gets a live order once and one that has ended never. That is tested.
+- The hub's part: who asked, the time stamps, a sleep, the right door, the number of tries, the times in the settings, that a late unlock isn't handed over and one right after a sleep is refused, an event every second, a look at the clocks before anybody reads, that it keeps one keeper from start to end, and that a driver gets a live order once and one that has ended never. That is tested.
 - The drivers, and what the lock and the sensors say.
 - `rules::lock`, the way in. It only turns times into numbers and orders into `BoltOrder`s and back. Without a person's order it can't make an unlock, whatever `crates/bolt` says.
 - The prover itself, and the compiler.
@@ -241,47 +248,53 @@ Five details:
 
 `make prove` checks `crates/pin` in the same way. Its guard never sees a PIN: it says when somebody may look at one, and hears whether it was right. These seven promises hold for every sequence of events, and have the same numbers in `crates/pin/src/history.rs`:
 
-1. An unlock comes only from a right PIN, with a ticket that was given out to this screen and for this lock at most 30 seconds ago. Each ticket is good for one try, so for one unlock. The answer says how many were wrong since the last right one.
-2. After every fifth wrong PIN in a row, all screens together, nobody looks at the next one before a pause is over: 15 minutes, then twice as long each time, up to a day. Only a right PIN starts the count over. Beside that, each screen has a count of its own. After every fifth wrong PIN in a row from one screen, nobody looks at the next one from there before such a pause is over, and only a right PIN from that same screen starts its count over.
+1. An unlock comes only from a right PIN, with a ticket that was given out to this screen and for unlocking this lock at most 30 seconds ago. In the same way, a [garage door](#a-garage-door-and-an-alarm) opens and an alarm goes off only with one for just that and for this same device, and a [pass](#passes) comes only from one with a ticket for a pass for this purpose. So no ticket for one of these four ever gives another. Each ticket is good for one try, so it gives one thing, once. The answer says how many were wrong since the last right one.
+2. After every fifth wrong PIN in a row, all screens together and whatever they were for, nobody looks at the next one before a pause is over: 15 minutes, then twice as long each time, up to a day. Only a right PIN starts the count over. Beside that, each screen has a count of its own. After every fifth wrong PIN in a row from one screen, nobody looks at the next one from there before such a pause is over, and only a right PIN from that same screen starts its count over.
 3. In a pause nobody looks at a PIN, not even at a right one, and there are no tickets: in the house's pause for no screen, and in a screen's own not for that one. The answer says how long the longer of the two still is, and nothing else.
-4. A sleep, or a clock that was set back, gives no new tries and makes no pause shorter, neither the house's nor a screen's own. After it, no ticket from before is good, and a PIN that was being looked at doesn't unlock.
+4. A sleep, or a clock that was set back, gives no new tries and makes no pause shorter, neither the house's nor a screen's own. After it, no ticket from before is good, and a PIN that was being looked at gives nothing.
 5. Before anybody looks at a PIN, what has to be saved already counts it as a wrong one, for the house and for its screen. So pulling the plug gives no free try.
-6. Every answer is true, and nobody is refused without a reason: outside of the house's pause and its own, a screen gets its ticket, a PIN with a good ticket is looked at unless somebody is looking at another one, and a right one unlocks if that took no longer than the ticket is good. After a wrong one, the answer says how many more there can be before the next pause, whichever of the two comes first. Doing nothing would keep the promises before this one.
+6. Every answer is true, and nobody is refused without a reason: outside of the house's pause and its own, a screen gets its ticket, a PIN with a good ticket is looked at unless somebody is looking at another one, and a right one gives what its ticket was for if that took no longer than the ticket is good. After a wrong one, the answer says how many more there can be before the next pause, whichever of the two comes first. Doing nothing would keep the promises before this one.
 7. A restart gives no new tries and makes no pause shorter, neither for the house nor for a screen, wherever it comes in between, as long as 5 was saved before each look and each screen gets its own count back.
 
 **A pause counts only time that has passed for sure,** while the service runs. So a sleep makes it longer, and after a restart it goes on from what was saved last.
 
 **How many tries that is:** whoever has a stolen screen gets fewer than 1,900 in a year, of a million PINs, whatever the parents do on the others. With two parents' PINs, that finds one with a chance of about 0.4%. Two stolen screens give up to twice as many.
 
-A right PIN on the same screen is another matter. It starts both counts over, so the next pauses are short ones again. Where parents type a right one ten times a day, somebody with the best timing gets up to 190 tries a day on that screen. In a year that finds one of two PINs with a chance of about 13%, if nobody does anything about the wrong tries that they are shown each time. That has to get better before a real door: see [below](#before-a-real-house).
+A right PIN on the same screen is another matter. It starts both counts over, so the next pauses are short ones again. Where parents type a right one ten times a day, evenly spread, somebody with the best timing gets up to 190 tries a day on that screen. In a year that finds one of two PINs with a chance of about 13%, if nobody does anything about the wrong tries that they are shown each time. A right one for a [pass](#passes), the garage door or the alarm starts the counts over just like one for a door, so everything that parents often type a PIN for also makes guessing on that screen easier, for the door too: with 20 right ones a day it is about 280 tries a day and 19% a year, and with 48 about 430 and 29%, or up to 550 and 36% if they come at the worst times. That has to get better before a real door: see [below](#before-a-real-house).
 
 **Anybody at a screen can keep the pad closed.** One pause is a day at most, but five wrong ones after each keep it closed for good. A right PIN on another screen, if it comes before the next five, makes the house's next pause a short one again, but not that screen's own. So a screen where a child plays with the pad can stay closed for a day while the others work again. Its own count never fades: where nobody types a right one, wrong ones from months ago still make the next pause longer. When all are closed, what is left is whoever may `unlock` without a PIN (Apple Home only if the settings allow it that), the key, and the inside, where the bolt turns by hand.
 
 **What isn't proved:**
 
 - That these are the right promises, and enough of them. What they allow is above. That is why whoever types a right PIN hears how many were wrong before it, and the log has each.
-- The way in, `rules::pins`: which screen and which lock it is, and the times. The guard knows a screen only by its number. That each gets its own count back by its name, and that one that is gone from the settings keeps it, is tested. That an unlock with a PIN needs the guard's word is a matter of types: nothing outside of `crates/pin` can make that word or copy it, and without it, `crates/rules` can only make an unlock for a caller who needs no PIN.
-- Everything else around it: that a ticket's number is new and nobody can guess it, that the PIN is compared rightly, that the file is saved before somebody looks and never goes back to an older one, that a newer order beats an older PIN, that there is one guard for the whole house, and that it hears of a sleep. That is tested: see [below](#unlocking-with-a-parents-pin).
+- The way in, `rules::pins`: which screen, lock and purpose it is, and the times. The guard knows a screen only by its number. That each gets its own count back by its name, and that one that is gone from the settings keeps it, is tested. That an unlock with a PIN needs the guard's word is a matter of types: nothing outside of `crates/pin` can make that word or copy it, and without it, `crates/rules` can only make an unlock for a caller who needs no PIN. The words for a garage door, an alarm and a pass are each another type. There is no other way to a pass, to a garage door that opens, or to an alarm that goes off.
+- Everything else around it: that a ticket's number is new and nobody can guess it, that the PIN is compared rightly, that nobody begins to compare it once the look is over, that the file is saved before somebody looks and never goes back to an older one, that a newer order beats an older PIN, what becomes of an order to a garage door or an alarm, that there is one guard for the whole house, and that it hears of a sleep. That is tested: see [below](#unlocking-with-a-parents-pin).
+- How long a pass is good, and what ends it: `rules::passes` and what `crates/house` does around it. That is tested.
 - That a PIN is a secret. Somebody who watched it being typed needs only a screen.
 
 ## Warnings on a phone
 
-Six things need a person, wherever they are. Each is one short text, sent through a message service that the settings name, such as an ntfy server.
+Seven things need a person, wherever they are. Each is one short text, sent through a message service that the settings name, such as an ntfy server.
 
 | What | When | The text |
 |---|---|---|
 | Water | A leak sensor is wet | "Kelp sink: there is water." |
 | The lock | The bolt jammed, auto-lock gave up, a person's order to lock failed, or the door [wasn't known to be locked for too long](#the-rules) | "Barnacle bolt needs a look." |
-| A quiet leak sensor | It has said nothing for as long as the settings allow. With an empty battery it wouldn't warn either | "Kelp sink went quiet. It wouldn't notice water now." |
+| A quiet leak sensor | It has said nothing, or [nothing about water](#lights-plugs-and-sensors-on-zigbee-and-z-wave) since a restart, for as long as the settings allow. With an empty battery it wouldn't warn either | "Kelp sink went quiet. It wouldn't notice water now." |
 | An "off" at a set time | It gave up on a fan, a light or a plug. Or nobody was there at that time, and a plug that a rule turns on is still on. The same text comes when a plug that heats again didn't turn off | "Gull fan may still be on. A rule couldn't turn it off." |
 | Apple Home | It is in the settings, and hasn't been able to reach the house for ten minutes, such as when the network interface or a file is missing | "Apple Home can't reach the house." |
+| The home hub | The settings say that there is one, somebody is paired, and nobody has been connected for half an hour, although the bridge is open | "Apple Home's hub doesn't reach the house." |
 | Screen time | [The app](#telling-a-screen-time-app-about-a-tv) hasn't taken the state of a TV for ten minutes | "Screen time may be wrong. The app doesn't hear from the house." |
 
 **No text says who is home.** So there is none about a door, none that says whether it is locked, and none when something is over, because then somebody was there. When a warning comes can still say a little: a bolt that jams was moving, and with the one about screen time, some TV went on or off, went silent or was heard again. It doesn't say which.
 
-**A text stays until it is delivered.** After trouble it tries again every 30 seconds, the most urgent first. One about the lock, a quiet sensor, Apple Home or screen time is dropped when that is over before it went out. After it was delivered, the same text about the same device waits for ten minutes, later and not never. So a sensor that changes all the time gives a text every ten minutes at most, and it never holds up or pushes out one about something else. When the service takes a text but its answer gets lost, the text comes again. A restart forgets what was waiting: a wet sensor and a jam are noticed again, something that a rule couldn't turn off isn't, apart from a plug that a rule turns on. It also gives a quiet leak sensor its whole time again, as does a jump of the clock.
+**A text stays until it is delivered.** After trouble it tries again every 30 seconds, the most urgent first. One about the lock, a quiet sensor, Apple Home, the home hub or screen time is dropped when that is over before it went out. After it was delivered, the same text about the same device waits for ten minutes, later and not never. So a sensor that changes all the time gives a text every ten minutes at most, and it never holds up or pushes out one about something else. When the service takes a text but its answer gets lost, the text comes again. A restart forgets what was waiting: a wet sensor and a jam are noticed again, something that a rule couldn't turn off isn't, apart from a plug that a rule turns on. It also gives a quiet leak sensor its whole time again, as does a jump of the clock.
 
 **The one about Apple Home** means the same as `house ready`, and that the bridge itself has started. The service looks once a minute. Ten minutes, because a restart of the service takes seconds, and one of the computer or the router a few minutes. After a start the time begins again. A service that starts again and again never gets that far, but then "still here" stops. It comes once, until Apple Home was there again. It can't know whether a phone really finds the bridge, only that the bridge is open on its address.
+
+**The one about the home hub** is for the rest: the bridge is open, and still nobody gets in. A home hub keeps a connection open all the time, and a connection stays open only for somebody who is paired and has proved it. The service looks once a minute whether there is one. Half an hour, because a restart of the hub or the router takes some minutes and an update of one can take longer, and the rules go on without it. The time begins with the start of the bridge, so the text also comes when nobody came at all. It begins again after a sleep or a jump of the clock, and while the bridge isn't open or nobody is paired. A hub that lost its power still counts for some minutes, until its connection ends.
+
+**It is off unless `[homekit]` has `home_hub = true`,** and that is only for a house with a hub. The bridge can count connections, but it doesn't say whose they are, so a phone looks the same as a hub. In a house with only phones, the text would come half an hour after the last one left. With a hub that works, phones make no difference. While the hub is out, a phone that is connected puts the text off, so then its time can still say a little. But it doesn't come again after each visit: once it was told, somebody has to be connected for half an hour without a break before there can be another. After a restart of the service it comes once more if there is still no hub.
 
 **The lock's text comes each time that something begins,** even when something else is still wrong with it, and for each of a person's orders to lock that fails. While the door goes on not being known to be locked, it comes again every 12 hours.
 
@@ -318,9 +331,9 @@ The key and the address are as safe as those of the warnings: the key in a file 
 
 Each key needs `devices = "all"` or a list of device names. A name that doesn't exist stops the house from starting. A device left out of the list is as if it didn't exist, even for orders and pretend events. A caller with neither a key nor a list gets no devices, except that Apple Home gets those with a `homekit_id`.
 
-On that list, `read` shows state, `control` changes fans, lights and plugs, and `pretend` lets a caller play the world around a pretend device. Without `lock` or `see_lock` the lock is hidden. Unlocking also needs `unlock`, or `unlock_with_pin` for [a parent's PIN](#unlocking-with-a-parents-pin) each time. With `see_lock` a caller only sees the lock. The settings hold only hashes of keys. The agent for the family's screens gets its own key with `read`, `control` and `lock`. Neither the agent nor the screens ever get `unlock`. A screen gets `unlock_with_pin` at most.
+On that list, `read` shows state, `control` changes fans, lights and plugs, and `pretend` lets a caller play the world around a pretend device. Without `lock` or `see_lock` the lock is hidden, and so are [a garage door and an alarm](#a-garage-door-and-an-alarm) without a right of their own. Unlocking also needs `unlock`, or `unlock_with_pin` for [a parent's PIN](#unlocking-with-a-parents-pin) each time. With `see_lock` a caller only sees the lock. `cameras_with_pin`, `wall_with_pin` and `family_with_pin` let a screen ask for a [pass](#passes) for that, and `check_passes` lets the agent ask whether one is good. None of these four has anything to do with a device. The settings hold only hashes of keys. The agent for the family's screens gets its own key with `read`, `control`, `lock` and `check_passes`. Neither the agent nor the screens ever get `unlock`. A screen gets rights with a PIN at most. `unlock`, a right with a PIN and `check_passes` never go together on one key, or the settings are refused.
 
-The lock and its door sensor are separate. Even without the sensor on its list, a caller that can lock still hears "the door is open" when that stops an order, and with `read` sees `needs_a_look` and whether the bolt may not hold the door.
+The lock and its door sensor are separate. To a caller that sees both, the lock says which sensor is on its door: `"door":"driftwood-door"`. Whoever shows a door goes by that and never by the room, because there can be two doors in one (`examples/two-doors.toml`). A lock without it is one whose door isn't known. Two locks can't have the same sensor. Even without the sensor on its list, a caller that can lock still hears "the door is open" when that stops an order, and with `read` sees `needs_a_look` and whether the bolt may not hold the door.
 
 `GET /changes` needs `read`. The first event, `all`, is the answer to `GET /devices`. Each `device` after that is one whole device, as in `GET /devices/NAME`, with its label and, if given, its room. The house sends `: still here` every 15 seconds. After 40 seconds without a line the screens must show everything as unknown.
 
@@ -328,7 +341,7 @@ Each caller has two places to listen, apart from ordinary requests. A third conn
 
 ## Unlocking with a parent's PIN
 
-`unlock_with_pin` is for a screen that anybody in the house can touch. The house itself checks the PIN, so neither the screen nor its agent can unlock without one. But the PIN passes through both: whoever takes over a screen can note what a parent types there. The right needs `lock` and a key, and a caller can't have `unlock` too. [What is proved](#what-is-proved-about-the-pin) says when a PIN is looked at.
+`unlock_with_pin` is for a screen that anybody in the house can touch. The house itself checks the PIN, so neither the screen nor the agent can unlock without one. It is meant like this: the screen's own code sends the PIN straight to the house, with the screen's own key, and the agent never sees it. The house can't check that. And whoever takes over a screen can still note what a parent types there. The right needs `lock` and a key, and a caller can't have `unlock` too. [What is proved](#what-is-proved-about-the-pin) says when a PIN is looked at.
 
 1. `POST /devices/NAME/ticket` gives `{"ticket": "…", "seconds": 30}`.
 2. `PATCH /devices/NAME` with `{"state": "unlocked", "ticket": "…", "pin": "…"}` answers `{"wrong_tries": 0}` once the lock has done it. That number is how many PINs were wrong since the last right one, on all screens. With the right PIN it also comes with an error of the lock.
@@ -338,17 +351,17 @@ Each caller has two places to listen, apart from ordinary requests. A third conn
 | `wrong_pin` | 403 | With `tries_left` before the next pause, the house's or this screen's own. With 0 it has begun. |
 | `paused` | 423 | Nobody looks at a PIN from this screen for so many `seconds`. |
 | `ticket_gone` | 409 | The ticket was used, is too old, or was never good. Get a new one. |
-| `busy` | 409 | Somebody is unlocking on another screen. The ticket is still good. |
-| `pins_off` | 409 | Nobody can unlock with a PIN now. The log says why. |
-| `pin_needed` | 403 | This caller can't unlock without a PIN. |
+| `busy` | 409 | Somebody has just typed a PIN on another screen. This one didn't count, and a ticket that was good still is. |
+| `pins_off` | 409 | No PIN works right now. The log says why. |
+| `pin_needed` | 403 | This caller can't do that without a PIN. |
 
 For a lock that isn't on the caller's list, both answer what they answer for a device that doesn't exist, and nothing is counted. A PIN that isn't six digits is no try either.
 
-**Everything about an unlock still holds.** The 4 seconds begin when the PIN comes in, and right after the service stood still, no PIN is looked at. A ticket's 30 seconds only have to last until the house has looked at the PIN: after that, only the 4 seconds count. Whoever hangs up before the house has looked has made a wrong try, and nothing unlocks.
+**Everything about an unlock still holds.** The 4 seconds begin when the PIN comes in, and right after the service stood still, no PIN is looked at. A ticket's 30 seconds only have to last until the house has looked at the PIN: after that, only the 4 seconds count. Whoever hangs up before the house has looked has made a wrong try, and nothing unlocks. If nobody had begun to compare that PIN, nobody does any more.
 
 **The newest order of a person wins,** and a PIN's place in that order is when it came in, not when the house was done looking at it. So when somebody locks the door in between, it stays locked, and the right PIN gets `replaced`. It still starts the counts over, and `wrong_tries` comes with it. An order to lock that is refused, because the door is open, cancels the PIN too: then type it again. Auto-lock isn't a person: when it locks in between, the PIN still unlocks. Whoever typed it stands at the door now, and had the look taken no time, their unlock would have come first and stopped auto-lock. After it, auto-lock begins its whole delay again.
 
-**Two files** are named in `[pins]`. `file` holds the hash of each parent's PIN and the counts of wrong tries, belongs to one user alone, and is always replaced as a whole. Only one service can count in it. `secret_file` holds 32 random bytes that go into every hash. When one of them is missing, damaged, open to other users or doesn't fit the other, or `file` can't be written, nobody unlocks with a PIN, and everything else goes on. The log says why, and the service tries again every minute. `house check` says it too, except that it can't tell whether `file` can be written. With the wrong secret nobody even gets a ticket, so no right PIN counts as a wrong one. The same goes for a full disk, because the counts are saved once before each ticket (in a pause there are none, so nothing is saved for one). Only when the disk gets full after that does this one PIN count as wrong.
+**Two files** are named in `[pins]`. `file` holds the hash of each parent's PIN and the counts of wrong tries, belongs to one user alone, and is always replaced as a whole. Only one service can count in it. `secret_file` holds 32 random bytes that go into every hash. When one of them is missing, damaged, open to other users or doesn't fit the other, or `file` can't be written, nobody unlocks with a PIN, no [pass](#passes) is given or good, and everything else goes on. The log says why, and the service tries again every minute. `house check` says it too, except that it can't tell whether `file` can be written. With the wrong secret nobody even gets a ticket, so no right PIN counts as a wrong one. The same goes for a full disk, because the counts are saved once before each ticket (in a pause there are none, so nothing is saved for one). Only when the disk gets full after that does this one PIN count as wrong.
 
 - `house new-pin-secret FILE` makes the secret, once, and never replaces one. Do this first.
 - `house set-pin SETTINGS NAME` gives a parent a PIN, also while the service runs. It reads it from the terminal without showing it, or from the standard input. Each parent has their own, so the log can say whose it was. The first ones that somebody would try are refused, such as 123456, 121212 or a line on the pad. It can't know a birthday.
@@ -359,7 +372,7 @@ For a lock that isn't on the caller's list, both answer what they answer for a d
 **Each screen's own count is in the file under its name in the settings,** because a change there can give it another number.
 
 - A name that the file doesn't know starts with none. So a screen with a new name does too: only whoever can write the settings can do that, and they could do more. A new screen with an old name goes on with the old one's count.
-- A screen that is gone from the settings, or has no `unlock_with_pin` any more, keeps its count in the file. So taking it out and putting it back wins nothing. Its pause stands still until it is back.
+- A screen that is gone from the settings, or has no right with a PIN any more, keeps its count in the file. So taking it out and putting it back wins nothing. Its pause stands still until it is back.
 - Whoever has no wrong ones isn't in the file. It has room for 64 screens, those that are gone included. When there would be no room for a new one, nobody unlocks with a PIN, and the log says why. No count is ever dropped to make room, because its screen would start over once it is back.
 - A file from before there were such counts is refused, and the log says so. Then delete it and set every PIN again.
 
@@ -367,13 +380,72 @@ For a lock that isn't on the caller's list, both answer what they answer for a d
 
 **A copy that is put back** brings back the PINs and the counts of its day. So run `house forget-pin` again for everybody whose PIN was taken away since. The house doesn't prevent that, because whoever can write there can do more anyway: start the counts over, or give themselves `unlock` in the settings.
 
-The log names the screen and the parent for a right PIN, and the screen for each wrong one, also when somebody hung up. It never has anything that somebody typed. No text goes to the phone about either: that would say who is home.
+The log names the screen, what the PIN was for and the parent for a right one, and the first two for each wrong one, also when somebody hung up. It never has anything that somebody typed. No text goes to the phone about either: that would say who is home.
+
+## A garage door and an alarm
+
+**Both are only pretend devices so far.** They show how it will work. Any other kind is refused in the settings.
+
+| | What is known | Orders | Rights |
+|---|---|---|---|
+| `garage` | `closed`, `open`, `moving` or `unknown` | `{"state": "open"}`, with a ticket and a parent's PIN | `see_garage` to see it, `open_garage_with_pin` to see and open it |
+| `alarm` | `off`, `on`, `ringing` or `unknown` | `{"state": "on"}`, and `{"state": "off"}` with a ticket and a parent's PIN | `see_alarm` to see it, `set_alarm` to see it and give both orders |
+
+- **No right opens a garage door or turns an alarm off without a PIN,** not even while it rings. It goes [the way of an unlock](#unlocking-with-a-parents-pin): the same two steps, codes, tries and pauses.
+- **Nothing here closes a garage door.** Somebody may stand under it, so that needs a sensor of its own first. There is no such order, in the API or anywhere inside.
+- **An alarm that rings isn't turned on again.** Nobody knows what each alarm would make of that, and it must not be a way to silence one without a PIN. The answer is 409 `ringing`, and nothing else changes: a parent's order to turn it off that waits for its driver goes on, and so does a PIN that the house is looking at. The answer is the same when it begins to ring before its driver takes an order to turn it on.
+- **Only a person gives these orders.** No rule can name either, Apple Home doesn't show them, and they can't be on a Bond or a radio. The settings refuse all of that. Even with the right `pretend`, a caller can only close the garage door by hand and make the alarm ring.
+- **Unknown is never "closed" or "off".** Both need `silent_after_minutes`. Without a report for that long, after a start or after a sleep, the state is `unknown`. It is also `unknown` from the moment when a driver takes an order until the device says something after that, however the order ends. So a garage door that opened and never said so isn't shown as closed.
+- **Without a right to see it, it doesn't exist** for a key, in every route and in `GET /changes`.
+- The key of a caller that takes PINs can't have `unlock` or `check_passes`. That goes for `set_alarm` too, so the agent's key can't turn an alarm on: the screen's own does.
+
+**The newest order of a person wins,** and it is carried out within seconds or not at all, as for the lock. `rules::goal` is the smallest part of what [`bolt` promises](#what-is-proved-about-the-bolt) that this needs, and it is tested, not proved. There is one order at a time, and a newer one ends it. Its driver gets it once, within 4 seconds from when somebody asked. It is done when the device says so after that, and "not confirmed" after 20 seconds. After a sleep it is over. When somebody turns the alarm on while the house looks at a PIN that would turn it off, it stays on. The same goes when a driver is turning it off at that moment and nobody has heard since that it still rings: the order to turn it on goes out next. When the newest order is refused because the service stood still, an older one that no driver has taken yet is over too.
+
+No text goes to the phone when an alarm rings or a garage door stays open. Each order with a PIN is in the log, and so is how it ended. Orders to turn an alarm on need no PIN, so somebody could give very many. They don't take the room in the log that is kept for the lock, and when the same line comes again and again, it is left out for a while.
+
+## Passes
+
+Some things at a shared screen are only for parents and aren't a device: seeing the cameras inside, changing what the wall shows, and what parents decide for the family. The house has none of these. It checks the PIN and gives the screen a pass, the screen gives that to the agent, and the agent asks the house whether it is good.
+
+| Purpose | The screen's right | How long a pass is good |
+|---|---|---|
+| `cameras` | `cameras_with_pin` | Five minutes |
+| `wall` | `wall_with_pin` | Until nobody has asked about it for two minutes, and fifteen minutes at most |
+| `family` | `family_with_pin` | One minute, and the first good answer uses it up |
+
+1. The screen: `POST /passes/PURPOSE/ticket` gives `{"ticket": "…", "seconds": 30}`.
+2. The screen: `POST /passes/PURPOSE` with `{"ticket": "…", "pin": "…"}` gives `{"pass": "…", "seconds": 300, "wrong_tries": 0}`. The seconds are how long it is good when nobody asks about it.
+3. The agent, with `check_passes`: `POST /passes/PURPOSE/check` with `{"pass": "…", "screen": "hall-screen"}`, the name of the screen that shows it, answers `{"seconds": 287}` when it is good. For `family` that is 0 seconds: it was good for this one thing. Whose PIN it was isn't in the answer.
+4. The screen: `DELETE /passes/PURPOSE` gives its pass back early. That is 204, also when it has none.
+
+**A pass that isn't good** is 409 `pass_gone`, whether it is wrong, too old, used up, for another purpose or another screen's. Then nothing happens to any pass: none is used up, and none lasts longer. The other codes are those of [an unlock](#unlocking-with-a-parents-pin). Whoever lacks the right, or names another purpose, gets the answer of a route that doesn't exist, whatever they send, and nothing is counted.
+
+**It goes the way of an unlock,** with the same tickets, tries and pauses, those of doors included: there is one guard for everything. A screen has one ticket at a time, so a new one for whatever ends the one before. A ticket for one thing with a PIN for another is `ticket_gone`, and that isn't a try. A screen for passes needs no `lock` and no device on its list. It counts as one of the 16 callers that may have rights with a PIN.
+
+**What ends a pass early:**
+
+- A new one for the same screen and purpose. So a screen has three at most.
+- A restart, a sleep, or a clock that was set. Passes are only in memory, and only as hashes. A sleep of up to two seconds isn't noticed, and neither is a clock that was set by as little.
+- `house forget-pin` or `house set-pin` for the parent whose PIN gave it, even when the PIN is the same again. When either has said that it is done, no check says "good" any more.
+
+A pause doesn't end a pass that is there already.
+
+While the files in `[pins]` aren't right, a check answers `pins_off`, because nobody can tell whose PINs are still good. The log says so once, and not for each check. Only four checks wait for the file at a time. Any more are `busy` at once, so that a file that somebody keeps locked takes no connection away from an order to lock.
+
+**What the agent has to do:**
+
+- Ask again each time, and not go by an older answer: the seconds are the most that is left, not a promise.
+- Ask about one for `wall` only when somebody changes something. Each good answer keeps it alive for two more minutes, so asking on a timer would keep it for the whole fifteen.
+- Take every answer but a good one for a no. `busy` says nothing about the pass, though: more than four checks came at the same time. So show nothing, and ask again shortly. When the answer about one for `family` gets lost, that pass is used up all the same.
+- Know for sure which screen shows the pass. The house compares the name that the agent sends, and can't check that it is true.
+
+**What the screen has to do:** when somebody closes the pad while a PIN is on its way, hang up that request first, and only then give the pass back. Otherwise a new one can still come after that.
 
 ## Apple Home
 
 We speak HomeKit's own protocol, with our own small server in Rust. [homekit.md](homekit.md) has the comparison, the numbers and what isn't proven yet.
 
-Apple Home has no word for a door that nobody hears from. Whoever asks gets an error. Who only listens is told that the sensor doesn't work, and the same goes for a leak sensor. Whether the Home app shows that, we don't know yet: it may keep showing the last known state until it asks again. For the bolt there is a word, and it is sent. A bolt that [may not hold the door](#the-rules) is "unlocked" there, so a tap asks to lock, and that is refused. To pull the bolt back in, turn it by hand or use the API.
+Apple Home has no word for a door that nobody hears from. Whoever asks gets an error. Who only listens is told that the sensor doesn't work, and the same goes for a leak sensor. Whether the Home app shows that, we don't know yet: it may keep showing the last known state until it asks again. For the bolt there is a word, and it is sent. With each unlock the bolt is unknown for a moment, too. While an order from Apple Home is on its way, whoever asks hears that word as well, and no error, and where the order wants the bolt. A bolt that [may not hold the door](#the-rules) is "unlocked" there, so a tap asks to lock, and that is refused. To pull the bolt back in, turn it by hand or use the API.
 
 ## The cloud: only warnings and screen time
 
@@ -407,5 +479,14 @@ What the lock still needs:
 - **An alert at once when auto-lock's bolt goes out while the door opens.** For a person's order there is one. For auto-lock's it takes the time in the settings.
 - **An encrypted way to the lock that only this service uses.** Today's way to the radios sends the broker's password in the clear, and the settings refuse a lock there.
 - **Nothing on the way that keeps an unlock.** Whatever carries it out has to do that within seconds or not at all: the driver, a radio program, and the lock's own radio. What a driver has taken, the hub can't take back.
-- **Fewer tries on a screen that parents use.** There, each right PIN makes [the pauses short again](#what-is-proved-about-the-pin). Whether it should take back less than that, or a parent should have to look at the wrong ones first, isn't decided.
+- **Fewer tries on a screen that parents use.** There, each right PIN, whatever it is for, makes [the pauses short again](#what-is-proved-about-the-pin). Whether it should take back less than that, or a parent should have to look at the wrong ones first, isn't decided.
 - **A silent door sensor that people can see in Apple Home**, and HomeKit apart from the rules. See [homekit.md](homekit.md).
+
+What a garage door and an alarm need, on top of what the lock's driver does:
+
+- **An order that only opens.** Many openers have one button for both ways. An opener like that could close the door on somebody, so it can't be used.
+- **A sensor on the door** that says whether it is closed, and one that sees whether somebody stands under it, before anything here may close it.
+- **More time.** A real door can take longer than the 20 seconds after which an order is "not confirmed".
+- **An alarm that never falls silent when it is told to be on.** The house doesn't send that to one that is known to ring. But it can begin to ring while the order is on its way. And when a driver took an order to turn it off, after a right PIN, and the alarm never answered, its state is unknown. Then an order to turn it on does go out, although it may still ring.
+- **An alarm that is quick to go off.** An order to turn it on that waits behind a slow one to turn it off is over after 4 seconds. The same happens when the alarm says once more that it rings in between. Then it ends off, although the newest order was to turn it on. Whoever asked hears that it failed.
+- **Somebody who hears of it:** a warning on the phone when it rings, and when it was quiet for too long.

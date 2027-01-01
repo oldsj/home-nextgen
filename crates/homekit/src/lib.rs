@@ -332,6 +332,15 @@ impl<D: Devices> Bridge<D> {
         self.shared.access.store().paired()
     }
 
+    /// How many connections have passed pair-verify and are still open. It doesn't say whose they are.
+    ///
+    /// A controller that is gone without a word, such as one that lost its power, counts for some more minutes.
+    #[must_use]
+    pub fn verified(&self) -> usize {
+        let free = self.shared.seats.available_permits();
+        self.shared.limits.sessions.saturating_sub(free)
+    }
+
     #[must_use]
     pub fn address(&self) -> SocketAddr {
         self.address
