@@ -1,4 +1,4 @@
-//! Whether an Apple TV is on.
+//! Whether an Apple TV or a Google TV is on. For Google TV see [`cast::Watch`]. It needs no pairing.
 //!
 //! [`Watch`] keeps one connection to one TV, over the protocol that Apple's own remote uses, and says whether the TV is
 //! on, off, or not known, and since when. It gives the TV no orders: there is no code for a button, for sleep, wake or
@@ -22,6 +22,7 @@
 //! # }
 //! ```
 
+pub mod cast;
 mod crypto;
 mod dns;
 mod frames;

@@ -135,7 +135,7 @@ impl Default for Pace {
 }
 
 impl Pace {
-    fn ask_after(&self, power: Power) -> Duration {
+    pub(crate) fn ask_after(&self, power: Power) -> Duration {
         match power {
             Power::Off => self.ask_when_off,
             Power::On | Power::Unknown(_) => self.ask_when_on,
@@ -144,7 +144,7 @@ impl Pace {
 
     /// The next pause, after one of `last` and a connection of `lasted`. A sleeping TV may take a connection and end it
     /// soon, again and again, so only a long one counts as a good one.
-    fn pause(&self, last: Option<Duration>, lasted: Duration) -> Duration {
+    pub(crate) fn pause(&self, last: Option<Duration>, lasted: Duration) -> Duration {
         match last {
             Some(last) if lasted < self.steady => last.saturating_mul(2).min(self.longest_pause),
             _ => self.first_pause,
@@ -162,13 +162,19 @@ impl Watch {
     /// Must be called in a tokio runtime.
     #[must_use]
     pub fn start(place: Place, keys: Keys, pace: Pace) -> Self {
+        Self::spawn(move |known| run(place, keys, pace, known))
+    }
+
+    pub(crate) fn spawn<F: Future<Output = ()> + Send + 'static>(
+        run: impl FnOnce(Known) -> F,
+    ) -> Self {
         let now = Instant::now();
         let (sender, reports) = watch::channel(Report {
             power: Power::Unknown(Why::Starting),
             since: now,
         });
         let known = Known { sender, last: now };
-        let task = tokio::spawn(run(place, keys, pace, known));
+        let task = tokio::spawn(run(known));
         Self { reports, task }
     }
 
@@ -194,14 +200,14 @@ impl Drop for Watch {
     }
 }
 
-struct Known {
+pub(crate) struct Known {
     sender: Sender<Report>,
     /// When the TV last said how it is.
     last: Instant,
 }
 
 impl Known {
-    fn set(&mut self, power: Power) {
+    pub(crate) fn set(&mut self, power: Power) {
         let since = match power {
             Power::Unknown(_) => self.last,
             Power::On | Power::Off => {
@@ -268,7 +274,7 @@ struct News {
 const ENOUGH: u32 = 3;
 
 /// This long from now. A time that is too far away for the clock would be a panic, so it is in a year at the latest.
-fn after(wait: Duration) -> tokio::time::Instant {
+pub(crate) fn after(wait: Duration) -> tokio::time::Instant {
     const LONGEST: Duration = Duration::from_hours(365 * 24);
     let now = tokio::time::Instant::now();
     now.checked_add(wait.min(LONGEST)).unwrap_or(now)
