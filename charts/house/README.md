@@ -1,6 +1,6 @@
 # The house in a Kubernetes cluster
 
-This chart runs one copy of the [service](../../docs/design.md), with its settings and keys from one or two Secrets of yours and its pairing with Apple Home on a small volume. It opens no port in the cluster: no Service, no Ingress.
+This chart runs one copy of the [service](../../docs/design.md), with its settings and keys from one or two Secrets of yours and its pairing with Apple Home on a small volume. It opens no port in the cluster, apart from one for [lights on Z-Wave](#lights-on-z-wave) when you ask for it.
 
 **The image and the chart are on GitHub:** `ghcr.io/oldsj/home-nextgen` and `oci://ghcr.io/oldsj/charts/house`. They come out when the owner starts [Publish](../../.github/workflows/publish.yml), whose summary names the image with its digest. Each image has the commit as its tag, and `gh attestation verify oci://IMAGE --repo oldsj/home-nextgen` says whether it was built here. Or build your own, from the root of this repo: `docker build -t registry.example/house .`
 
@@ -50,7 +50,7 @@ The settings still call each key `/run/house/NAME`. When a name is in both Secre
 [examples/cluster-values.yaml](../../examples/cluster-values.yaml) has them for the made-up house, and [values.yaml](values.yaml) explains each. Two are needed: `image` and `secretName`. A value that the chart doesn't know is refused.
 
 ```sh
-helm install house oci://ghcr.io/oldsj/charts/house --version 0.2.0 -f my-values.yaml
+helm install house oci://ghcr.io/oldsj/charts/house --version 0.3.0 -f my-values.yaml
 ```
 
 ## 3. Apple Home, once
@@ -92,11 +92,35 @@ Both probes run the program itself inside the pod (`house alive` and `house read
 
 ## Networks
 
-The network policy is on by default. Nothing gets in, and only what `networkPolicy` lists gets out. The pod has no other way to the devices until you list them.
+The network policy is on by default. Nothing gets in, apart from [one pod](#lights-on-z-wave) if you name it, and only what `networkPolicy` lists gets out. The pod has no other way to the devices until you list them.
 
 **It covers only the cluster's own network.** What goes over the interface from Multus passes no policy, in either direction. That interface is on your home network like any other device there: whoever is on it can reach the bridge's port, and the pod can reach everything on it. The service listens there for Apple Home, and for the questions that find the bridge, and nowhere else. To limit more, use the firewall or router of that network.
 
 An address on the same network as that interface is reached over it, and no longer over the cluster's network. So a device there needs no entry. With some networks, such as Cilium, an address never means a pod or a computer of the cluster itself. For those, write whole rules under `more`.
+
+## Lights on Z-Wave
+
+[`zwave-lights`](../../docs/design.md#lights-and-plugs-on-z-wave-without-mqtt) runs as one more container in the pod with Z-Wave JS UI, because it only talks to that on the pod's own loopback address. It calls the service, so that one port has to be open for that one pod:
+
+```yaml
+zwaveLights:
+  namespace: cottage-radio
+  podLabels: { app.kubernetes.io/name: zwave-js-ui }
+```
+
+That makes a Service, `RELEASE-zwave-lights`, and the only rule in the policy that lets somebody in. Without `networkPolicy.enabled`, every pod in the cluster can knock there, and only the certificates keep it out. In the settings of this service:
+
+```toml
+[zwave_lights]
+listen = "0.0.0.0:8770"
+only_on = "eth0"                    # the cluster's interface. The home network gets no answer
+keys_file = "/run/house/house.pem"  # a key of the Secret, like the others
+```
+
+`zwave-lights` then has `house = "RELEASE-zwave-lights.NAMESPACE.svc.cluster.local:8770"` in its own settings. Its container needs no right, no port and no disk that it can write to, and 32 MB are enough. Two things are easy to get wrong there:
+
+- **Its key file** must be readable for its own user only, and a Secret in a pod with `fsGroup` is readable for the group. So it needs a copy step like the one [here](templates/deployment.yaml).
+- **Never two copies.** So that pod's Deployment has to be `Recreate`.
 
 ## The keys
 

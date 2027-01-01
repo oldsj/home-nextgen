@@ -1,0 +1,18 @@
+{{- with .Values.zwaveLights }}
+{{- if .namespace }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $.Release.Name }}-zwave-lights
+  labels:
+    {{- include "house.labels" $ | nindent 4 }}
+spec:
+  selector:
+    {{- include "house.selector" $ | nindent 4 }}
+  # "Ready" is about Apple Home, and the lights don't need that.
+  publishNotReadyAddresses: true
+  ports:
+    - port: {{ .port }}
+      protocol: TCP
+{{- end }}
+{{- end }}

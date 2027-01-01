@@ -27,3 +27,5 @@ chart: ## the chart for a cluster; needs helm and kubeconform
 	  $(KUBECONFORM) -strict -summary -kubernetes-version 1.34.1
 	@! helm template tide-cottage charts/house -f examples/cluster-values.yaml --set replicas=2 >/dev/null 2>&1 || \
 	  { echo "It took a number of replicas, and two copies break Apple Home." >&2; exit 1; }
+	@! helm template tide-cottage charts/house -f examples/cluster-values.yaml --set zwaveLights.podLabels=null >/dev/null 2>&1 || \
+	  { echo "It lets in a whole namespace, without the labels of one pod." >&2; exit 1; }

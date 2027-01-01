@@ -4,6 +4,9 @@ secretName: tide-cottage # house.toml
 keysSecretName: tide-cottage-keys # gull-bond-token and the others
 podAnnotations:
   k8s.v1.cni.cncf.io/networks: '[{"name": "cottage", "interface": "net1", "ips": ["192.0.2.7/24"]}]'
+zwaveLights: # the pod with Z-Wave JS UI and zwave-lights
+  namespace: cottage-radio
+  podLabels: { app.kubernetes.io/name: zwave-js-ui }
 networkPolicy:
   devices:
     - { address: 192.0.2.10, port: 80, protocol: TCP } # the Bond

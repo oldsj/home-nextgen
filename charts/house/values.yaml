@@ -26,7 +26,14 @@ podAnnotations: {}
 # No copy at all, for work on the volume or while the house runs elsewhere.
 stopped: false
 
-# What the pod may reach over the cluster's own network. Nothing may ever reach the pod.
+# For lights on Z-Wave: the one pod that may call us, the one with Z-Wave JS UI and `zwave-lights`. Nothing gets in
+# while both are empty. README.md has the rest.
+zwaveLights:
+  namespace: ""
+  podLabels: {}
+  port: 8770 # as in `listen` of [zwave_lights]
+
+# What the pod may reach over the cluster's own network. Nothing may reach the pod, apart from `zwaveLights`.
 networkPolicy:
   enabled: true
   # Devices, bridges and the MQTT broker. `protocol` is TCP or UDP.
