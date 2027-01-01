@@ -36,7 +36,7 @@ pub(crate) enum What {
     Lock,
     /// Nobody has heard from a leak sensor for too long, so it wouldn't warn either.
     QuietSensor,
-    /// A rule at a set time didn't get it to turn off.
+    /// A rule didn't get it to turn off.
     StillOn,
     /// Apple Home hasn't been able to reach the house for too long.
     NoAppleHome,

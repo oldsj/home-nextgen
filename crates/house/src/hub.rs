@@ -15,8 +15,9 @@ use jiff::civil::date;
 use jiff::tz::TimeZone;
 use jiff::{Timestamp, ZonedDateTime};
 use rules::goal::{self, End};
-use rules::heats_again::{Act as Heating, HeatsAgain};
+use rules::heats_again::HeatsAgain;
 use rules::lock::{Act, Alert, Event, Keeper, Latest, Look, Outcome, Report};
+use rules::on_too_long::{Act as TurnOff, OnTooLong};
 use rules::timed::{self, LocalTime, Timed};
 use rules::{Allowed, Bolt, BoltOrder, Caller, Command, Denied, Door, Goal, Kind, Leak};
 use rules::{Permission, Setting, State, Turn};
@@ -371,6 +372,7 @@ struct Core {
     /// The rules at a set time, each with its name.
     timed: Vec<(Arc<str>, Timed)>,
     heats_again: Vec<(Arc<str>, HeatsAgain)>,
+    on_too_long: Vec<(Arc<str>, OnTooLong)>,
     /// The steady clock and the wall clock at the last look.
     last: (Instant, SystemTime),
     /// How often the computer slept, or its clock jumped.
@@ -717,6 +719,7 @@ impl Hub {
                     streams: BTreeMap::new(),
                     timed: settings.timed,
                     heats_again: settings.heats_again,
+                    on_too_long: settings.on_too_long,
                     last: (start, wall_clock(start)),
                     sleeps: 0,
                     sleeps_at_tick: 0,
@@ -831,6 +834,7 @@ impl Hub {
             }
             core.timed(now, local);
             core.heats_again(now);
+            core.on_too_long(now);
             core.pins.as_mut().and_then(|pins| pins.tick(now))
         });
         if let Some(due) = due {
@@ -1007,6 +1011,7 @@ impl Hub {
             warnings,
             timed,
             heats_again,
+            on_too_long,
             ..
         } = core;
         for slot in devices {
@@ -1019,6 +1024,11 @@ impl Hub {
                 }
                 for (_, rule) in &mut *heats_again {
                     if *rule.plug() == device.name {
+                        rule.changed(now, device.state.is_on());
+                    }
+                }
+                for (_, rule) in &mut *on_too_long {
+                    if *rule.device() == device.name {
                         rule.changed(now, device.state.is_on());
                     }
                 }
@@ -1069,6 +1079,9 @@ impl Core {
             rule.lose_sight();
         }
         for (_, rule) in &mut self.heats_again {
+            rule.forget();
+        }
+        for (_, rule) in &mut self.on_too_long {
             rule.forget();
         }
         if let Some(pins) = &mut self.pins {
@@ -1189,21 +1202,22 @@ impl Core {
             let Some(slot) = slots.find(|slot| slot.name == name) else {
                 continue;
             };
-            match heats.tick(now, slot.is_on(now)) {
-                Some(Heating::Order(setting)) => {
-                    log(format_args!(
-                        "{rule}: turning off {name}: it started to heat again"
-                    ));
-                    slot.obey(rule, setting, "on", self.sleeps);
-                }
-                Some(Heating::GiveUp) => {
-                    log(format_args!(
-                        "{rule}: gave up on {name}: it wasn't seen to turn off"
-                    ));
-                    self.warnings.tell(Warning::StillOn, &name, false);
-                }
-                None => {}
-            }
+            let act = heats.tick(now, slot.is_on(now));
+            let why = "it started to heat again";
+            slot.turn_off(rule, act, why, self.sleeps, &self.warnings);
+        }
+    }
+
+    fn on_too_long(&mut self, now: Duration) {
+        for (rule, too_long) in &mut self.on_too_long {
+            let name = Arc::clone(too_long.device());
+            let mut slots = self.devices.iter();
+            let Some(slot) = slots.find(|slot| slot.name == name) else {
+                continue;
+            };
+            let act = too_long.tick(now, slot.is_on(now));
+            let why = "it has been on for too long";
+            slot.turn_off(rule, act, why, self.sleeps, &self.warnings);
         }
     }
 }
@@ -1248,6 +1262,31 @@ impl Slot {
             on: latest.get(now)?.is_on()?,
             age: now.saturating_sub(latest.at()),
         })
+    }
+
+    /// Does what a rule says that turns this device off.
+    fn turn_off(
+        &self,
+        rule: &Arc<str>,
+        act: Option<TurnOff>,
+        why: &str,
+        sleeps: u64,
+        warnings: &Warnings,
+    ) {
+        let name = &self.name;
+        match act {
+            Some(TurnOff::Order(setting)) => {
+                log(format_args!("{rule}: turning off {name}: {why}"));
+                self.obey(rule, setting, "on", sleeps);
+            }
+            Some(TurnOff::GiveUp) => {
+                log(format_args!(
+                    "{rule}: gave up on {name}: it wasn't seen to turn off"
+                ));
+                warnings.tell(Warning::StillOn, name, false);
+            }
+            None => {}
+        }
     }
 
     /// Sends a rule's order. `is`: how the device stays when it doesn't work.
@@ -1630,6 +1669,13 @@ impl Front {
                         if **heats.plug() == *name && heats.overruled(now) {
                             log(format_args!(
                                 "{rule}: leaving {name} alone, because somebody gave it an order"
+                            ));
+                        }
+                    }
+                    for (rule, too_long) in &mut core.on_too_long {
+                        if **too_long.device() == *name && too_long.overruled(now, setting) {
+                            log(format_args!(
+                                "{rule}: leaving {name} on for now, because somebody gave it an order"
                             ));
                         }
                     }
@@ -2709,6 +2755,40 @@ mod tests {
             assert_eq!(uses(&hub, &mut plug, 500, 900).await, 0, "{sleeps}");
             assert_eq!(uses(&hub, &mut plug, 100, 50).await, 0);
             assert_eq!(uses(&hub, &mut plug, 25, 900).await, 1, "{sleeps}");
+        }
+    }
+    #[tokio::test(start_paused = true)]
+    async fn what_was_on_for_too_long_goes_off_unless_a_person_wants_it_on() {
+        const PLUG: &str = r#"
+            listen = "127.0.0.1:0"
+            devices = [{ name = "sea-kettle", kind = "plug" }]
+            on_too_long = [{ name = "sea-forgotten", device = "sea-kettle", after_minutes = 10 }]
+            callers = [{ name = "captain", devices = "all", may = ["read", "control"] }]
+        "#;
+        for (wanted, sleeps, orders) in [
+            (None, false, 1),
+            (Some(ON), false, 0),
+            (Some(OFF), false, 1),
+            (None, true, 0),
+        ] {
+            let (hub, drivers) = Hub::new(Settings::parse(PLUG).unwrap());
+            let mut plug = drivers.into_iter().next().unwrap();
+            plug.link.report(State::Plug(Some(true)));
+            assert_eq!(uses(&hub, &mut plug, 590, 0).await, 0);
+            if let Some(setting) = wanted {
+                let front = hub.front("captain").unwrap();
+                let order = Command::Set(setting);
+                tokio::spawn(async move { front.send("sea-kettle", order).await });
+                tokio::task::yield_now().await;
+                assert!(plug.jobs.try_recv().is_ok());
+            }
+            if sleeps {
+                hub.core().last.1 -= Duration::from_secs(3600);
+            }
+            assert_eq!(uses(&hub, &mut plug, 20, 0).await, orders);
+            // Then the time starts over.
+            assert_eq!(uses(&hub, &mut plug, 560, 0).await > 0, orders > 0);
+            assert_eq!(uses(&hub, &mut plug, 30, 0).await, 1 - orders);
         }
     }
 }

@@ -14,6 +14,7 @@ use jiff::tz::TimeZone;
 use rules::access::Devices;
 use rules::heats_again::{self, HeatsAgain};
 use rules::lock::Limits;
+use rules::on_too_long::OnTooLong;
 use rules::passes::Purpose;
 use rules::pins::MOST_SCREENS;
 use rules::timed::{Days, Timed, WINDOW_SECONDS, Weekday};
@@ -57,6 +58,8 @@ pub struct Settings {
     pub(crate) timed: Vec<(Arc<str>, Timed)>,
     /// The rules for plugs that heat again, each with its name.
     pub(crate) heats_again: Vec<(Arc<str>, HeatsAgain)>,
+    /// The rules for what has been on for too long, each with its name.
+    pub(crate) on_too_long: Vec<(Arc<str>, OnTooLong)>,
     /// The time zone that the rules at a set time mean.
     pub(crate) zone: TimeZone,
     /// Until this file is there, the computer's clock can be wrong, and they don't run.
@@ -276,6 +279,8 @@ struct File {
     #[serde(default)]
     heats_again: Vec<HeatsAgainEntry>,
     #[serde(default)]
+    on_too_long: Vec<OnTooLongEntry>,
+    #[serde(default)]
     auto_lock: Vec<AutoLockEntry>,
     #[serde(default)]
     callers: Vec<CallerEntry>,
@@ -487,6 +492,14 @@ struct HeatsAgainEntry {
     after_minutes: u64,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OnTooLongEntry {
+    name: String,
+    device: String,
+    after_minutes: u64,
+}
+
 #[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum TurnEntry {
@@ -677,6 +690,7 @@ impl Settings {
             mqtt: file.mqtt(&devices)?,
             timed: file.timed(&zone)?,
             heats_again: file.heats_again(&devices)?,
+            on_too_long: file.on_too_long()?,
             zone,
             clock_is_set_file: file.clock_is_set_file.clone(),
             apple: file.apple(&devices, &callers)?,
@@ -1181,9 +1195,10 @@ impl File {
 
     fn timed(&self, zone: &TimeZone) -> Result<Vec<(Arc<str>, Timed)>, BadSettings> {
         let names = self.timed.iter().map(|entry| &entry.name);
+        let names = names.chain(self.heats_again.iter().map(|entry| &entry.name));
         unique(
             "rule",
-            names.chain(self.heats_again.iter().map(|entry| &entry.name)),
+            names.chain(self.on_too_long.iter().map(|entry| &entry.name)),
         )?;
         let mut rules: Vec<_> = (self.timed.iter())
             .map(|entry| Ok((entry.name.as_str().into(), self.timed_rule(entry)?)))
@@ -1263,6 +1278,28 @@ impl File {
                 max_age,
             };
             let rule = HeatsAgain::new(entry.plug.as_str().into(), limits);
+            rules.push((entry.name.as_str().into(), rule));
+        }
+        Ok(rules)
+    }
+
+    fn on_too_long(&self) -> Result<Vec<(Arc<str>, OnTooLong)>, BadSettings> {
+        unique(
+            "on_too_long for",
+            self.on_too_long.iter().map(|rule| &rule.device),
+        )?;
+        let mut rules = Vec::new();
+        for entry in &self.on_too_long {
+            let place = format!("on_too_long {}", entry.name);
+            let name = &entry.device;
+            let Some(device) = self.devices.iter().find(|device| device.name == *name) else {
+                return bad(format!("{place}: there is no device {name}"));
+            };
+            let after = minutes_between(&place, entry.after_minutes, 5, 24 * 60)?;
+            let rule = OnTooLong::new(name.as_str().into(), device.kind.into(), after);
+            let Some(rule) = rule else {
+                return bad(format!("{place}: only for a fan, a light or a plug"));
+            };
             rules.push((entry.name.as_str().into(), rule));
         }
         Ok(rules)
