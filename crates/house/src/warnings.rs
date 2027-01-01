@@ -235,7 +235,7 @@ impl Phone {
     pub(crate) fn open_at(settings: &settings::Warnings, pace: Pace) -> Result<Self, BadSettings> {
         let read = |file: &std::path::Path| {
             let bad = |why: &str| BadSettings(format!("warnings: {}: {why}", file.display()));
-            secrets::read(file)
+            secrets::read_word(file)
                 .map_err(|why| bad(&why))
                 .map(|it| (it, bad(ADDRESS)))
         };

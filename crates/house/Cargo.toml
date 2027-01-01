@@ -29,8 +29,11 @@ subtle = { version = "2.6.1", default-features = false }
 tokio = { version = "1", default-features = false, features = ["rt", "net", "time", "sync", "macros", "process", "io-util", "signal"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws-lc-rs", "tls12"] }
 toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
+tv = { version = "0.1.0", path = "../tv" }
 webpki-roots = "1.0.12"
+zeroize = "1.9"
 
 [dev-dependencies]
 rcgen = { version = "0.14.12", default-features = false, features = ["crypto", "aws_lc_rs"] }
 tokio = { version = "1", features = ["io-util", "test-util"] }
+tv = { path = "../tv", features = ["pretend"] }

@@ -42,7 +42,7 @@ impl Password {
 /// When it isn't there, others may read it, or there is no password in it. The error never quotes it.
 pub(crate) fn read_password(mqtt: &Mqtt) -> Result<Password, BadSettings> {
     let file = &mqtt.password_file;
-    let password = secrets::read(file);
+    let password = secrets::read_word(file);
     let password =
         password.map_err(|why| BadSettings(format!("mqtt: {}: {why}", file.display())))?;
     Ok(Password(password))

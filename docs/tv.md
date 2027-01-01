@@ -2,9 +2,23 @@
 
 `crates/tv` connects to one Apple TV or Google TV and says whether it is on, off, or not known, and since when. A screen-time app counts a child's minutes while a TV is on. When nobody tells it that the TV went off, they run on.
 
-**So far it has only met pretend TVs,** and the service doesn't use it yet.
+**The service uses it for [screen time](design.md#telling-a-screen-time-app-about-a-tv). So far it has met only pretend TVs.** Each step with a real TV needs its owner's yes.
 
 **"Since"** is when we first said so. After a gap, the TV may have gone off long before. For "not known" it is when the TV last said how it was, so whoever counts minutes can see from when on nobody knew. If the TV has never said anything, it is when we began to watch.
+
+## In the service
+
+In `[screen_time]`, set `send_to` and the app's `key_file`. Give each `[[screen_time.tvs]]` a `name` and the `id` the app uses. Choose one way to read it:
+
+- `pretend_file = "data/lagoon-tv"` for a file that says `on` or `off`.
+- `google_tv = "192.0.2.21"` for Google Cast.
+- `apple_tv = "192.0.2.20"` together with `keys_file = "data/lagoon-keys"` for Apple TV.
+
+Give each TV its own fixed IP address. Leave out the port. File names count from the folder of the settings file.
+
+For Apple TV, pair once with `cargo run -p tv --example tv -- pair ADDRESS KEYS`. It asks for the code on the TV and creates the file `KEYS`. For a real TV, [read the steps first](#what-only-a-real-tv-can-show). Only with the owner's yes, add `--real-tv-and-its-owner-said-yes` at the end. **Whoever has that file can press buttons on the TV.** Keep it readable only by its owner (`chmod 600`). The service checks the file at startup and with `house check`. It never pairs or sends orders.
+
+If the log says the TV has forgotten us, pair again and give the service the new file. If it says another device is there, check the address first.
 
 ## Google TV
 
@@ -103,4 +117,4 @@ Before the first one, the owner gives the TV a fixed address in the router. In t
 | 8 | After a restart of the TV, a power cut, and an update of tvOS: does it come back by itself? | Waiting for one |
 | 9 | Next to the program that does it today: are the times the same? Does one cut off the other? With several programs on one TV, [connections that end every few seconds](https://github.com/postlund/pyatv/issues/2928) are reported | A few weeks, nobody |
 
-Each other TV starts at 1 again. After that, what the house does with it can be built, and first of all what "not known" means for a child's minutes.
+Each other TV starts at 1 again. When a TV stays unknown for a minute, [the service tells the app "off"](design.md#telling-a-screen-time-app-about-a-tv).

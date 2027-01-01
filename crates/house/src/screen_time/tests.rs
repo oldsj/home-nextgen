@@ -27,6 +27,15 @@ const FAST: Pace = Pace {
     stuck_after: Duration::from_millis(500),
 };
 
+// Tokio runs each of these tests and its tasks on one thread.
+thread_local! {
+    static LOG: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+pub(super) fn log(line: std::fmt::Arguments<'_>) {
+    LOG.with_borrow_mut(|lines| lines.push(line.to_string()));
+}
+
 fn secret(text: &str) -> PathBuf {
     static COUNT: AtomicU32 = AtomicU32::new(0);
     let count = COUNT.fetch_add(1, Ordering::Relaxed);
@@ -102,6 +111,89 @@ async fn taken(app: &PretendApp, count: usize) -> Vec<String> {
     soon(app.until(|heard| heard.taken.len() >= count)).await;
     sleep(FAST.rest * 3).await;
     app.heard().taken
+}
+
+#[tokio::test]
+async fn only_the_app_hears_whether_either_tv_is_on() {
+    use cast::pretend::State;
+    use tv::pretend::{Attention, PretendTv};
+
+    let to = PretendApp::start(0, KEY).await;
+    let apple = PretendTv::start(0, "1234").await.unwrap();
+    let google = cast::pretend::PretendTv::start(0).await.unwrap();
+    let keys = apple.introduce("pearl").unwrap().to_text();
+    let file = secret(&keys);
+    let key = secret(KEY);
+    let path = secret(&format!(
+        r#"
+        listen = "127.0.0.1:0"
+        devices = []
+        [screen_time]
+        send_to = "http://{}/tv"
+        key_file = {key:?}
+        [[screen_time.tvs]]
+        name = "lagoon-tv"
+        id = "lagoon"
+        apple_tv = "192.0.2.20"
+        keys_file = {:?}
+        [[screen_time.tvs]]
+        name = "grotto-tv"
+        id = "grotto"
+        google_tv = "192.0.2.21"
+        "#,
+        to.address,
+        file.file_name().unwrap()
+    ));
+    let settings = || settings::Settings::read(&path).unwrap();
+    let check = || crate::Hub::check(settings());
+    fs::set_permissions(&file, Permissions::from_mode(0o644)).unwrap();
+    assert!(check().is_err());
+    fs::set_permissions(&file, Permissions::from_mode(0o600)).unwrap();
+    fs::write(&file, "wrong-pearl").unwrap();
+    assert!(!check().unwrap_err().to_string().contains("pearl"));
+    fs::write(&file, keys.as_bytes()).unwrap();
+    check().unwrap();
+    let settings = settings().screen_time.unwrap();
+    let mut app = App::open(&settings, FAST).unwrap();
+    for file in [path, file, key] {
+        fs::remove_file(file).unwrap();
+    }
+
+    // Only this test can substitute the ports. Keep the keys read at startup.
+    let [Reader::Apple(place, _), google_reader @ Reader::Google(_)] = app.readers.as_mut_slice()
+    else {
+        panic!()
+    };
+    *place = apple.place();
+    *google_reader = Reader::LocalGoogle(google.port);
+    start(app, settings.tvs, None);
+    let mut first = taken(&to, 2).await;
+    first.sort();
+    assert_eq!(first, ["grotto on", "lagoon on"]);
+    apple.set(Attention::Asleep, true);
+    google.set(State::Standby);
+    let mut next = taken(&to, 4).await;
+    next[2..].sort();
+    assert_eq!(&next[2..], ["grotto off", "lagoon off"]);
+    google.set(State::On);
+    assert_eq!(taken(&to, 5).await.last().unwrap(), "grotto on");
+    let lost = Instant::now();
+    google.set(State::Cut);
+    soon(to.until(|heard| heard.taken.len() >= 6)).await;
+    assert!(lost.elapsed() >= FAST.silent_after);
+    assert_eq!(to.heard().taken[5], "grotto off");
+
+    let log = LOG.take().join("\n");
+    assert_eq!(log.matches("can't reach the TV").count(), 1);
+    for word in log.split(|c: char| !c.is_ascii_alphabetic()) {
+        assert!(!matches!(
+            word.to_ascii_lowercase().as_str(),
+            "on" | "off" | "true" | "false"
+        ));
+    }
+    for private in ["192.0.2.", "127.0.0.", "pearl", KEY, "tv1 "] {
+        assert!(!log.contains(private));
+    }
 }
 
 #[test]
