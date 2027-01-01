@@ -8,7 +8,7 @@ use tokio::time::{sleep, timeout};
 use zeroize::Zeroizing;
 
 use crate::Shared;
-use crate::guard::{Command, Ear, Gate, SCHEMA};
+use crate::guard::{Command, Ear, Gate, Radio, SCHEMA};
 use crate::heard::{Message, Outcome, Thing};
 use crate::line::{Line, Problem};
 use crate::socket::{self, Heard};
@@ -26,11 +26,12 @@ const PING_EVERY: Duration = Duration::from_secs(2);
 const HANGS_AFTER: Duration = Duration::from_secs(5);
 const TICK: Duration = Duration::from_millis(50);
 
-/// Stays connected. It never returns.
-pub async fn run(shared: &Shared, mut gate: Gate) {
+/// Stays connected. It never returns. Whoever drops it has to close the gate.
+pub async fn run(shared: &Shared, gate: &mut Gate, radio: &Radio) {
     let line = Line::new("the radio program");
     loop {
-        let why = connection(shared, &mut gate, &line).await.err();
+        let why = connection(shared, gate, radio, &line).await.err();
+        gate.close();
         shared.lights.borrow_mut().radio_gone();
         shared.for_house.notify_one();
         line.ended(why.unwrap_or(Problem::Gone)).await;
@@ -38,8 +39,13 @@ pub async fn run(shared: &Shared, mut gate: Gate) {
 }
 
 /// One connection, until it ends.
-async fn connection(shared: &Shared, gate: &mut Gate, line: &Line) -> Result<(), Problem> {
-    let reader = timeout(CONNECT_WITHIN, gate.open()).await;
+async fn connection(
+    shared: &Shared,
+    gate: &mut Gate,
+    radio: &Radio,
+    line: &Line,
+) -> Result<(), Problem> {
+    let reader = timeout(CONNECT_WITHIN, gate.open(radio)).await;
     let mut reader = reader.map_err(|_| Problem::Silent)??;
     let start = timeout(START_WITHIN, start(shared, gate, &mut reader)).await;
     start.map_err(|_| Problem::Silent)??;

@@ -163,6 +163,8 @@ It opens no port. Its settings say which node is which light, and ours don't kno
 
 That is about this program only. The WebSocket server [gives full access to Z-Wave JS](https://github.com/zwave-js/zwave-js-ui#readme) to whoever reaches it. So in the settings of Z-Wave JS UI, **Server Host** should be `127.0.0.1`.
 
+**What no setting can change:** in a pod, the program shares its network with Z-Wave JS UI, and no rule of the cluster comes between the two. So this code is all that keeps it from a lock there. Name its image by its digest, and then only the build that you chose runs.
+
 **What it can't know:** a relay that opens a garage door says the same about itself as a plug. Only the settings protect there, so never name one in them.
 
 **The first answer of Z-Wave JS holds everything about every device,** a lock's codes too. It goes into one piece of memory, at most 8 MB. The program takes out the few numbers and words that the guard needs, and wipes the rest. Nothing of any message gets into the log, also not in an error.
@@ -173,9 +175,15 @@ That is about this program only. The WebSocket server [gives full access to Z-Wa
 mkdir -m 700 keys && cargo run -p zwave-lights -- new-keys keys
 ```
 
-`house.pem` goes beside our settings, and `zwave-lights.pem` beside the program's. Both hold a key, so only their owner may read them (chmod 600), or nothing starts. They don't run out. When one is lost or somebody saw it, make both anew.
+`house.pem` goes beside our settings, and `zwave-lights.pem` beside the program's. Both hold a key, so only their owner may read them (chmod 600). Otherwise our service doesn't start, and the program has no connection. They don't run out. When one is lost or somebody saw it, make both anew.
 
 There may be only one copy of the program. While one is connected, a second one is sent away, and the log says so. So in a cluster, the old one has to end before the new one starts (`strategy: Recreate`).
+
+**Turning it off** needs no restart. With `stopped = true` at the top of its settings, the program ends both connections, and asks and sends nothing more. One or two commands that Z-Wave JS has already taken are still carried out. Every ten seconds it looks at its settings and its keys, or at once when it gets a SIGHUP. When one of the files says something else, it starts anew with that. So a light can be added or taken away in the same way. No order from before is left then, and every light is unknown until it has answered. Only the limit of two commands a second goes on.
+
+The program doesn't end when a file is missing or wrong. It has no connection then, says why in the log, and looks again. That also goes for settings that were right before: whoever makes a typing mistake in `stopped` wants it off. So try a change with `zwave-lights check` first.
+
+In a cluster, mount the settings as a folder, straight into this container. A file that is mounted with `subPath` [never changes in the pod](https://kubernetes.io/docs/concepts/configuration/configmap/#mounted-configmaps-are-updated-automatically), and neither does one that an init container copied. In a folder it takes a minute or more until a change is there. The keys need such a copy, because the group may read the files of a Secret, so new keys need a restart.
 
 **Where we listen** (`listen` in `[zwave_lights]`) is one address of this computer. A pod that is on a home network, too, needs more. It doesn't know its own address in the cluster beforehand, and Linux takes what is for that address from every network that it is on. There, `only_on = "eth0"` names the interface of the cluster, and then `listen` may be `0.0.0.0:8770`: whoever comes in on another one gets no answer. That works on Linux only, and elsewhere the service doesn't start with it. Without `only_on`, it refuses `0.0.0.0` and `[::]`.
 

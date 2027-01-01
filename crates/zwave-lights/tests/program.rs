@@ -1,9 +1,16 @@
 //! The program itself, between a pretend radio program and a pretend house, all on this computer.
 
-#![allow(clippy::indexing_slicing, clippy::panic, clippy::unwrap_used)]
+#![allow(
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic,
+    clippy::unwrap_used
+)]
 
 use std::fs::{self, Permissions};
 use std::io::ErrorKind;
+use std::iter::once;
+use std::ops::RangeInclusive;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -12,9 +19,9 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, duplex};
+use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader, duplex};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::process::{Child, Command};
+use tokio::process::{Child, ChildStderr, Command};
 use tokio::time::{Instant, timeout};
 use tokio_rustls::rustls::pki_types::ServerName;
 use tokio_rustls::rustls::{ClientConfig, ServerConfig};
@@ -25,6 +32,8 @@ use zwave_lights::words::{self, Came, FromHouse, FromLights, Kind, Level, State}
 
 /// A made-up code. It mustn't be in the log.
 const CODE: &str = "7318250946";
+/// What should happen at once happens within this time, also on a busy computer.
+const SOON: Duration = Duration::from_secs(5);
 const PROGRAM: &str = env!("CARGO_BIN_EXE_zwave-lights");
 
 fn folder() -> PathBuf {
@@ -111,8 +120,33 @@ impl Radio {
             .await;
     }
 
-    /// The start of every connection. One of the devices is a lock with a code.
+    /// It is asked how a light is, and says so.
+    async fn is_asked(&mut self, value: u8) {
+        let ask = self.hears().await;
+        assert_eq!(ask["command"], "node.poll_value");
+        self.result(&ask, json!({"value": value})).await;
+    }
+
+    /// The program hangs up, and nothing but pings came before that. Gives back how many.
+    async fn hears_the_end(mut self) -> usize {
+        let mut left = Vec::new();
+        let end = self.stream.read_to_end(&mut left);
+        timeout(SOON, end).await.expect("it hangs up").unwrap();
+        let pings = left.chunks(10);
+        assert!(
+            pings
+                .clone()
+                .all(|ping| ping.len() == 10 && ping[0] == 0x89)
+        );
+        pings.len()
+    }
+
     async fn start(listener: &TcpListener) -> Self {
+        Self::start_with(listener, 12..=12).await
+    }
+
+    /// The start of every connection. One of the devices is a lock with a code, and the others are dimmers.
+    async fn start_with(listener: &TcpListener, dimmers: RangeInclusive<u16>) -> Self {
         let mut radio = Self::accept(listener).await;
         let hello = radio.hears().await;
         let id = &hello["messageId"];
@@ -132,17 +166,20 @@ impl Radio {
             "nodeId": 5, "ready": true, "isControllerNode": false,
             "endpoints": [{"commandClasses": [{"id": 98}, {"id": 99}]}], "values": vec![code; 200]
         });
-        let hall = json!({
-            "nodeId": 12, "ready": true, "isControllerNode": false,
-            "manufacturerId": 0x1234, "productType": 1, "productId": 2,
-            "deviceClass": {"generic": {"key": 17}, "specific": {"key": 1}},
-            "endpoints": [{"commandClasses": [{"id": 38}]}],
-            "values": [
-                {"endpoint": 0, "commandClass": 38, "property": "currentValue", "value": 9},
-                {"endpoint": 0, "commandClass": 38, "property": "targetValue", "value": 9}
-            ]
-        });
-        let state = json!({"driver": {}, "controller": {"status": 0}, "nodes": [lock, hall]});
+        let dimmer = |node| {
+            json!({
+                "nodeId": node, "ready": true, "isControllerNode": false,
+                "manufacturerId": 0x1234, "productType": 1, "productId": 2,
+                "deviceClass": {"generic": {"key": 17}, "specific": {"key": 1}},
+                "endpoints": [{"commandClasses": [{"id": 38}]}],
+                "values": [
+                    {"endpoint": 0, "commandClass": 38, "property": "currentValue", "value": 9},
+                    {"endpoint": 0, "commandClass": 38, "property": "targetValue", "value": 9}
+                ]
+            })
+        };
+        let nodes: Vec<_> = once(lock).chain(dimmers.map(dimmer)).collect();
+        let state = json!({"driver": {}, "controller": {"status": 0}, "nodes": nodes});
         radio.result(&listen, json!({"state": state})).await;
         radio
     }
@@ -178,6 +215,16 @@ impl House {
         }
     }
 
+    /// The program hangs up, and didn't say anything about an order before that.
+    async fn hears_the_end(mut self) {
+        while let Ok(word) = timeout(SOON, words::read(&mut self.stream))
+            .await
+            .expect("it hangs up")
+        {
+            assert!(!matches!(word, FromLights::Order { .. }), "{word:?}");
+        }
+    }
+
     async fn clock(&mut self) -> u64 {
         loop {
             if let FromLights::Here { clock } = words::read(&mut self.stream).await.unwrap() {
@@ -192,37 +239,54 @@ struct Bench {
     house: TcpListener,
     keys: ServerConfig,
     program: Child,
+    log: BufReader<ChildStderr>,
+    /// What somebody read of its log already.
+    logged: String,
     folder: PathBuf,
+    /// The settings that it starts with.
+    right: String,
 }
+
+const HALL: &str =
+    "[[light]]\nname = \"hall\"\nnode = 12\nkind = \"dimmer\"\nmodel = [0x1234, 1, 2]\n";
+const LOCK: &str =
+    "[[light]]\nname = \"lock\"\nnode = 5\nkind = \"switch\"\nmodel = [0x1234, 1, 2]\n";
 
 impl Bench {
     async fn new() -> Self {
+        Self::with(&[HALL, LOCK].concat(), |_| {}).await
+    }
+
+    /// `before` may change something in its folder before it starts.
+    async fn with(lights: &str, before: impl FnOnce(&Path)) -> Self {
         let radio = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let house = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let folder = folder();
         keys::make(&folder).unwrap();
         let settings = folder.join("settings.toml");
-        let text = format!(
-            "radio = \"{}\"\nhouse = \"{}\"\nkeys = \"zwave-lights.pem\"\n\
-             [[light]]\nname = \"hall\"\nnode = 12\nkind = \"dimmer\"\nmodel = [0x1234, 1, 2]\n\
-             [[light]]\nname = \"lock\"\nnode = 5\nkind = \"switch\"\nmodel = [0x1234, 1, 2]\n",
+        let right = format!(
+            "radio = \"{}\"\nhouse = \"{}\"\nkeys = \"zwave-lights.pem\"\n{lights}",
             radio.local_addr().unwrap(),
             house.local_addr().unwrap()
         );
-        fs::write(&settings, text).unwrap();
+        fs::write(&settings, &right).unwrap();
+        before(&folder);
         let program = Command::new(PROGRAM)
             .arg("run")
             .arg(&settings)
             .stderr(Stdio::piped())
             .kill_on_drop(true)
             .spawn();
-        let keys = keys::answer(&folder.join("house.pem")).unwrap();
+        let mut program = program.unwrap();
         Self {
             radio,
             house,
-            keys,
-            program: program.unwrap(),
+            keys: keys::answer(&folder.join("house.pem")).unwrap(),
+            log: BufReader::new(program.stderr.take().unwrap()),
+            program,
+            logged: String::new(),
             folder,
+            right,
         }
     }
 
@@ -230,12 +294,49 @@ impl Bench {
         House::accept(&self.house, &self.keys).await.unwrap()
     }
 
+    /// The settings say something else, and the program looks at once.
+    fn say(&self, settings: &str) {
+        fs::write(self.folder.join("settings.toml"), settings).unwrap();
+        self.look();
+    }
+
+    fn look(&self) {
+        let kill = format!("kill -HUP {}", self.program.id().unwrap());
+        let mut shell = std::process::Command::new("sh");
+        assert!(shell.args(["-c", &kill]).status().unwrap().success());
+    }
+
+    /// Waits until this is in the log.
+    async fn logs(&mut self, text: &str) {
+        loop {
+            let from = self.logged.len();
+            let line = self.log.read_line(&mut self.logged);
+            let line = timeout(SOON, line).await;
+            let more = line.is_ok_and(|length| length.unwrap() > 0);
+            assert!(more, "{text} isn't in:\n{}", self.logged);
+            if self.logged[from..].contains(text) {
+                return;
+            }
+        }
+    }
+
+    /// The program calls nobody.
+    async fn is_quiet(&self) {
+        let calls = async {
+            tokio::select! { _ = self.radio.accept() => {}, _ = self.house.accept() => {} }
+        };
+        let calls = timeout(Duration::from_millis(400), calls).await;
+        assert!(calls.is_err(), "it calls somebody");
+    }
+
     /// Ends the program, and gives back what it wrote.
     async fn end(mut self) -> String {
+        assert!(self.program.try_wait().unwrap().is_none(), "it runs");
         self.program.start_kill().unwrap();
-        let out = self.program.wait_with_output().await.unwrap();
+        self.log.read_to_string(&mut self.logged).await.unwrap();
+        self.program.wait().await.unwrap();
         fs::remove_dir_all(&self.folder).unwrap();
-        String::from_utf8(out.stderr).unwrap()
+        self.logged
     }
 }
 
@@ -364,10 +465,125 @@ async fn nothing_waits_for_a_radio_program_that_hangs() {
             .any(|word| matches!(word, FromLights::Light { state: None, .. }))
     );
     // It wakes up, and reads what there is.
-    let mut left = Vec::new();
-    radio.stream.read_to_end(&mut left).await.unwrap();
-    assert!(!left.is_empty() && left.len() % 10 == 0);
-    assert!(left.chunks(10).all(|ping| ping[0] == 0x89), "only pings");
+    assert!(radio.hears_the_end().await > 0);
+    bench.end().await;
+}
+
+#[tokio::test]
+async fn stops_and_starts_as_the_settings_say() {
+    let mut bench = Bench::new().await;
+    let right = bench.right.clone();
+    let (mut radio, mut house) = tokio::join!(Radio::start(&bench.radio), bench.house());
+    house.hears().await;
+    house.hears().await;
+    radio.is_asked(0).await;
+    assert_eq!(about(house.hears().await, "hall"), hall(Some(State::Off)));
+    // A question is open, and an order waits for its answer.
+    assert_eq!(radio.hears().await["command"], "node.poll_value");
+    let order = FromHouse::Set {
+        id: 1,
+        light: "hall".into(),
+        to: State::Level(Level::near(99)),
+        leave_by: house.clock().await + 4000,
+    };
+    house.says(&order).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    bench.say(&format!("stopped = true\n{right}"));
+    tokio::join!(radio.hears_the_end(), house.hears_the_end());
+    bench.logs("the settings say `stopped = true`").await;
+    bench.look();
+    bench.is_quiet().await;
+
+    // On again, with one light less. Nothing is left of the order, and nothing is known.
+    bench.say(&right.replace(LOCK, ""));
+    let (mut radio, mut house) = tokio::join!(Radio::start(&bench.radio), bench.house());
+    assert_eq!(about(house.hears().await, "hall"), hall(None));
+    for _ in 0..2 {
+        radio.is_asked(0).await;
+        assert_eq!(about(house.hears().await, "hall"), hall(Some(State::Off)));
+    }
+    let more = timeout(Duration::from_millis(500), radio.hears()).await;
+    assert!(more.is_err(), "{more:?}");
+
+    // One more light is enough for a new start.
+    bench.say(&right);
+    tokio::join!(radio.hears_the_end(), house.hears_the_end());
+    let (radio, house) = tokio::join!(Radio::start(&bench.radio), bench.house());
+
+    // Whoever writes this wants it off.
+    bench.say(&format!("stoped = true\n{right}"));
+    tokio::join!(radio.hears_the_end(), house.hears_the_end());
+    bench.logs("unknown field `stoped`").await;
+    bench.say("");
+    bench.logs("missing field").await;
+    fs::remove_file(bench.folder.join("settings.toml")).unwrap();
+    bench.look();
+    bench.logs("No such file").await;
+    bench.look();
+    bench.is_quiet().await;
+    bench.say(&right);
+    tokio::join!(Radio::start(&bench.radio), bench.house());
+    let log = bench.end().await;
+    assert_eq!(log.matches("no connection: ").count(), 4, "{log}");
+}
+
+#[tokio::test]
+async fn starts_with_the_keys_that_are_there_now() {
+    let others = folder();
+    keys::make(&others).unwrap();
+    let new = others.join("zwave-lights.pem");
+    let missing = |folder: &Path| fs::remove_file(folder.join("zwave-lights.pem")).unwrap();
+    let mut bench = Bench::with(HALL, missing).await;
+    bench.keys = keys::answer(&others.join("house.pem")).unwrap();
+    let file = bench.folder.join("zwave-lights.pem");
+    bench.logs("keys: ").await;
+    bench.look();
+    bench.is_quiet().await;
+    fs::copy(&new, &file).unwrap();
+    bench.look();
+    let (radio, house) = tokio::join!(Radio::start(&bench.radio), bench.house());
+    // The same again isn't another one.
+    fs::copy(&new, &file).unwrap();
+    bench.look();
+    bench.is_quiet().await;
+
+    fs::remove_dir_all(&others).unwrap();
+    fs::create_dir(&others).unwrap();
+    keys::make(&others).unwrap();
+    bench.keys = keys::answer(&others.join("house.pem")).unwrap();
+    fs::copy(&new, &file).unwrap();
+    bench.look();
+    house.hears_the_end().await;
+    drop(radio);
+    let (_radio, house) = tokio::join!(Radio::start(&bench.radio), bench.house());
+    fs::set_permissions(&file, Permissions::from_mode(0o640)).unwrap();
+    bench.look();
+    house.hears_the_end().await;
+    bench.logs("chmod 600").await;
+    let log = bench.end().await;
+    assert_eq!(log.matches("no connection: ").count(), 2, "{log}");
+    fs::remove_dir_all(others).unwrap();
+}
+
+/// Each start has to ask how all the lights are. That counts on, or a file that changes all the time would keep the
+/// radio busy.
+#[tokio::test]
+async fn the_limit_doesnt_start_over() {
+    let light = |node| {
+        HALL.replace("hall", &format!("lamp-{node}"))
+            .replace("= 12", &format!("= {node}"))
+    };
+    let bench = Bench::with(&(12..=75).map(light).collect::<String>(), |_| {}).await;
+    let (since, mut asked) = (Instant::now(), 0);
+    for start in 1..=3 {
+        let mut radio = Radio::start_with(&bench.radio, 12..=75).await;
+        while asked < 14 * start {
+            radio.is_asked(0).await;
+            asked += 1;
+            assert!(asked <= 31 + since.elapsed().as_millis() / 500, "{asked}");
+        }
+        bench.say(&format!("# {start}\n{}", bench.right));
+    }
     bench.end().await;
 }
 
@@ -469,13 +685,10 @@ fn settings_that_are_wrong_dont_start() {
         let file = folder.join("settings.toml");
         fs::write(&file, text).unwrap();
         let mut program = std::process::Command::new(PROGRAM);
-        program
-            .arg("check")
-            .arg(file)
-            .output()
-            .unwrap()
-            .status
-            .success()
+        let ended = program.arg("check").arg(file).output().unwrap();
+        // Somebody may have put the key itself in here.
+        assert!(!String::from_utf8_lossy(&ended.stderr).contains("pasted"));
+        ended.status.success()
     };
     assert!(check(right.into()));
     let example = include_str!("../../../examples/zwave-lights.toml");
@@ -493,6 +706,9 @@ fn settings_that_are_wrong_dont_start() {
         ("[1, 2, 3]", "[1, 2]"),
         ("hall", "Hall way"),
         ("[[light]]", "raw = true\n[[light]]"),
+        ("zwave-lights.pem", "pasted"),
+        ("[[light]]", "pasted\n[[light]]"),
+        ("node = 12", "node = \"pasted\""),
     ] {
         assert!(!check(right.replace(from, to)), "{to}");
     }

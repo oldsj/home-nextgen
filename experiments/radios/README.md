@@ -71,6 +71,7 @@ Our own service and [`zwave-lights`](../../docs/design.md#lights-and-plugs-on-z-
 - **A tap at the wall** shows up in our service. The run says after how many milliseconds. That also goes for a lamp that says where it goes before it is on its way.
 - **Somebody else on the same server:** their order shows up here, and ours gives none against it.
 - **200 orders in two seconds:** only a few go out, and the last one counts.
+- **`stopped = true` in the settings of `zwave-lights` while it runs:** everything is unknown, and orders are refused. Without that line all is known again. Nobody restarts it for that, no order from before comes late, and the lock gets nothing.
 - **`zwave-lights`, Z-Wave JS UI and our service each stop, crash and freeze,** and somebody pulls the stick out: everything is unknown, orders are refused, and afterwards all is known again. No light gets an order from before.
 
 ## Zigbee2MQTT

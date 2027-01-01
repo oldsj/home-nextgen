@@ -1,7 +1,8 @@
 //! Runs right beside Z-Wave JS UI, and lets our service use the lights and plugs that its own settings
 //! name. It has no words for anything else there, whoever asks: see `guard.rs`.
 //!
-//! - `zwave-lights run SETTINGS` runs it.
+//! - `zwave-lights run SETTINGS` runs it. Nothing in its files ends it: when they say something else, it starts anew
+//!   with that, and when they are wrong or say `stopped = true`, it has no connection until they are others.
 //! - `zwave-lights check SETTINGS` says whether it would start with these, and tries no address.
 //! - `zwave-lights new-keys FOLDER` makes the keys for it and for our service, once.
 
@@ -16,19 +17,23 @@ mod socket;
 use std::cell::RefCell;
 use std::error::Error;
 use std::fmt;
+use std::fs;
 use std::io::Write as _;
 use std::path::Path;
 use std::process::ExitCode;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use tokio::signal::unix::{SignalKind, signal};
+use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::sync::Notify;
-use tokio_rustls::rustls::ClientConfig;
+use tokio::time::timeout;
 use zwave_lights::keys;
 
-use guard::Settings;
+use guard::{Gate, Settings};
 use lights::Lights;
 use line::Problem;
+
+/// How often to look whether its files say something else.
+const LOOK_EVERY: Duration = Duration::from_secs(10);
 
 /// What the two halves of this program share. Both run in turn in one task, and neither keeps the lights
 /// while it waits.
@@ -50,7 +55,7 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["run", file] => run(file),
-        ["check", file] => read(file).map(|_| println!("The settings and the keys are right.")),
+        ["check", file] => check(file).map_err(Into::into),
         ["new-keys", folder] => new_keys(folder),
         _ => Err("usage: zwave-lights run SETTINGS | zwave-lights check SETTINGS | zwave-lights new-keys FOLDER".into()),
     };
@@ -63,11 +68,19 @@ fn main() -> ExitCode {
     }
 }
 
-fn read(file: &str) -> Result<(Settings, ClientConfig), Box<dyn Error>> {
-    let settings = Settings::read(Path::new(file)).map_err(|why| format!("{file}: {why}"))?;
-    let config = keys::call(&settings.keys)
-        .map_err(|why| format!("keys: {}: {why}", settings.keys.display()))?;
-    Ok((settings, config))
+fn read(file: &str) -> Result<Settings, String> {
+    Settings::read(Path::new(file)).map_err(|why| format!("{file}: {why}"))
+}
+
+/// Does something with the file that holds our keys.
+fn keys<T>(of: &Settings, how: fn(&Path) -> Result<T, String>) -> Result<T, String> {
+    how(&of.keys).map_err(|why| format!("keys: {why}"))
+}
+
+fn check(file: &str) -> Result<(), String> {
+    keys(&read(file)?, keys::call)?;
+    println!("The settings and the keys are right.");
+    Ok(())
 }
 
 fn new_keys(folder: &str) -> Result<(), Box<dyn Error>> {
@@ -79,23 +92,75 @@ fn new_keys(folder: &str) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-/// Runs until somebody stops it. Then our service hears at once that nobody is there any more.
+/// The settings to run with, and two numbers that are others when one of the files says something else. An error is
+/// a reason to have no connection.
+fn look(file: &str) -> Result<(Settings, [u64; 2]), String> {
+    // The numbers first, and then what is in there. If that changes in between, the next look sees it.
+    let text = keys::number(&fs::read(file).unwrap_or_default());
+    let settings = read(file)?;
+    if settings.stopped {
+        return Err("the settings say `stopped = true`".into());
+    }
+    let seen = [text, keys(&settings, keys::seen)?];
+    Ok((settings, seen))
+}
+
+/// Runs until somebody ends it. Then our service hears at once that nobody is there any more.
 #[tokio::main(flavor = "current_thread")]
 async fn run(file: &str) -> Result<(), Box<dyn Error>> {
     // First of all: the first process of a container never hears a signal that it didn't ask for.
     let mut terminate = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
-    let (settings, config) = read(file)?;
+    let hangup = signal(SignalKind::hangup())?;
+    tokio::select! {
+        _ = terminate.recv() => {}
+        _ = interrupt.recv() => {}
+        () = stay(file, hangup) => {}
+    }
+    Ok(())
+}
+
+/// Starts anew whenever the files say something else. It never returns, whatever is wrong with them.
+async fn stay(file: &str, mut hangup: Signal) {
+    let (mut gate, mut last) = (Gate::default(), Ok(()));
+    loop {
+        let ended = start(file, &mut gate, &mut hangup).await;
+        gate.close();
+        if let Err(why) = &ended {
+            if ended != last {
+                log(format_args!("no connection: {why}"));
+            }
+            pause(&mut hangup).await;
+        }
+        last = ended;
+    }
+}
+
+/// Runs with what the files say now, until they say something else. Nothing stays of it but how much the radio had
+/// to do.
+async fn start(file: &str, gate: &mut Gate, hangup: &mut Signal) -> Result<(), String> {
+    let (settings, seen) = look(file)?;
+    let config = keys(&settings, keys::call)?;
+    log(format_args!("starts with {} lights", settings.lights.len()));
     let shared = Shared {
         lights: RefCell::new(Lights::new(settings.lights, Instant::now())),
         for_house: Notify::new(),
         for_radio: Notify::new(),
     };
+    let same = async {
+        while look(file).is_ok_and(|(_, now)| now == seen) {
+            pause(hangup).await;
+        }
+    };
     tokio::select! {
-        _ = terminate.recv() => {}
-        _ = interrupt.recv() => {}
-        () = radio::run(&shared, settings.gate) => {}
+        () = same => {}
+        () = radio::run(&shared, gate, &settings.radio) => {}
         () = house::run(&shared, &settings.house, config) => {}
     }
     Ok(())
+}
+
+/// Waits for the next look at the files. Who can't wait sends a SIGHUP.
+async fn pause(hangup: &mut Signal) {
+    let _ = timeout(LOOK_EVERY, hangup.recv()).await;
 }
