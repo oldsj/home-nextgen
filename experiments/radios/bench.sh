@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
-# Real programs, made-up devices: Mosquitto and Z-Wave JS UI in Docker, on a network that leads nowhere.
+# Real programs, made-up devices: Mosquitto, Z-Wave JS UI and Zigbee2MQTT in Docker, on a network that leads
+# nowhere.
 #
 #   bench.sh check               proves what the README says, removes everything, and ends with YES or NO
+#   bench.sh house               our own service against Zigbee2MQTT, about six minutes, YES or NO
 #   bench.sh serve [PORT]        starts it and leaves it running, with the broker on 127.0.0.1:18883
 #   bench.sh watch               everything that goes over the broker, as it comes
-#   bench.sh tell ['{"node": 2, "wall": 40}']       plays the world (see stick.cjs), says how the devices are
+#   bench.sh tell ['{"node": 2, "wall": 40}']       plays the world (see README.md), says how the devices are
 #   bench.sh send USER TOPIC MESSAGE [retain]       says something as `house`, `other` or `gateway`
 #   bench.sh down                removes all of it
 set -euo pipefail
@@ -12,7 +14,9 @@ set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 broker=eclipse-mosquitto@sha256:6a332cc7a8dbe011cbc076180cbb76b37c6f0f55809682ea08e7980ef0112ad9 # 2.0.23, 2026-11-17
 zwave=zwavejs/zwave-js-ui@sha256:3cb6d586b87213e376a91705ad0ad1bbf22e30189e2e26c63e3aadfce79b2f5e # 11.28.1, 2026-12-19
+zigbee=koenkk/zigbee2mqtt@sha256:c8148d9f81561af71078b4d74515911748366c32ca6e8a722923b6d2e53ec76a # 2.14.4, 2026-12-01
 name=radio-bench
+broker_ip=192.0.2.20 # it stays the same when the broker starts again
 app=/usr/src/app # Z-Wave JS UI's folder in its image. The checks and the pretend stick use what it brings.
 secret=$here/../../target/radio-bench/house-password
 
@@ -26,6 +30,7 @@ down() {
   docker ps -aq --filter "label=$name=$here" | xargs docker rm -f >/dev/null 2>&1 || true
   docker network rm "$name" "$name-port" >/dev/null 2>&1 || true
   docker volume rm "$name" >/dev/null 2>&1 || true
+  docker image rm "$name-house" >/dev/null 2>&1 || true
   rm -f "$secret"
   rmdir "$(dirname "$secret")" 2>/dev/null || true
 }
@@ -42,6 +47,8 @@ for user in gateway zigbee house other watcher; do
 done
 sed -e "s/PASSWORD/$(cat passwords/gateway)/" -e "s/KEY_1/$(random)/" -e "s/KEY_2/$(random)/" \
   -e "s/KEY_3/$(random)/" -e "s/KEY_4/$(random)/" settings.json >store/settings.json
+sed -i -e "s/PASSWORD/$(cat passwords/zigbee)/" \
+  -e "s/NETWORK_KEY/$(head -c 16 /dev/urandom | od -An -v -tu1 | xargs | tr " " ,)/" zigbee/configuration.yaml
 chown mosquitto hashed access.now; chmod 600 access.now'
 
 up() {
@@ -50,21 +57,24 @@ up() {
     exit 1
   fi
   down
-  docker network create --internal "$name" >/dev/null
+  docker network create --internal --subnet 192.0.2.0/24 "$name" >/dev/null
   docker volume create "$name" >/dev/null
-  tar c --no-xattrs -C "$here" . | docker run --rm -i --network none --volume "$name:/bench" "$broker" sh -euc "$fill"
+  # Without the first word, a Mac adds files of its own, and Zigbee2MQTT takes one for a converter.
+  COPYFILE_DISABLE=1 tar c --no-xattrs -C "$here" . | docker run --rm -i --network none --volume "$name:/bench" "$broker" sh -euc "$fill"
   if [ -z "${1:-}" ]; then
-    broker_in "$name" --network-alias broker
+    broker_in "$name" --network-alias broker --ip "$broker_ip"
   else
     # Docker publishes no port of an --internal network. So the broker, and nothing else, is also in a
     # second one, where its port is on this computer only. That one has no way out either: without
     # masquerade, no answer from outside finds its way back.
     docker network create --opt com.docker.network.bridge.enable_ip_masquerade=false "$name-port" >/dev/null
     broker_in "$name-port" --publish "127.0.0.1:$1:1883"
-    docker network connect --alias broker "$name" "$name-broker"
+    docker network connect --alias broker --ip "$broker_ip" "$name" "$name-broker"
   fi
   node_in -d --name "$name-stick" --network-alias stick "$zwave" node node_modules/zwave-js/bin/mock-server.cjs -c "$app/bench/stick.cjs" >/dev/null
   run -d --name "$name-gateway" --cpus 2 --memory 1g --env STORE_DIR=/bench/store "$zwave" >/dev/null
+  node_in -d --name "$name-zigbee-stick" --network-alias zigbee-stick "$zwave" node bench/zigbee-stick.cjs >/dev/null
+  run -d --name "$name-zigbee" --cpus 1 --memory 512m --env ZIGBEE2MQTT_DATA=/bench/zigbee "$zigbee" >/dev/null
 }
 
 case ${1:-} in
@@ -79,6 +89,21 @@ case ${1:-} in
     docker kill --signal HUP "$name-broker" >/dev/null
     tool open || good=no
     if [ "$good" = no ]; then echo "NO: see the lines with WRONG."; exit 1; fi
+    echo "YES: all of it is as the README says."
+    ;;
+  house)
+    trap down EXIT
+    up
+    docker build -q -t "$name-house" "$here/../.." >/dev/null
+    docker create --label "$name=$here" --name "$name-house" "$name-house" >/dev/null
+    docker cp -q "$name-house:/house" - | docker run --rm -i --network none --volume "$name:/bench" "$broker" tar x -C /bench
+    # What it asks for goes to Docker, the rest to the screen.
+    node_in --rm "$zwave" node bench/house.mjs | while IFS= read -r line; do
+      case $line in
+        "please "*) read -r _ verb which <<<"$line" && docker "$verb" "$name-$which" >/dev/null ;;
+        *) printf '%s\n' "$line" ;;
+      esac
+    done || { echo "NO: see the lines with WRONG."; exit 1; }
     echo "YES: all of it is as the README says."
     ;;
   serve)
