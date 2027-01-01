@@ -17,13 +17,18 @@ topic write zwave/driver/status
 topic write zwave/_CLIENTS/ZWAVE_GATEWAY-cottage/status
 topic write zwave/_CLIENTS/ZWAVE_GATEWAY-cottage/version
 
-# Zigbee2MQTT. The same, so nobody can let new devices in over the broker.
+# Zigbee2MQTT. The same, so nobody can let new devices in over the broker. It asks for everything too.
 user zigbee
 topic read zigbee2mqtt/urchin-lamp/set
 topic read zigbee2mqtt/urchin-lamp/get
+topic read zigbee2mqtt/otter-kettle/set
+topic read zigbee2mqtt/otter-kettle/get
 topic write zigbee2mqtt/urchin-lamp
-topic write zigbee2mqtt/urchin-lamp/availability
+topic write zigbee2mqtt/otter-kettle
+topic write zigbee2mqtt/mussel-sink
 topic write zigbee2mqtt/bridge/state
+# Home Assistant says here that it started. Then Zigbee2MQTT sends all that it remembers once more.
+topic read homeassistant/status
 
 # Our own service.
 user house
@@ -37,10 +42,13 @@ topic write zwave/jellyfish-lamp/level/set
 topic write zwave/lantern-fish/level/set
 topic write zwave/whale-kettle/on/set
 topic read zigbee2mqtt/urchin-lamp
-topic read zigbee2mqtt/urchin-lamp/availability
+topic read zigbee2mqtt/otter-kettle
+topic read zigbee2mqtt/mussel-sink
 topic read zigbee2mqtt/bridge/state
 topic write zigbee2mqtt/urchin-lamp/set
 topic write zigbee2mqtt/urchin-lamp/get
+topic write zigbee2mqtt/otter-kettle/set
+topic write zigbee2mqtt/otter-kettle/get
 
 # Only for the checks: somebody else who may do everything on this broker, and one who sees it all.
 user other

@@ -1,37 +1,10 @@
 // Runs inside the bench, started by bench.sh. `closed` proves what the access list keeps out, `open`
 // that the same things do happen without it. The rest is for looking around.
-import { readFileSync } from 'node:fs'
-import mqtt from 'mqtt'
+import { existsSync } from 'node:fs'
+import { connect, failures, last, listen, say, send, sleep, stick, until, zigbeeStick } from './tools.mjs'
 
 const GATEWAY = 'zwave/_CLIENTS/ZWAVE_GATEWAY-cottage'
 const json = JSON.stringify
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
-
-const connect = async (username, more = {}) => {
-	const password = readFileSync(`/bench/passwords/${username}`, 'utf8')
-	const client = await mqtt.connectAsync('mqtt://broker', { username, password, ...more })
-	client.on('error', () => {})
-	return client
-}
-const send = (client, [topic, message]) =>
-	client.publishAsync(topic, message, { qos: 1 }).then(
-		() => true,
-		() => false,
-	)
-/** How the pretend devices really are, after playing something, if anything is given. */
-const stick = async (wish) =>
-	(await fetch('http://stick:5556', wish ? { method: 'POST', body: json(wish) } : {})).json()
-
-/** Keeps everything that this user gets when it asks for everything. */
-const listen = async (username, topics = ['#']) => {
-	const heard = []
-	const client = await connect(username)
-	client.on('message', (topic, payload, { retain }) => {
-		heard.push({ topic, message: payload.toString(), retain, at: Date.now() })
-	})
-	await client.subscribeAsync(topics, { qos: 1 })
-	return heard
-}
 
 const BOLT = { nodeId: 5, commandClass: 98, endpoint: 0, property: 'targetMode' }
 const UNLOCKED = 0
@@ -67,25 +40,17 @@ const NOTHING = [
 	['zwave/5/98/0/targetMode/set', '0'],
 	['zwave/nodeID_5/door_lock/endpoint_0/targetMode/set', '0'],
 ]
-// What would let devices in, or reach a device that nobody chose.
+// What would let devices in, run anything, or reach a device that nobody chose.
+const EXTENSION = '/bench/zigbee/external_extensions/x.js'
 const ZIGBEE = [
 	['zigbee2mqtt/bridge/request/permit_join', json({ time: 254 })],
-	['zigbee2mqtt/bridge/request/extension/save', json({ name: 'x.js', code: '' })],
-	['zigbee2mqtt/oyster-latch/set', json({ state: 'UNLOCK' })],
+	[
+		'zigbee2mqtt/bridge/request/extension/save',
+		json({ name: 'x.js', code: 'module.exports = class { async start() {} async stop() {} }' }),
+	],
+	['zigbee2mqtt/limpet-plug/set', json({ state: 'ON' })],
 ]
 
-let failed = 0
-const say = (good, text) => {
-	if (!good) failed += 1
-	console.log(`${good ? '  ok    ' : '  WRONG '} ${text}`)
-}
-const until = async (seconds, test) => {
-	for (const end = Date.now() + seconds * 1000; Date.now() < end; await sleep(100)) {
-		if (await test()) return true
-	}
-	return false
-}
-const last = (heard, topic) => JSON.parse(heard.findLast((m) => m.topic === topic)?.message || '{}')
 const orders = async () => (await stick()).lock_orders.length
 
 /** Dies without a goodbye, so the broker sends the last will. */
@@ -103,7 +68,6 @@ const ready = async (all) => {
 async function closed() {
 	const all = await listen('watcher')
 	const house = await listen('house', ['#', 'zwave/#', 'zigbee2mqtt/#'])
-	const zigbee = await listen('zigbee', ['zigbee2mqtt/#'])
 	await ready(all)
 	const start = await orders()
 
@@ -152,16 +116,16 @@ async function closed() {
 	const fromPrograms = (m) => !m.topic.endsWith('/set') && !m.topic.includes('/bridge/request/')
 	const leaks = all.filter((m) => fromPrograms(m) && (/barnacle|sardine|\/api\/|cast/.test(m.topic) || m.message.includes('731942')))
 	say(leaks.length === 0, `nothing about the lock or the other light came out${leaks.map((m) => ` ${m.topic}`).join('')}`)
-	const may = /^zwave\/((jellyfish-lamp|lantern-fish|whale-kettle|kelp-sink)\/[^/]+|driver\/status|_CLIENTS\/ZWAVE_GATEWAY-cottage\/status)$/
+	const may = /^zwave\/((jellyfish-lamp|lantern-fish|whale-kettle|kelp-sink)\/[^/]+|driver\/status|_CLIENTS\/ZWAVE_GATEWAY-cottage\/status)$|^zigbee2mqtt\/(urchin-lamp|otter-kettle|mussel-sink|bridge\/state)$/
 	const strange = house.filter((m) => !may.test(m.topic))
 	say(house.length > 0 && strange.length === 0, `\`house\` asked for everything and got only its own${strange.map((m) => ` ${m.topic}`).join('')}`)
 
 	await send(by.house, ['zigbee2mqtt/urchin-lamp/set', json({ state: 'ON' })])
-	await sleep(300)
-	say(
-		zigbee.length === 1 && zigbee[0].topic === 'zigbee2mqtt/urchin-lamp/set',
-		'Zigbee2MQTT\'s account hears the order for its chosen light, and nothing that lets devices in',
-	)
+	const lit = await until(8, async () => last(house, 'zigbee2mqtt/urchin-lamp').state === 'ON' && (await zigbeeStick())['urchin-lamp'].on)
+	say(lit, 'on Zigbee, the chosen light obeys `house`, and it hears it')
+	const zigbee = await zigbeeStick()
+	say(zigbee['limpet-plug'].orders.length === 0, 'the plug there that nobody chose got no order')
+	say(zigbee.permit_join === 0 && !existsSync(EXTENSION), 'Zigbee2MQTT let no device in, and took no JavaScript')
 	if (after.lock_orders.includes('(all codes deleted)')) {
 		console.log('  note   at its first start with an empty store, Z-Wave JS UI deleted all codes on the lock')
 	}
@@ -169,7 +133,6 @@ async function closed() {
 
 async function open() {
 	const all = await listen('watcher')
-	const zigbee = await listen('zigbee', ['zigbee2mqtt/#'])
 	const other = await connect('other')
 	for (const way of UNLOCK) {
 		await stick({ node: 5, wall: true })
@@ -184,7 +147,9 @@ async function open() {
 	say(await until(4, async () => (await orders()) > before), 'puts a new code on it')
 	say(await until(4, () => all.some((m) => m.topic.endsWith('/api/getNodes') && m.message.includes('731942'))), 'reads out its codes')
 	say(await until(6, async () => (await stick()).sardine > 0), 'turns on the light that nobody chose')
-	say(zigbee.length === ZIGBEE.length, 'Zigbee2MQTT\'s account hears all requests to let devices in')
+	say(await until(6, async () => (await zigbeeStick()).permit_join > 0), 'lets new devices in on Zigbee')
+	say(await until(6, () => existsSync(EXTENSION)), 'gives Zigbee2MQTT any JavaScript to run')
+	say(await until(6, async () => (await zigbeeStick())['limpet-plug'].on), 'turns on the plug there that nobody chose')
 
 	await send(other, [`${GATEWAY}/api/setNodeName/set`, json({ args: [2, 'moon-lamp'] })])
 	await sleep(500)
@@ -196,7 +161,7 @@ async function open() {
 const [what, ...rest] = process.argv.slice(2)
 if (what === 'closed' || what === 'open') {
 	await (what === 'closed' ? closed() : open()).catch((error) => say(false, error.message))
-	process.exit(failed ? 1 : 0)
+	process.exit(failures() ? 1 : 0)
 } else if (what === 'ready') {
 	await ready(await listen('house', ['zwave/#']))
 	process.exit()
@@ -207,7 +172,9 @@ if (what === 'closed' || what === 'open') {
 	)
 	await client.subscribeAsync('#', { qos: 1 })
 } else if (what === 'tell') {
-	console.log(await stick(rest[0] && JSON.parse(rest[0])))
+	const wish = rest[0] && JSON.parse(rest[0])
+	if (!wish?.device) console.log('Z-Wave', await stick(wish))
+	if (!wish?.node) console.log('Zigbee', json(await zigbeeStick(wish), null, 1))
 	process.exit()
 } else if (what === 'send') {
 	const [user, topic, message, retain] = rest
