@@ -1,8 +1,16 @@
-# Makes the image and the chart public, for a cluster. Only when somebody starts it by hand, only from main,
-# and only after the checks of that commit passed.
+# Makes one image public, for a cluster, and with the service also the chart. Only when somebody starts it by
+# hand, only from main, and only after the checks of that commit passed.
 name: Publish
 
-on: workflow_dispatch
+on:
+  workflow_dispatch:
+    inputs:
+      program:
+        description: Which program
+        type: choice
+        # As the stages in the Dockerfile are called.
+        options: [house, zwave-lights]
+        default: house
 
 permissions:
   contents: read
@@ -12,7 +20,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  IMAGE: ghcr.io/oldsj/home-nextgen
+  IMAGE: ghcr.io/oldsj/home-nextgen${{ inputs.program == 'zwave-lights' && '-zwave-lights' || '' }}
   CHARTS: oci://ghcr.io/oldsj/charts
 
 jobs:
@@ -55,6 +63,7 @@ jobs:
       - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
+          target: ${{ inputs.program }}
           push: true
           tags: ${{ env.IMAGE }}:${{ github.sha }}-${{ matrix.arch }}
           labels: |
@@ -96,6 +105,7 @@ jobs:
           push-to-registry: true
       # A version that is out never changes. Whoever changes the chart also raises its version.
       - name: The chart, if this version isn't out yet
+        if: inputs.program == 'house'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
