@@ -46,6 +46,20 @@ jobs:
           docker stop house
           test "$(docker inspect -f '{{.State.ExitCode}}' house)" = 0
 
+      # The program beside Z-Wave JS UI, with new keys and the example. Nobody is there for it, and it goes on.
+      - run: docker build -t zwave-lights --target zwave-lights .
+      - run: |
+          mkdir -m 777 keys
+          docker run --rm --network none -v "$PWD/keys:/keys" zwave-lights new-keys /keys
+          sed 's#"data/#"/keys/#' examples/zwave-lights.toml >lights.toml
+          docker run -d --name zwave-lights --network none --read-only --cap-drop ALL \
+            --security-opt no-new-privileges --memory 32m -v "$PWD/keys:/keys:ro" -v "$PWD/lights.toml:/lights.toml:ro" \
+            zwave-lights run /lights.toml
+          sleep 2
+          docker exec zwave-lights /zwave-lights check /lights.toml || { docker logs zwave-lights; exit 1; }
+          docker stop zwave-lights
+          test "$(docker inspect -f '{{.State.ExitCode}}' zwave-lights)" = 0
+
   chart:
     runs-on: ubuntu-26.04
     timeout-minutes: 5
