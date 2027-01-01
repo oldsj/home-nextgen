@@ -21,6 +21,18 @@
     },
     "podAnnotations": { "type": "object", "additionalProperties": { "type": "string" } },
     "stopped": { "type": "boolean" },
+    "zwaveLights": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "namespace": { "type": "string" },
+        "podLabels": { "type": "object", "additionalProperties": { "type": "string" } },
+        "port": { "type": "integer", "minimum": 1024, "maximum": 65535 }
+      },
+      "if": { "properties": { "namespace": { "const": "" } } },
+      "then": { "properties": { "podLabels": { "maxProperties": 0 } } },
+      "else": { "required": ["podLabels"], "properties": { "podLabels": { "minProperties": 1 } } }
+    },
     "networkPolicy": {
       "type": "object",
       "additionalProperties": false,

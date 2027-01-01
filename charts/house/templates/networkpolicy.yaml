@@ -11,8 +11,25 @@ spec:
     matchLabels:
       {{- include "house.selector" $ | nindent 6 }}
   policyTypes: [Ingress, Egress]
+  {{- with $.Values.zwaveLights }}
+  {{- if .namespace }}
+  # One pod gets in, on one port. Both selectors are in one entry, so both have to be right.
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .namespace }}
+          podSelector:
+            matchLabels:
+              {{- toYaml .podLabels | nindent 14 }}
+      ports:
+        - port: {{ .port }}
+          protocol: TCP
+  {{- else }}
   # Nothing gets in. The probes start inside the pod.
   ingress: []
+  {{- end }}
+  {{- end }}
   {{- if or .devices .dns .https .more }}
   egress:
     {{- range .devices }}
