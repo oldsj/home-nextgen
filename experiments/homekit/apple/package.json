@@ -3,6 +3,6 @@
   "private": true,
   "type": "module",
   "dependencies": {
-    "@homebridge/hap-nodejs": "2.3.1"
+    "@homebridge/hap-nodejs": "2.4.0"
   }
 }
