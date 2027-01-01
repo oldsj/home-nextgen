@@ -7,6 +7,7 @@
 #   bench.sh serve [PORT]        starts it and leaves it running, with the broker on 127.0.0.1:18883
 #   bench.sh watch               everything that goes over the broker, as it comes
 #   bench.sh tell ['{"node": 2, "wall": 40}']       plays the world (see README.md), says how the devices are
+#   bench.sh please VERB WHO     what Docker can do to one of them, such as `pause gateway`
 #   bench.sh send USER TOPIC MESSAGE [retain]       says something as `house`, `other` or `gateway`
 #   bench.sh down                removes all of it
 set -euo pipefail
@@ -72,7 +73,7 @@ up() {
     docker network connect --alias broker --ip "$broker_ip" "$name" "$name-broker"
   fi
   node_in -d --name "$name-stick" --network-alias stick "$zwave" node node_modules/zwave-js/bin/mock-server.cjs -c "$app/bench/stick.cjs" >/dev/null
-  run -d --name "$name-gateway" --cpus 2 --memory 1g --env STORE_DIR=/bench/store "$zwave" >/dev/null
+  run -d --name "$name-gateway" --network-alias gateway --cpus 2 --memory 1g --env STORE_DIR=/bench/store "$zwave" >/dev/null
   node_in -d --name "$name-zigbee-stick" --network-alias zigbee-stick "$zwave" node bench/zigbee-stick.cjs >/dev/null
   run -d --name "$name-zigbee" --cpus 1 --memory 512m --env ZIGBEE2MQTT_DATA=/bench/zigbee "$zigbee" >/dev/null
 }
@@ -118,6 +119,7 @@ case ${1:-} in
     ;;
   watch) tool watch ;;
   tell | send) tool "$@" ;;
+  please) docker "$2" "$name-$3" >/dev/null ;;
   down) down ;;
   *) sed -n '2,/^set/p' "$0" | sed -e '$d' -e 's/^# \{0,1\}//'; exit 2 ;;
 esac

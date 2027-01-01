@@ -2,7 +2,7 @@
 
 Mosquitto 2.0.23, Z-Wave JS UI 11.28.1 and Zigbee2MQTT 2.14.4, the real programs, with made-up devices. They run in Docker on a network that leads nowhere.
 
-- **Z-Wave:** the devices hang on the pretend stick that Z-Wave JS brings for its own developers: two dimmers, a plug, a leak sensor, a light that nobody chose, and a lock with codes. The lock stands for what must never be reached, on whichever radio it is.
+- **Z-Wave:** the devices hang on the pretend stick that Z-Wave JS brings for its own developers: two dimmers, a plug, a leak sensor, a light that nobody chose, a switch and a dimmer that only the [WebSocket server](#the-pretend-z-wave-devices) knows, and a lock with codes. The lock stands for what must never be reached, on whichever radio it is.
 - **Zigbee:** the stick is ours, [zigbee-stick.cjs](zigbee-stick.cjs), with a light, a plug that measures power, a leak sensor on a battery, and a plug that nobody chose. [More about it](#the-pretend-zigbee-stick).
 
 ```
@@ -80,6 +80,47 @@ Our own service, built from what is in this repo, with made-up settings, against
 - `disableOptimisticValueUpdate` has to be on. Without it the gateway reports what it ordered as if the light had said so.
 - After a restart the gateway sends what it remembers as if it were new. Only the old `time` in it tells.
 
+## The pretend Z-Wave devices
+
+Z-Wave JS UI also runs the WebSocket server of Z-Wave JS here, as it does for Home Assistant: `ws://gateway:3000`, only for programs inside the bench. No port of it is published, also not by `serve`. MQTT isn't needed for that, and its access list doesn't count there.
+
+| Node | | |
+|---|---|---|
+| 2, 7 | old dimmers | They don't confirm an order, and say only how bright they are. Nobody chose 7. |
+| 3, 8 | a plug, and a switch on the wall | 8 is called "Coral Wall", with a space and capitals. |
+| 4 | a leak sensor | |
+| 5 | the lock | Encrypted, with codes. |
+| 6 | a newer dimmer | Encrypted, it confirms an order, and says where it is going and how long that takes. |
+| 9 | an old dimmer on the wall | It has no name. After an order it says a level from the middle of its way, and the last one. |
+
+Over MQTT, the gateway asks 2, 3, 6 and 7 how they are every 10 seconds, and that shows up on the WebSocket server too. Nobody asks 8 and 9.
+
+`bench.sh tell` plays the world for them. Each is for one `node`:
+
+| | |
+|---|---|
+| `"wall": 40`, or `true` | Somebody at the wall. It says so. Except on 6, what Z-Wave JS calls `targetValue` stays as it was. |
+| `"silently": 40`, or `true` | The same, and it doesn't say so. |
+| `"fade": 7000, "tells": ["middle"]` | How long a dimmer takes from off to full, and what it says by itself after an order: at the `start`, from the `middle` after a second, at the `end`, or nothing (`[]`). |
+| `"says": 37` | It says this level, whatever is true. On 6 also with a `target` and the seconds `left`. |
+| `"stuck": true` | It says yes to each order, as far as it can, and does nothing. |
+| `"deaf": true` | No power, or out of reach. |
+| `"wet": true` | Only for 4. |
+| `"code": "731942"`, `"keypad": 1` | Only for 5: a new code, and somebody uses it. |
+
+For the stick itself, `{"hangs": 3000}` lets it take nothing for three seconds, and `{"pulled": 3000}` pulls it out that long.
+
+Every `tell` shows how the devices really are, all orders that each light and plug was `told`, and the `lock_orders`. So a check counts those at the start and at the end, and looks whether the `code` is still there.
+
+`bench.sh please pause gateway` freezes Z-Wave JS UI. The verbs are Docker's: `stop`, `kill`, `start`, `pause` and `unpause`. The others are `broker`, `zigbee` and `zigbee-stick`. Leave out the `stick`, which doesn't outlive a freeze. When it starts again, its devices are new ones, and the lock has lost its codes.
+
+What that server said here, which a program that uses it has to know:
+
+- **The answer to an order isn't the device's.** `node.set_value` answers 254 as soon as the radio has delivered it, also when nothing happens after that. Only a device that confirms orders gets 255 (done) or 1 (on its way, with the seconds left).
+- **A pushed `currentValue` can be one that nobody has measured.** For a device that confirms, Z-Wave JS writes down the ordered level itself as soon as it says "done". With `disableOptimisticValueUpdate` off it does so for all others too. Nothing in the message shows it. What `node.poll_value` answers comes from the device. While a light fades, that is the level just then.
+- For a dead device the answer is an error after three seconds (`zwaveErrorCode` 204), and all other orders wait that long. That order isn't carried out later.
+- When Z-Wave JS UI freezes, nothing comes, and the connection stays open. Only a missing answer to a WebSocket ping shows it. What it got until then it carries out when it goes on, also when we closed the connection meanwhile.
+
 ## The pretend Zigbee stick
 
 It speaks the serial protocol of a stick with Texas Instruments' Z-Stack 3, over TCP (`serial: adapter: zstack`). So **all of Zigbee2MQTT runs as it is,** down to its driver for such sticks: starting, asking, orders and their repeats, reading the devices' messages, remembering, and MQTT.
@@ -88,7 +129,7 @@ What isn't real: the stick's own program, the radio, and the devices. They are i
 
 It knows only the few commands that Zigbee2MQTT sends once its network is there. With any other it ends, so nothing goes on with a made-up answer. After a new version of Zigbee2MQTT, that is the first place to look.
 
-`bench.sh tell` plays the world for it as well:
+`bench.sh tell` plays the world for it too:
 
 ```
 experiments/radios/bench.sh tell '{"device": "otter-kettle", "watts": 900}'
