@@ -44,6 +44,8 @@ pub(crate) enum What {
     NoHomeHub,
     /// The screen-time app hasn't heard from the house for too long.
     ScreenTime,
+    /// A fan, a light or a plug hasn't been known for so many hours. Keep it the last one.
+    Gone(u64),
 }
 
 impl What {
@@ -63,6 +65,7 @@ impl What {
             Self::ScreenTime => {
                 "Screen time may be wrong. The app doesn't hear from the house.".into()
             }
+            Self::Gone(hours) => format!("{device} hasn't answered for {}.", time(hours)),
         }
     }
 
@@ -75,8 +78,19 @@ impl What {
             | Self::StillOn
             | Self::NoAppleHome
             | Self::NoHomeHub
-            | Self::ScreenTime => "3",
+            | Self::ScreenTime
+            | Self::Gone(_) => "3",
         }
+    }
+}
+
+/// 24 is "a day".
+fn time(hours: u64) -> String {
+    match (hours / 24, hours % 24) {
+        (0, 1) => "an hour".into(),
+        (1, 0) => "a day".into(),
+        (days, 0) => format!("{days} days"),
+        _ => format!("{hours} hours"),
     }
 }
 
@@ -103,9 +117,15 @@ pub(crate) struct Unread {
 impl Unread {
     /// Never waits for whoever reads it.
     pub fn tell(&self, news: News) {
-        let News { what, device, over } = news;
+        self.tell_all([news]);
+    }
+
+    /// Whoever reads gets all of it at once.
+    pub fn tell_all(&self, news: impl IntoIterator<Item = News>) {
+        let news = news.into_iter();
+        let news = news.map(|News { what, device, over }| ((what, device), over));
         let mut newest = self.newest.lock().unwrap_or_else(PoisonError::into_inner);
-        newest.insert((what, device), over);
+        newest.extend(news);
         self.more.notify_one();
     }
 
@@ -192,6 +212,24 @@ impl Queue {
         let mut due: Vec<_> = due.map(|it| (it.what, Arc::clone(&it.device))).collect();
         due.sort_by_key(|(what, _)| *what);
         due
+    }
+
+    /// The texts to send now, each with the devices that it is about. All that are gone are in one.
+    fn texts(&self, now: Instant) -> Vec<(What, String, Vec<Arc<str>>)> {
+        let mut texts: Vec<(What, String, Vec<Arc<str>>)> = Vec::new();
+        for (what, device) in self.due(now) {
+            match (what, texts.last_mut()) {
+                (What::Gone(hours), Some((What::Gone(_), text, devices))) => {
+                    let first = devices.first().map_or_else(String::new, |it| title(it));
+                    let (others, time) = (devices.len(), time(hours));
+                    let word = if others == 1 { "other" } else { "others" };
+                    *text = format!("{first} and {others} {word} haven't answered for {time}.");
+                    devices.push(device);
+                }
+                _ => texts.push((what, what.text(&device), vec![device])),
+            }
+        }
+        texts
     }
 
     fn sent(&mut self, now: Instant, what: What, device: &Arc<str>) {
@@ -305,12 +343,14 @@ pub(crate) async fn run(phone: Phone, unread: Arc<Unread>, hub: Hub, pace: Pace)
                 }
             }
             () = until(send_at) => {
-                for (what, device) in queue.due(Instant::now()) {
-                    let result = phone.send(what.text(&device), what.priority()).await;
+                for (what, text, devices) in queue.texts(Instant::now()) {
+                    let result = phone.send(text, what.priority()).await;
                     phone_trouble.say("warnings: the phone", result);
                     let Err(problem) = result else {
-                        log(format_args!("warnings: {device}: sent"));
-                        queue.sent(Instant::now(), what, &device);
+                        for device in devices {
+                            log(format_args!("warnings: {device}: sent"));
+                            queue.sent(Instant::now(), what, &device);
+                        }
                         continue;
                     };
                     queue.failed(Instant::now());

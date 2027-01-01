@@ -270,8 +270,8 @@ lock = "barnacle-bolt"
 delay_minutes = 10
 
 # --- Warnings on a phone: water, a lock that needs a look, something that a rule couldn't
-# turn off, a leak sensor that went quiet, and Apple Home or its hub that can't reach the
-# house. Without this they only reach the log.
+# turn off, a leak sensor that went quiet, a fan, a light or a plug that is gone, and Apple
+# Home or its hub that can't reach the house. Without this they only reach the log.
 #
 # `send_to` takes texts and passes them on, such as a topic on an ntfy server. `key_file` holds the
 # key for it. `still_here_file` holds an address outside the house that hears from us every five
@@ -288,6 +288,8 @@ delay_minutes = 10
 # send_to = "http://127.0.0.1:7140/tide-cottage"
 # key_file = "data/warnings-key"
 # still_here_file = "data/still-here"
+# # A fan, a light or a plug that hasn't answered for so many hours, from 1 to 168. Without it, no text.
+# gone_after_hours = 24
 
 # --- Tell a screen-time app when a TV goes on or off. The app counts minutes while a TV is on. Without
 # this nobody is told. It is the one thing that leaves the house and says when somebody is there: see

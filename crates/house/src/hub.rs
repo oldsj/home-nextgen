@@ -34,8 +34,10 @@ use crate::warnings::{self, News, Phone, Unread, What as Warning};
 use crate::zwave_lights;
 use crate::{log, record};
 
+mod gone;
 mod unlock;
 
+use gone::Gone;
 use unlock::Pins;
 pub use unlock::{NewPass, PinError, RightPin, Ticket};
 
@@ -414,6 +416,8 @@ struct Slot {
     told: Device,
     /// Only for a leak sensor.
     listening: Option<Listening>,
+    /// Only for a fan, a light or a plug, and when the settings want it.
+    gone: Option<Gone>,
     /// Its driver is gone.
     over: bool,
 }
@@ -677,6 +681,7 @@ impl Hub {
                 jobs,
                 world,
                 dimmable: device.dimmable,
+                gone: Gone::new(kind, settings.gone_after_hours),
                 listening: match device.role {
                     Role::Ordinary {
                         kind: Kind::Leak,
@@ -846,6 +851,7 @@ impl Hub {
             core.timed(now, local);
             core.heats_again(now);
             core.on_too_long(now);
+            core.gone(now);
             core.pins.as_mut().and_then(|pins| pins.tick(now))
         });
         if let Some(due) = due {
@@ -1028,6 +1034,11 @@ impl Hub {
         for slot in devices {
             let device = slot.device(now);
             slot.warn(now, &device, warnings);
+            let is_unknown = device.state.is_unknown();
+            let over = (slot.gone.as_mut()).and_then(|gone| gone.look(now, is_unknown));
+            if let Some(what) = over {
+                warnings.tell(what, &slot.name, true);
+            }
             if device != slot.told {
                 slot.log_change(&device);
                 for (_, rule) in &mut *timed {
@@ -1101,6 +1112,9 @@ impl Core {
         for slot in &mut self.devices {
             if let Some(listening) = &mut slot.listening {
                 listening.heard = now;
+            }
+            if let Some(gone) = &mut slot.gone {
+                gone.forget();
             }
             match &mut slot.known {
                 What::Ordinary(latest) => latest.forget(now),
