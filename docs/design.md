@@ -2,7 +2,7 @@
 
 A small service that runs the parts of a home that must always work: lights, fans, plugs, a door lock, and the few rules they follow. People use it through Apple Home.
 
-**Today it runs a made-up house (`examples/tide-cottage.toml`) with pretend devices.** It listens on its own computer and announces nothing. There is one driver for real devices, for ceiling fans on a Bond, and so far it has only been tried with a pretend Bond. A second one, for lights, plugs and sensors on Zigbee and Z-Wave, has met the real radio programs, but only pretend devices.
+**Today it runs a made-up house (`examples/tide-cottage.toml`) with pretend devices.** It listens on its own computer and announces nothing. There is one driver for real devices, for ceiling fans on a Bond, and so far it has only been tried with a pretend Bond. A second one, for lights, plugs and sensors on Zigbee and Z-Wave, has met the real radio programs, but only pretend devices. So has a third, for [lights and plugs on Z-Wave without MQTT](#lights-and-plugs-on-z-wave-without-mqtt).
 
 ## What it must do
 
@@ -30,6 +30,7 @@ Cameras, thermostats, cars, solar panels and calendars should end at one of the 
 | `crates/rules` | Devices, the other rules, who may do what | Clocks, files, networks, HomeKit |
 | `crates/homekit` | Apple's protocol: pairing, encryption, accessories | This house, its rules |
 | `crates/tv` | [Whether an Apple TV or a Google TV is on](tv.md), for screen time | This house, and any way to control a TV |
+| `crates/zwave-lights` | The chosen lights and plugs on Z-Wave. [A program of its own](#lights-and-plugs-on-z-wave-without-mqtt), beside Z-Wave JS UI | Every other device, and who may do what |
 | `crates/house` | Everything else: state, time, drivers, the HTTP API, the settings file | How HomeKit's encryption works |
 
 All reports, orders and ticks go through one place, the hub in `crates/house`, one at a time. The HTTP API and Apple Home both use the hub as a named caller, so neither has a way around the permissions.
@@ -86,7 +87,7 @@ The settings refuse a name with a wildcard or a `/` in it, and every place where
 **What the two have to be told:**
 
 - Zigbee2MQTT: `last_seen` (`advanced: last_seen: ISO_8601`), [`optimistic: false`](https://www.zigbee2mqtt.io/guide/configuration/devices-groups.html) for each plug, and `filtered_cache: [water_leak]` for each leak sensor. The reasons are below.
-- Z-Wave JS UI: the gateway type "Configured manually", with a topic for each chosen value, and never one for a lock. The payload type "JSON Time-Value". Polling for each light and plug, every minute or two, because we can't ask them ourselves without opening the way to the lock. And `disableOptimisticValueUpdate`, because otherwise it reports what it ordered as if the device had said so. We can't see whether that is on.
+- Z-Wave JS UI: the gateway type "Configured manually", with a topic for each chosen value, and never one for a lock. The payload type "JSON Time-Value". Polling for each light and plug, every minute or two, because over MQTT we can't ask them ourselves without opening the way to the lock. And `disableOptimisticValueUpdate`, because otherwise it reports what it ordered as if the device had said so. We can't see whether that is on.
 
 Without a time in it, no message is believed, and the log says so. Both programs send what they remember in the same way as what they just heard: at their start, and when the broker or Home Assistant is back. Only the time shows whether that was now or an hour ago.
 
@@ -142,6 +143,59 @@ A ping follows each order. Without an answer to it in time, the connection ends,
 **Our own MQTT client** (`radio/mqtt.rs`) is small on purpose. A library keeps what it couldn't send and sends it after a reconnect, and then a light comes on minutes after somebody asked for it.
 
 Not there yet: color, groups, a wall switch with two buttons, and fans on a radio.
+
+## Lights and plugs on Z-Wave, without MQTT
+
+Over MQTT, [the broker's access list](#lights-plugs-and-sensors-on-zigbee-and-z-wave) is the wall between this service and a lock on Z-Wave. Here is a second way to the lights and plugs, with the wall in a small program of our own, and then Z-Wave JS UI needs no MQTT for them. `crates/zwave-lights` runs on the same computer as Z-Wave JS UI, or in the same pod, and has no words for anything but the lights and plugs in its own settings.
+
+```
+Z-Wave JS UI  <-- WebSocket, on 127.0.0.1 only -->  zwave-lights  -- calls, TLS 1.3 -->  house
+```
+
+It opens no port. Its settings say which node is which light, and ours don't know any node numbers. [examples/zwave-lights.toml](../examples/zwave-lights.toml) explains them.
+
+**What it can do at the worst** is all in one file, `guard.rs`. Only that file holds the connection to Z-Wave JS UI, and only there can a light be let through, or a command be made. The rest of the program gets something that it can only read from, and the compiler refuses everything else. So a mistake there can show a light wrong or turn one on, and can't reach another node, unless it opened a connection of its own. The file keeps to this:
+
+- There are five things to say: two at the start (`initialize`, `start_listening`), a level from 0 to 99 for a dimmer, on or off for a switch, and the question how one of them is (`node.poll_value`). A test compares the full text of each.
+- A node number comes only from the program's own settings. Our service says names, and a name that isn't there is nobody.
+- Each node is looked at first, and again whenever Z-Wave JS gives it anew. It gets nothing when it is another model than the settings say, when it is no dimmer or switch, when it doesn't list what it can do, or when it has anything to do with locks, codes, doors, garage doors, blinds or valves. The log says why, and the others go on. When a value of a lock turns up later, that counts at once.
+- There is a tenth of a second or more between two commands. Over a longer time there are two each second, for all lights together, and up to 60 can be saved up for a busy moment. Half of those are only for orders, so a light that goes on and off all the time can't use them up. However many orders come, the radio stays free for others. `lights.rs` sees to it that no more than two are open at a time.
+
+That is about this program only. The WebSocket server [gives full access to Z-Wave JS](https://github.com/zwave-js/zwave-js-ui#readme) to whoever reaches it. So in the settings of Z-Wave JS UI, **Server Host** should be `127.0.0.1`.
+
+**What it can't know:** a relay that opens a garage door says the same about itself as a plug. Only the settings protect there, so never name one in them.
+
+**The first answer of Z-Wave JS holds everything about every device,** a lock's codes too. It goes into one piece of memory, at most 8 MB. The program takes out the few numbers and words that the guard needs, and wipes the rest. Nothing of any message gets into the log, also not in an error.
+
+**Who may talk to whom.** Both sides show a certificate, and rustls checks them with its own rules. `zwave-lights new-keys FOLDER` makes both files at once, from a root that is only for these two, and throws the root's key away:
+
+```sh
+mkdir -m 700 keys && cargo run -p zwave-lights -- new-keys keys
+```
+
+`house.pem` goes beside our settings, and `zwave-lights.pem` beside the program's. Both hold a key, so only their owner may read them (chmod 600), or nothing starts. They don't run out. When one is lost or somebody saw it, make both anew.
+
+There may be only one copy of the program. While one is connected, a second one is sent away, and the log says so. So in a cluster, the old one has to end before the new one starts (`strategy: Recreate`).
+
+**Where we listen** (`listen` in `[zwave_lights]`) is one address of this computer. A pod that is on a home network, too, needs more. It doesn't know its own address in the cluster beforehand, and Linux takes what is for that address from every network that it is on. There, `only_on = "eth0"` names the interface of the cluster, and then `listen` may be `0.0.0.0:8770`: whoever comes in on another one gets no answer. That works on Linux only, and elsewhere the service doesn't start with it. Without `only_on`, it refuses `0.0.0.0` and `[::]`.
+
+**What is known.**
+
+- A light is known when it answered a question, and only then. What Z-Wave JS remembers or says by itself can be [its own guess](../experiments/radios/README.md#the-pretend-z-wave-devices), so that is only a reason to ask at once. This way a tap at the wall shows up here in a moment, if the light tells. On the bench that takes an eighth of a second, and with a real radio somewhat longer. Some lights say where they go before they are on their way. So as long as the answer doesn't agree with what Z-Wave JS said, the light is asked again, less and less often, for about 20 seconds.
+- Besides that, each light is asked every ten minutes, one after the other. One that changed and didn't tell is shown wrong until then. So is one that told while the stick was gone for some seconds, because Z-Wave JS doesn't mention that.
+- While the program says that it is there, every two seconds, what a light said last still counts. So `silent_after_minutes` changes nothing for these.
+- One that doesn't answer is unknown, and so is one that Z-Wave JS calls dead. Each try holds up all the others for some seconds, a lock too. So it is asked again after ten seconds. When it doesn't answer then either, nobody asks it for a minute, whatever it says by itself. After that it is asked when it says something or Z-Wave JS says that it is back, and otherwise every ten minutes.
+- Everything is unknown at once when a connection ends, when the stick doesn't work, or when the radio hasn't answered for 15 seconds. Answers that come late don't count then. Once it works again, every light is asked anew. When the program itself is silent, all that takes six seconds.
+
+**Orders** go out once and are never repeated. An order is "done" when the light itself said so after it, within eight seconds. One more or less is close enough, because some dimmers round. That a message was delivered is no "done". Of several orders for one light, only the newest waits.
+
+An old order never leaves. The program's own clock, which nobody can set, comes with each sign of life, and every order says by when on that clock it has to be gone: four seconds after somebody gave it. What is later than that, or from before the connection was lost, is dropped. And right before each command, Z-Wave JS UI has to answer a ping, so nothing waits in the mailbox of a program that hangs. A small gap is left: an order can still be carried out late when the radio program hangs at that very moment, or the computer that both run on. For a light that is good enough.
+
+**Brightness** is 0 to 99 on Z-Wave, and every level turns a light on. So a brightness alone for a light that is off is kept until somebody turns it on from here, as over MQTT. When the light spoke more than ten seconds ago, it is asked first. A dimmer that is off is shown with the brightness that it comes on with from here: the last one that we know, or full.
+
+`experiments/radios/bench.sh lights` tries all of this with the real Z-Wave JS UI and pretend devices, a lock among them. A real radio was never part of it.
+
+Not there yet: anything but lights and plugs, the watts of a plug, and a dimmer or switch with several parts. Only the first one is used.
 
 ## The rules
 

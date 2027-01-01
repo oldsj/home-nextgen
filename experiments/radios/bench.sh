@@ -4,17 +4,20 @@
 #
 #   bench.sh check               proves what the README says, removes everything, and ends with YES or NO
 #   bench.sh house               our own service against Zigbee2MQTT, about six minutes, YES or NO
+#   bench.sh lights              our own service and `zwave-lights` against Z-Wave JS UI, about three minutes, YES or NO
 #   bench.sh serve [PORT]        starts it and leaves it running, with the broker on 127.0.0.1:18883
 #   bench.sh watch               everything that goes over the broker, as it comes
 #   bench.sh tell ['{"node": 2, "wall": 40}']       plays the world (see README.md), says how the devices are
 #   bench.sh please VERB WHO     what Docker can do to one of them, such as `pause gateway`
 #   bench.sh send USER TOPIC MESSAGE [retain]       says something as `house`, `other` or `gateway`
 #   bench.sh down                removes all of it
+#
+# With ZWAVE_JS_UI=zwavejs/zwave-js-ui:VERSION it uses another version of that.
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
 broker=eclipse-mosquitto@sha256:6a332cc7a8dbe011cbc076180cbb76b37c6f0f55809682ea08e7980ef0112ad9 # 2.0.23, 2026-11-17
-zwave=zwavejs/zwave-js-ui@sha256:3cb6d586b87213e376a91705ad0ad1bbf22e30189e2e26c63e3aadfce79b2f5e # 11.28.1, 2026-12-19
+zwave=${ZWAVE_JS_UI:-zwavejs/zwave-js-ui@sha256:3cb6d586b87213e376a91705ad0ad1bbf22e30189e2e26c63e3aadfce79b2f5e} # 11.28.1, 2026-12-19
 zigbee=koenkk/zigbee2mqtt@sha256:c8148d9f81561af71078b4d74515911748366c32ca6e8a722923b6d2e53ec76a # 2.14.4, 2026-12-01
 name=radio-bench
 broker_ip=192.0.2.20 # it stays the same when the broker starts again
@@ -31,7 +34,7 @@ down() {
   docker ps -aq --filter "label=$name=$here" | xargs docker rm -f >/dev/null 2>&1 || true
   docker network rm "$name" "$name-port" >/dev/null 2>&1 || true
   docker volume rm "$name" >/dev/null 2>&1 || true
-  docker image rm "$name-house" >/dev/null 2>&1 || true
+  docker image rm "$name-house" "$name-lights" >/dev/null 2>&1 || true
   rm -f "$secret"
   rmdir "$(dirname "$secret")" 2>/dev/null || true
 }
@@ -73,9 +76,29 @@ up() {
     docker network connect --alias broker --ip "$broker_ip" "$name" "$name-broker"
   fi
   node_in -d --name "$name-stick" --network-alias stick "$zwave" node node_modules/zwave-js/bin/mock-server.cjs -c "$app/bench/stick.cjs" >/dev/null
-  run -d --name "$name-gateway" --network-alias gateway --cpus 2 --memory 1g --env STORE_DIR=/bench/store "$zwave" >/dev/null
+  # Like a pod: it does nothing but hold the network that the gateway and `zwave-lights` share, also while one of
+  # them is gone.
+  run -d --name "$name-pod" --network-alias gateway --memory 16m "$broker" tail -f /dev/null >/dev/null
+  run_in "container:$name-pod" -d --name "$name-gateway" --cpus 2 --memory 1g --env STORE_DIR=/bench/store "$zwave" >/dev/null
   node_in -d --name "$name-zigbee-stick" --network-alias zigbee-stick "$zwave" node bench/zigbee-stick.cjs >/dev/null
   run -d --name "$name-zigbee" --cpus 1 --memory 512m --env ZIGBEE2MQTT_DATA=/bench/zigbee "$zigbee" >/dev/null
+}
+
+# Builds one of our programs and puts it where the checks find it.
+build() {
+  docker build -q -t "$name-$1" --target "$2" "$here/../.." >/dev/null
+  docker create --label "$name=$here" --name "$name-$1-files" "$name-$1" >/dev/null
+  docker cp -q "$name-$1-files:/$2" - | docker run --rm -i --network none --volume "$name:/bench" "$broker" tar x -C /bench
+}
+
+# What a check asks for goes to Docker, the rest to the screen.
+play() {
+  node_in --rm "$@" | while IFS= read -r line; do
+    case $line in
+      "please "*) read -r _ verb which <<<"$line" && docker "$verb" "$name-$which" >/dev/null ;;
+      *) printf '%s\n' "$line" ;;
+    esac
+  done
 }
 
 case ${1:-} in
@@ -95,16 +118,21 @@ case ${1:-} in
   house)
     trap down EXIT
     up
-    docker build -q -t "$name-house" "$here/../.." >/dev/null
-    docker create --label "$name=$here" --name "$name-house" "$name-house" >/dev/null
-    docker cp -q "$name-house:/house" - | docker run --rm -i --network none --volume "$name:/bench" "$broker" tar x -C /bench
-    # What it asks for goes to Docker, the rest to the screen.
-    node_in --rm "$zwave" node bench/house.mjs | while IFS= read -r line; do
-      case $line in
-        "please "*) read -r _ verb which <<<"$line" && docker "$verb" "$name-$which" >/dev/null ;;
-        *) printf '%s\n' "$line" ;;
-      esac
-    done || { echo "NO: see the lines with WRONG."; exit 1; }
+    build house house
+    play "$zwave" node bench/house.mjs || { echo "NO: see the lines with WRONG."; exit 1; }
+    echo "YES: all of it is as the README says."
+    ;;
+  lights)
+    trap down EXIT
+    up
+    build house house
+    build lights zwave-lights
+    docker create --label "$name=$here" --name "$name-lights" --network "container:$name-pod" --volume "$name:/bench:ro" \
+      --memory 32m --cpus 0.5 --read-only --cap-drop ALL "$name-lights" run /bench/lights-files/zwave-lights.toml >/dev/null
+    good=yes
+    play --ip 192.0.2.30 "$zwave" node bench/lights.mjs || good=no
+    if docker logs "$name-lights" 2>&1 | grep -F 731942 >/dev/null; then echo "  WRONG  the lock's code is in the log"; good=no; fi
+    if [ "$good" = no ]; then docker logs "$name-lights" 2>&1; echo "NO: see the lines with WRONG."; exit 1; fi
     echo "YES: all of it is as the README says."
     ;;
   serve)

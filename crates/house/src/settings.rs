@@ -53,6 +53,8 @@ pub struct Settings {
     pub(crate) bonds: Vec<Bond>,
     /// The devices on a radio.
     pub(crate) mqtt: Option<Mqtt>,
+    /// The lights and plugs on Z-Wave behind the program `zwave-lights`.
+    pub(crate) zwave_lights: Option<ZWaveLights>,
     pub(crate) callers: Vec<Known>,
     /// The rules at a set time, each with its name.
     pub(crate) timed: Vec<(Arc<str>, Timed)>,
@@ -171,6 +173,19 @@ pub(crate) struct ZWave {
     pub name: String,
 }
 
+/// The program `zwave-lights`, and what it runs. See [`crate::zwave_lights`].
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ZWaveLights {
+    /// Where we listen for it.
+    pub listen: SocketAddr,
+    /// The network interface that it calls on, such as `eth0`, when nobody else may even knock.
+    pub only_on: Option<String>,
+    /// Our certificate and key for it. `zwave-lights new-keys` makes this file.
+    pub keys_file: PathBuf,
+    pub devices: Vec<String>,
+}
+
 /// Which program runs a device.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Speech {
@@ -277,6 +292,7 @@ struct File {
     #[serde(default)]
     bonds: Vec<BondEntry>,
     mqtt: Option<MqttEntry>,
+    zwave_lights: Option<ZWaveLights>,
     time_zone: Option<String>,
     clock_is_set_file: Option<PathBuf>,
     #[serde(default)]
@@ -655,6 +671,7 @@ impl Settings {
         let warnings = settings.warnings.iter_mut();
         let warnings = warnings.flat_map(|it| [&mut it.key_file, &mut it.still_here_file]);
         let mqtt = settings.mqtt.iter_mut().map(|it| &mut it.password_file);
+        let mqtt = mqtt.chain(settings.zwave_lights.iter_mut().map(|it| &mut it.keys_file));
         let clock = settings.clock_is_set_file.iter_mut();
         let screen_time = settings.screen_time.iter_mut().flat_map(|it| {
             let tvs = it.tvs.iter_mut().filter_map(|tv| match &mut tv.source {
@@ -734,6 +751,7 @@ impl Settings {
             listen: file.listen,
             bonds: file.bonds()?,
             mqtt: file.mqtt(&devices)?,
+            zwave_lights: file.zwave_lights()?,
             timed: file.timed(&zone)?,
             heats_again: file.heats_again(&devices)?,
             on_too_long: file.on_too_long()?,
@@ -1072,6 +1090,39 @@ impl File {
         }))
     }
 
+    fn zwave_lights(&self) -> Result<Option<ZWaveLights>, BadSettings> {
+        let bonds = self.bonds.iter();
+        let mut run: HashSet<_> = bonds
+            .flat_map(|it| it.fan.iter().chain(&it.light))
+            .collect();
+        if let Some(it) = &self.zwave_lights {
+            if it.only_on.is_none() && it.listen.ip().to_canonical().is_unspecified() {
+                return bad("zwave_lights: `listen` is everywhere. Say one address, or `only_on`");
+            }
+            // Linux takes an empty name for every interface, also when only a 0 makes it empty, and cuts off a
+            // long one.
+            let wrong = |it: &String| !(1..16).contains(&it.len()) || it.contains('\0');
+            if (it.only_on.as_ref()).is_some_and(|it| !cfg!(target_os = "linux") || wrong(it)) {
+                return bad("zwave_lights: `only_on` is the name of an interface, on Linux only");
+            }
+        }
+        for name in self.zwave_lights.iter().flat_map(|it| &it.devices) {
+            let Some(entry) = self.devices.iter().find(|entry| entry.name == *name) else {
+                return bad(format!("zwave_lights: there is no device {name}"));
+            };
+            if entry.zigbee.is_some() || entry.zwave.is_some() || !run.insert(name) {
+                return bad(format!("{name}: something else runs it, too"));
+            }
+            match (entry.kind, entry.dimmable) {
+                (KindEntry::Plug, _) if !entry.has_meter => {}
+                // The program has to know it, too, and Apple Home before the light can say so.
+                (KindEntry::Light, Some(_)) => {}
+                _ => return bad(format!("{name}: only a light with `dimmable`, or a plug")),
+            }
+        }
+        Ok(self.zwave_lights.clone())
+    }
+
     fn apple(
         &self,
         devices: &[DeviceSettings],
@@ -1082,6 +1133,8 @@ impl File {
             .filter_map(|(entry, device)| {
                 let mut run = self.bonds.iter().flat_map(|bond| [&bond.fan, &bond.light]);
                 let on_bond = run.any(|run| run.as_ref() == Some(&entry.name));
+                let on_zwave =
+                    (self.zwave_lights.iter()).any(|it| it.devices.contains(&entry.name));
                 Some(Shown {
                     id: entry.homekit_id?,
                     name: device.name.clone(),
@@ -1091,7 +1144,7 @@ impl File {
                         "Bond"
                     } else if entry.zigbee.is_some() {
                         "Zigbee"
-                    } else if entry.zwave.is_some() {
+                    } else if entry.zwave.is_some() || on_zwave {
                         "Z-Wave"
                     } else {
                         "Pretend"

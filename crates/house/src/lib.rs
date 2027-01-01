@@ -33,6 +33,7 @@ mod screen_time;
 mod secrets;
 pub mod settings;
 pub mod warnings;
+mod zwave_lights;
 
 pub use hub::{Changes, Device, Front, Hub, NewPass, PinError, RightPin, SendError, Ticket};
 pub use settings::Settings;

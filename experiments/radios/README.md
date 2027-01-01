@@ -8,6 +8,7 @@ Mosquitto 2.0.23, Z-Wave JS UI 11.28.1 and Zigbee2MQTT 2.14.4, the real programs
 ```
 experiments/radios/bench.sh check     # who may do what: about 40 seconds, ends with YES or NO, removes everything
 experiments/radios/bench.sh house     # our own service against Zigbee2MQTT: about six minutes, the same way
+experiments/radios/bench.sh lights    # our own service and `zwave-lights` against Z-Wave JS UI: about three minutes, the same way
 experiments/radios/bench.sh serve     # leaves it running, with the broker on 127.0.0.1:18883
 experiments/radios/bench.sh           # the rest: watch, tell, send, down
 ```
@@ -15,6 +16,8 @@ experiments/radios/bench.sh           # the rest: watch, tell, send, down
 `serve` is for our own service. It connects as `house`, and the password is in `target/radio-bench/house-password`. It needs a second network for that, because Docker publishes no port of an `--internal` one. Only the broker is in it, its port is on this computer only, and nothing can go out that way either.
 
 Passwords and keys are made at each start.
+
+Before you take a new version of Z-Wave JS UI, try it: `ZWAVE_JS_UI=zwavejs/zwave-js-ui:VERSION experiments/radios/bench.sh lights`.
 
 ## Before you move or reinstall Z-Wave JS UI
 
@@ -58,6 +61,17 @@ Our own service, built from what is in this repo, with made-up settings, against
 - **Water:** one warning, however often the sensor says it. A word about its battery is no "dry". A sensor that is quiet for too long is reported, and unknown.
 - **Zigbee2MQTT stops, crashes, and the broker restarts:** everything is unknown at once, and orders are refused. Afterwards what can be asked is known again. What Zigbee2MQTT remembers of the sensor doesn't count, and no device gets an order from before.
 - **Somebody else on the same broker,** such as Home Assistant, which itself isn't here: their order shows up in our service, and ours gives none against it. When Home Assistant says that it started, Zigbee2MQTT sends all that it remembers once more, and nothing comes of that.
+
+## What `lights` proves
+
+Our own service and [`zwave-lights`](../../docs/design.md#lights-and-plugs-on-z-wave-without-mqtt), built from what is in this repo, against the real Z-Wave JS UI. As in a pod, `zwave-lights` shares the network of Z-Wave JS UI, and our service is somewhere else.
+
+- **The lock gets no order,** is locked at the end and still has its code, although it is in both settings as a plug, by mistake. The code isn't in the log. A lamp with the numbers of another model gets no order either.
+- **Orders:** done when the light says so, also when it takes seven seconds and tells only its level on the way. One that says yes and does nothing is "not confirmed" and shown as it is, also when Z-Wave JS says that it worked. One that doesn't answer is unknown, and the others go on.
+- **A tap at the wall** shows up in our service. The run says after how many milliseconds. That also goes for a lamp that says where it goes before it is on its way.
+- **Somebody else on the same server:** their order shows up here, and ours gives none against it.
+- **200 orders in two seconds:** only a few go out, and the last one counts.
+- **`zwave-lights`, Z-Wave JS UI and our service each stop, crash and freeze,** and somebody pulls the stick out: everything is unknown, orders are refused, and afterwards all is known again. No light gets an order from before.
 
 ## Zigbee2MQTT
 
